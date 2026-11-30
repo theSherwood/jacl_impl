@@ -177,6 +177,10 @@ typedef enum {
   /* One entry of a service's schema, for a transcript block (theSherwood/unir decision #282.5) */
   HEAD_SERVICE_SCHEMA,
 
+  /* A replica's home, carried for a sync held elsewhere, and a job's one wait
+   * (runtime/home_unir.c; jacl_impl#295) */
+  HEAD_HOME, HEAD_HOME_LIMITS, HEAD_HOME_PUT, HEAD_HOME_NEXT, HEAD_HOME_ENDED, HEAD_JOB_WAIT,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -239,6 +243,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "read", 4) == 0) return HEAD_READ;
       if (memcmp(s, "args", 4) == 0) return HEAD_ARGS;
       if (memcmp(s, "emit", 4) == 0) return HEAD_EMIT;
+      if (memcmp(s, "home", 4) == 0) return HEAD_HOME;
       return HEAD_NONE;
     case 5:
       if (memcmp(s, "while", 5) == 0) return HEAD_WHILE;
@@ -320,6 +325,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "ptr-diff", 8) == 0) return HEAD_PTR_DIFF;
       if (memcmp(s, "ptr-null", 8) == 0) return HEAD_PTR_NULL;
       if (memcmp(s, "list-dir", 8) == 0) return HEAD_LIST_DIR;
+      if (memcmp(s, "home-put", 8) == 0) return HEAD_HOME_PUT;
+      if (memcmp(s, "job-wait", 8) == 0) return HEAD_JOB_WAIT;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -333,6 +340,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "read-file", 9) == 0) return HEAD_READ_FILE;
       if (memcmp(s, "read-line", 9) == 0) return HEAD_READ_LINE;
       if (memcmp(s, "file-info", 9) == 0) return HEAD_FILE_INFO;
+      if (memcmp(s, "home-next", 9) == 0) return HEAD_HOME_NEXT;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -344,6 +352,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "write-file", 10) == 0) return HEAD_WRITE_FILE;
       if (memcmp(s, "buf-string", 10) == 0) return HEAD_BUF_STRING;
       if (memcmp(s, "legacy-job", 10) == 0) return HEAD_LEGACY_JOB;
+      if (memcmp(s, "home-ended", 10) == 0) return HEAD_HOME_ENDED;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -356,6 +365,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "append-file", 11) == 0) return HEAD_APPEND_FILE;
       if (memcmp(s, "assert-type", 11) == 0) return HEAD_ASSERT_TYPE;
       if (memcmp(s, "delete-file", 11) == 0) return HEAD_DELETE_FILE;
+      if (memcmp(s, "home-limits", 11) == 0) return HEAD_HOME_LIMITS;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;

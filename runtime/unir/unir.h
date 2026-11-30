@@ -295,14 +295,37 @@ unir_schema *unir_schema_grid(void);
  * something is there to take (then do not wait); unir_job_disarm them after the wait. The job's
  * end signals the notification too, reported or not (#432), so a wait needs no timeout.
  * unir_job_kill kills it, as
- * when the pane closes under it. unir_job_close closes its region with the activator and joins
- * it: its exit status, or UNIR_ESUBSTRATE if it was killed. */
+ * when the pane closes under it. unir_job_close closes its region and its sessions with their
+ * activators and joins it: its exit status, or UNIR_ESUBSTRATE if it was killed.
+ *
+ * A job is given sessions beside its region, each a unir_job_session (#374): rings asked of
+ * `desk`, another jobs session its System grants the shell, whose peer is a store vat or a
+ * mount, for the same id, under `scope` if it is not empty, and granted to the job as `name`:
+ * `name.requests`, `name.replies` and `name.post`, what unir_service_open opens, and `name.n`,
+ * the job's notification, its region's. A desk lives until its jobs close. unir_job_rescope
+ * names the job's scope on a desk again, which its peer gates the session's next request by.
+ * unir_scope_store_directory and unir_scope_mount_directory write the scopes a shell grants an
+ * editor over a directory (decision #374.6): the store's over the refs under `prefix`
+ * ("mnt/src/"), the mount's over directory `dir` ("src") and the paths under it. Each returns
+ * the scope's length, or UNIR_ETOO_SMALL if `cap` is less. */
+typedef struct unir_job_session {
+  unir_jobs *desk;
+  const char *name;
+  uint64_t name_len;
+  const uint8_t *scope;
+  uint64_t scope_len;
+} unir_job_session;
 unir_jobs *unir_jobs_open(unir_vat *vat, const char *name, uint64_t name_len, int64_t *status);
 void unir_jobs_close(unir_vat *vat, unir_jobs *jobs);
 unir_job *unir_job_open(unir_vat *vat, unir_jobs *jobs, uint32_t id, int64_t module,
                         uint32_t size_log2, const uint8_t *args, uint64_t args_len,
-                        const unir_grant *grants, uint64_t grants_n, uint64_t fuel,
+                        const unir_grant *grants, uint64_t grants_n,
+                        const unir_job_session *sessions, uint64_t sessions_n, uint64_t fuel,
                         uint64_t memory, int64_t timeout_ns, int64_t *status);
+int64_t unir_job_rescope(unir_vat *vat, unir_jobs *desk, unir_job *job, const uint8_t *scope,
+                         uint64_t scope_len);
+int64_t unir_scope_store_directory(const char *prefix, uint64_t len, uint8_t *out, uint64_t cap);
+int64_t unir_scope_mount_directory(const char *dir, uint64_t len, uint8_t *out, uint64_t cap);
 int64_t unir_job_next(unir_vat *vat, unir_jobs *jobs, unir_job *job, int64_t timeout_ns);
 int64_t unir_job_arm(unir_vat *vat, unir_jobs *jobs, unir_job *job);
 int64_t unir_job_disarm(unir_vat *vat, unir_jobs *jobs, unir_job *job);
@@ -660,6 +683,23 @@ unir_sync *unir_home_forward(unir_home *h, unir_store *store, const char *name, 
                              const char *writer, uint64_t wait);
 int64_t unir_home_send(unir_vat *vat, unir_home *h, unir_sync *sync);
 int64_t unir_home_take(unir_vat *vat, unir_home *h, unir_sync *sync, int64_t timeout_ns);
+/* A home also carries the frames of a sync held where the session is not (#619), as a
+ * deterministic core holds its replica's syncs and hands its loop their frames. The holder makes
+ * the sync with the limits unir_home_limits gives (unir_sync_pull, unir_sync_forward), and the
+ * loop carries its frames: unir_home_put sends one frame the sync made (unir_sync_sent): 0, or
+ * an edge error. unir_home_next takes one message the home sent, for the sync (unir_sync_took),
+ * waiting up to `timeout_ns` (negative: as long as it takes) when none has come: its entry
+ * (UNIR_STORE_REPLY, CHANGE or FED) to `*entry` and its frame to `out`, in this end's schema
+ * however far the vat's has grown, as such a sync reads only its own; its length, 0 if none
+ * came, UNIR_ETOO_SMALL if `cap` is less (the message is held for the next call),
+ * UNIR_EMALFORMED for one this end has no reading of (which ends the sync it was for), or an
+ * edge error. Once either fails with an edge error, the holder tells the sync how the session
+ * ended: unir_home_ended's word (unir_sync_ended), 0 while it is open. */
+void unir_home_limits(const unir_home *h, unir_limits *limits);
+int64_t unir_home_put(unir_vat *vat, unir_home *h, const uint8_t *frame, uint64_t len);
+int64_t unir_home_next(unir_vat *vat, unir_home *h, uint32_t *entry, uint8_t *out, uint64_t cap,
+                       int64_t timeout_ns);
+uint32_t unir_home_ended(unir_home *h);
 /* unir_home_arm arms the home for a wait on the program's notification, among its other ends:
  * 1 if it armed, 0 if a message the home sent is there to take (then do not wait); or an edge
  * error. unir_home_disarm it after the wait, whatever the wait returned, and take what came. */

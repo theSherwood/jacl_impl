@@ -1,0 +1,133 @@
+##
+## held — a client of unir's store vat whose replica's sync is held outside JACL (jacl_impl#295),
+## as an editor's core holds its own (theSherwood/nisaba#48, theSherwood/unir#619): the store and
+## the sync are `held.c`'s, linked beside this program as its externs. Run as the vat's client,
+## twice on one store, with no output: it checks itself, and a failed check is its error value,
+## which the vat reports.
+##
+## Its loop is the one an editor's runs: it steps the sync at the time [clock] gives, sends the
+## home each frame the sync made (`home-put`), waits in `job-wait` until the home has something or
+## the sync's time comes, then hands the sync what came (`home-next`). Each run pulls `doc`, then
+## writes to it and forwards the commit: "hello" on the first run, which finds no `doc`, and
+## " world" after it on the second, which pulls "hello". The vat then holds the edit.
+##
+
+extern held_open {u64 source u64 requests u64 window u64 replies} i32
+extern held_pull {} i32
+extern held_write {u64 at [Ptr u8] text u64 len} i32
+extern held_step {u64 now i32 stop} i32
+extern held_until {} i64
+extern held_sent {[Ptr u8] buf u64 cap} i64
+## The entry and the ended word cross as i32, which holds them, as `[to u32]` is an error (#296).
+extern held_took {i32 entry [Ptr u8] frame u64 len} i32
+extern held_ended {i32 ended} i32
+extern held_free {} i32
+extern held_read {[Ptr u8] buf u64 cap} i64
+
+## Sends the home every frame the sync made, one at a time; a session that refused one is the
+## sync's to hear.
+proc put-all {h, [Ptr u8] buf} {
+  while $true {
+    def n [held_sent $buf 4096]
+    assert [>= $n 0]
+    if [== $n 0] { return 0 }
+    if [error? [home-put $h $buf $n]] {
+      held_ended [to i32 [home-ended $h]]
+      return 0
+    }
+  }
+}
+
+## Hands the sync every message the home sent, one at a time; a session that ended is the sync's
+## to hear.
+proc take-all {h, [Ptr u8] buf} {
+  while $true {
+    def m [home-next $h $buf]
+    if [== $m $nil] { return 0 }
+    if [error? $m] {
+      held_ended [to i32 [home-ended $h]]
+      return 0
+    }
+    def {entry, n} $m
+    assert [== [held_took [to i32 $entry] $buf [to u64 $n]] 0]
+  }
+}
+
+## Runs the core's sync to its end, within a minute and 100000 steps: a harness fails, never
+## hangs. A forwarder is told to stop once it waits for an edit, having sent what was written:
+## nothing else is edited here.
+proc run {h, [Ptr u8] buf} {
+  def deadline [+ [clock] 60000000000]
+  mut stop 0
+  mut i 0
+  while [< $i 100000] {
+    def now [clock]
+    assert [< $now $deadline]
+    def st [held_step [to u64 $now] [to i32 $stop]]
+    assert [>= $st 0]
+    put-all $h $buf
+    if [== $st 0] { return [held_free] }
+    if [== $st 2] { set stop 1 }
+    ## Its one wait: the home, or the time the sync asked to be stepped again.
+    mut wake $deadline
+    def until [held_until]
+    if [>= $until 0] {
+      if [< $until $wake] { set wake $until }
+    }
+    def left [- $wake [clock]]
+    job-wait [if [< $left 0] { 0 } { $left }]
+    take-all $h $buf
+    set i [+ $i 1]
+  }
+  assert $false
+}
+
+proc main {} {
+  def h [home "store" "n"]
+  assert [not [error? $h]]
+  assert [== [home-ended $h] 0]
+  ## A vat has one notification: another name is refused before anything connects.
+  assert [error? [home "store" "other.n"]]
+  def {requests, window, replies} [home-limits $h]
+  ## A source no other store has used (§9.3): the host's time, as nothing else here differs
+  ## between the runs; an application draws one from its entropy.
+  def opened [held_open [to u64 [clock]] [to u64 $requests] [to u64 $window] [to u64 $replies]]
+  assert [== $opened 0]
+  def [Buf 4096 u8] buf
+  ## Nothing has come: a look finds nil, and a millisecond's wait ends, false. A frame longer than
+  ## the buffer is refused before anything is sent.
+  assert [== [home-next $h $buf] $nil]
+  assert [== [job-wait 1000000] $false]
+  assert [error? [home-put $h $buf 5000]]
+  ## A task's end since the last `job-wait` returned ends the next at once, so none is lost while
+  ## the program looks at what it holds; else this would wait its ten seconds out, false.
+  await [spawn { 0 }]
+  assert [== [job-wait 10000000000] $true]
+  ## Open `doc`: pull it until this store holds what the home's held. The home's reply to the
+  ## pull's first request ends a wait with no bound, which nothing else here ends before a watchdog
+  ## task does, ten seconds on: a reply that failed to wake it would wait for the watchdog.
+  assert [== [held_pull] 0]
+  def dog [spawn { sleep 10 }]
+  assert [== [held_step [to u64 [clock]] 0] 1]
+  put-all $h $buf
+  assert [== [job-wait -1] $true]
+  assert [not [done? $dog]]
+  cancel $dog
+  run $h $buf
+  def n [to i32 [held_read $buf 4096]]
+  if [== $n 0] {
+    ## "hello"
+    def [Buf 5 u8] text [[Buf 5 u8] 104 101 108 108 111]
+    assert [== [held_write 0 $text 5] 0]
+  } else {
+    assert [== [slice [buf-string $buf] 0 $n] "hello"]
+    ## " world"
+    def [Buf 6 u8] text [[Buf 6 u8] 32 119 111 114 108 100]
+    assert [== [held_write 5 $text 6] 0]
+  }
+  run $h $buf
+  assert [== [home-ended $h] 0]
+  0
+}
+
+main

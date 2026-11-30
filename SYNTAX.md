@@ -1383,6 +1383,7 @@ The June 2026 syntax redesign revised several decisions; remaining work (just th
 | Shell interop (`!cmd`, `exec`) | `OP_EXEC` with FULL/STDIN/BG/PIPE flags; OS pipes, stdin/stdout |
 | Jobs | a Job is the Future of the task running the pipeline: `&` is `spawn`; `cancel`/`suspend`/`resume` (`docs/UNIR_PIPELINES.md`) |
 | Services | `[service NAME]`, `[service-call S REQ]`, `[service-event S WAIT]`, `[service-send S MSG]`, `[service-schema S NAME]`: a session with a service vat granted as NAME, requests and replies as plain values, or a subscription to its events (`docs/UNIR_SERVICES.md`) |
+| Homes | `[home NAME N]`, `[home-limits H]`, `[home-put H BUF LEN]`, `[home-next H BUF]`, `[home-ended H]`, `[job-wait NS]`: a store session carrying the frames of a sync held outside JACL, and a job's one wait over its homes and services (`docs/UNIR_SERVICES.md`) |
 
 ### Not yet implemented
 

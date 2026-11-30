@@ -78,9 +78,10 @@ spawns its store vat, pullers and senders from, `unir_store_vat_child.temen`, gr
 `store-self`. Each is temen's encoding at the pin, so both are re-vendored as the pin moves. Run with
 `serve K SOURCE LOG2` on stdin, a window of its image's memory times 256, a file system granted as
 `fs`, and the client image granted as `store-client`, it
-spawns `K` clients with windows of `2^LOG2` bytes, each granted the store as `store` and the vat's own
-`stdout` (which a JACL image imports as `write`). It persists to `store.log`, reopened as session
-`SOURCE`, and reports each client's status, ref `doc`'s text and the version count.
+spawns `K` clients with windows of `2^LOG2` bytes, each granted the store as `store`, the vat's own
+`stdout` (which a JACL image imports as `write`) and, if the host granted the vat one, its `clock`.
+It persists to `store.log`, reopened as session `SOURCE`, and reports each client's status, ref
+`doc`'s text and the version count.
 
 Its requests (unir `crates/unir-store-vat/vat.usc`): `Commit` (edits to a document's text as one
 version on a ref, or a `Conflict`), `Read`, `Head`, `Info` (length, lines, stamp, parents), `Advance`
@@ -185,10 +186,51 @@ The vat is one call at a time (docs/UNIR_CHANNELS.md), so no wait for a service'
   when its second began, and the seconds bound how late that makes it.
 - **Any other service** is polled, from 50 µs apart to a millisecond, the vat given back between polls.
 
+## A sync held elsewhere
+
+A program whose replica's syncs are held outside JACL, as an editor's deterministic core holds
+its own (theSherwood/nisaba#48), carries their frames over the store session it was granted,
+unchanged (theSherwood/unir#619):
+
+```
+def h [home "store" "n"]                 ; the session granted as `store`, as a replica's home
+def {rq, window, rp} [home-limits $h]    ; what the held sync is made with to speak it
+[home-put $h $buf $n]                    ; one frame the sync made: N bytes of a [Buf n u8]
+def m [home-next $h $buf]                ; one message from the home, copied in: [vec ENTRY LEN]
+[home-ended $h]                          ; how the session's edges ended, 0 while they are open
+[job-wait $ns]                           ; the job's one wait: true once something may be ready
+```
+
+- `[home NAME N]` opens the session granted as `NAME` as a replica's home, its messages signalling
+  the vat's notification `N`, which it opens: one wait covers the homes and the services opened with
+  it. A program has up to 4 homes open; all close when it exits.
+- The holder makes its sync with `home-limits`' limits (`unir_store.h`'s `unir_limits`), so the
+  sync's frames fit the session. `home-put` sends one frame. `home-next` takes one message, or is
+  nil if none has come. The message is in the program's schema however far the vat's has grown, with
+  its catalog entry (`UNIR_STORE_REPLY`, `CHANGE` or `FED`) for the sync's `unir_sync_took`; one
+  larger than the buffer stays for the next take. Once a put or a take fails, `home-ended` is the
+  word the holder tells its sync (`unir_sync_ended`).
+- `[job-wait NS]` arms every home and every service opened with the notification, then parks the
+  fiber until one of them has something, one of the program's tasks writes to a transcript or ends,
+  or `NS` nanoseconds pass (negative: no bound). A task's write or end since the last `job-wait`
+  returned ends the next at once, so none is lost while the program looks at what it holds. It
+  parks as `service-event` does ("Waiting" above), so the program's other tasks run meanwhile. It is
+  true once something may be ready, and false once `NS` passed. The runtime reads no clock: a
+  program times its syncs on the one it was granted (`[clock]`). jacl_impl#270's slice 2, the
+  scheduler's own waits, takes it over as it takes over `service-event`'s.
+
+`codegen.rs::a_sync_held_elsewhere_carries_its_frames_through_a_home` runs `held.jacl` as the store
+vat's client, twice, on all three engines. Its store and its sync are a C unit linked beside it
+(`held.c`), which its `extern`s call, and its loop is an editor's: it steps the sync at the time
+`[clock]` gives, puts what the sync made, waits in `job-wait` for the home or the sync's time, and
+takes what came. Each run pulls `doc` and forwards an edit, which the vat then holds: `hello`, then
+`hello world`.
+
 ## Build
 
 `runtime/service_unir.c`, included by `chan.c` with the unir backend, is the whole JACL side: the
-session table and the three builtins over `unir.h`'s `unir_service_*`. The unit converts between the
+session table and the three builtins over `unir.h`'s `unir_service_*`. `runtime/home_unir.c`
+beside it is the homes and `job-wait`, over `unir_home_*`. The unit converts between the
 service's types and JACL's value frames (`runtime/unir/value.usc`), so no service needs code here.
 Without the unir backend the builtins return an error value.
 

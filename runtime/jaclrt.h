@@ -350,6 +350,12 @@ JaclVal jacl_service_event(JaclVal s, JaclVal wait); /* [service-event S WAIT]: 
 JaclVal jacl_service_send(JaclVal s, JaclVal msg);  /* [service-send S [map NAME V]]: V on entry NAME */
 /* The transcript (transcript_unir.c): a shell's blocks, written by unir's writer. */
 JaclVal jacl_service_schema(JaclVal s, JaclVal name); /* [service-schema S NAME]: S's entry NAME alone, as a schema */
+JaclVal jacl_home(JaclVal name, JaclVal n);       /* [home NAME N]: a replica's home, the session granted as NAME */
+JaclVal jacl_home_limits(JaclVal h);              /* [home-limits H]: [vec REQUESTS WINDOW REPLIES] */
+JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF LEN]: a held sync's frame sent */
+JaclVal jacl_home_next(JaclVal h, JaclVal buf);   /* [home-next H BUF]: [vec ENTRY LEN], or nil */
+JaclVal jacl_home_ended(JaclVal h);               /* [home-ended H]: the session's *_ended word */
+JaclVal jacl_job_wait(JaclVal ns);                /* [job-wait NS]: true once something may be ready */
 JaclVal jacl_schema(JaclVal desc);                 /* [schema DESC]: a connection schema, by structure */
 JaclVal jacl_transcript(JaclVal name, JaclVal t, JaclVal line); /* [transcript NAME T L]: a writer */
 JaclVal jacl_transcript_line(JaclVal t, JaclVal text);
