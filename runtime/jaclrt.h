@@ -356,6 +356,11 @@ JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF L
 JaclVal jacl_home_next(JaclVal h, JaclVal buf);   /* [home-next H BUF]: [vec ENTRY LEN], or nil */
 JaclVal jacl_home_ended(JaclVal h);               /* [home-ended H]: the session's *_ended word */
 JaclVal jacl_job_wait(JaclVal ns);                /* [job-wait NS]: true once something may be ready */
+JaclVal jacl_region(JaclVal name, JaclVal n);     /* [region NAME N]: the region granted as NAME */
+JaclVal jacl_region_present(JaclVal r, JaclVal cells, JaclVal rows, JaclVal cols, JaclVal crow,
+                            JaclVal ccol);        /* [region-present R CELLS ROWS COLS CROW CCOL] */
+JaclVal jacl_region_next(JaclVal r, JaclVal buf); /* [region-next R BUF]: the event into BUF, its kind */
+JaclVal jacl_region_close(JaclVal r);             /* [region-close R]: its last frame reported */
 JaclVal jacl_schema(JaclVal desc);                 /* [schema DESC]: a connection schema, by structure */
 JaclVal jacl_transcript(JaclVal name, JaclVal t, JaclVal line); /* [transcript NAME T L]: a writer */
 JaclVal jacl_transcript_line(JaclVal t, JaclVal text);
@@ -372,6 +377,7 @@ JaclVal jacl_transcript_pick(JaclVal t, JaclVal block, JaclVal value); /* a refe
  * full-screen job in a region. */
 JaclVal jacl_handler_open(JaclVal image, JaclVal args, JaclVal text, JaclVal fuel, JaclVal memory);
 JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memory);
+JaclVal jacl_full_screen(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memory);
 /* Pipelines of vats (pipe_unir.c; docs/UNIR_PIPELINES.md). STAGES is a vector of argvs. */
 JaclVal jacl_pipeline(JaclVal stages);             /* output to jacl_out; the exit record */
 JaclVal jacl_pipeline_stream(JaclVal stages);      /* the output as a read end */

@@ -226,7 +226,7 @@ static void stage_send_value(JaclVal v) {
 JaclVal jacl_stage_finish(JaclVal result) {
   jacl_transcripts_close();
   jacl_services_close();
-  jacl_homes_close();
+  jacl_job_ends_close();
   jacl_handlers_join();
   if (!jacl_stage()) return result;
   stage_open();

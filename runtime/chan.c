@@ -264,7 +264,7 @@ JaclVal jacl_chan_close(JaclVal ch) {
 #include "chan_unir.c"
 #include "value.c"
 #include "service_unir.c"
-#include "home_unir.c"
+#include "job_unir.c"
 #include "transcript_unir.c"
 #include "pipe_unir.c"
 #else
@@ -297,6 +297,10 @@ JaclVal jacl_home_put(JaclVal h, JaclVal b, JaclVal n) { (void)h; (void)b; (void
 JaclVal jacl_home_next(JaclVal h, JaclVal b) { (void)h; (void)b; return chan_err("home-next: unavailable without vats"); }
 JaclVal jacl_home_ended(JaclVal h) { (void)h; return chan_err("home-ended: unavailable without vats"); }
 JaclVal jacl_job_wait(JaclVal ns) { (void)ns; return chan_err("job-wait: unavailable without vats"); }
+JaclVal jacl_region(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("region: unavailable without vats"); }
+JaclVal jacl_region_present(JaclVal r, JaclVal c, JaclVal h, JaclVal w, JaclVal y, JaclVal x) { (void)r; (void)c; (void)h; (void)w; (void)y; (void)x; return chan_err("region-present: unavailable without vats"); }
+JaclVal jacl_region_next(JaclVal r, JaclVal b) { (void)r; (void)b; return chan_err("region-next: unavailable without vats"); }
+JaclVal jacl_region_close(JaclVal r) { (void)r; return chan_err("region-close: unavailable without vats"); }
 JaclVal jacl_service_schema(JaclVal s, JaclVal n) { (void)s; (void)n; return chan_err("service-schema: unavailable without vats"); }
 JaclVal jacl_transcript(JaclVal n, JaclVal t, JaclVal l) { (void)n; (void)t; (void)l; return chan_err("transcript: unavailable without vats"); }
 JaclVal jacl_transcript_line(JaclVal t, JaclVal x) { (void)t; (void)x; return chan_err("transcript-line: unavailable without vats"); }
@@ -311,6 +315,7 @@ JaclVal jacl_transcript_job_end(JaclVal s, JaclVal c) { (void)s; (void)c; return
 JaclVal jacl_transcript_pick(JaclVal t, JaclVal b, JaclVal v) { (void)t; (void)b; (void)v; return chan_err("transcript-pick: unavailable without vats"); }
 JaclVal jacl_handler_open(JaclVal i, JaclVal a, JaclVal t, JaclVal f, JaclVal m) { (void)i; (void)a; (void)t; (void)f; (void)m; return chan_err("handler-open: unavailable without vats"); }
 JaclVal jacl_legacy_job(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("legacy-job: unavailable without vats"); }
+JaclVal jacl_full_screen(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("full-screen: unavailable without vats"); }
 JaclVal jacl_env_cur = JACL_NIL;
 JaclVal jacl_env(void) {
   if (jaclrt_is_nil(jacl_env_cur)) jacl_env_cur = jacl_root_env();

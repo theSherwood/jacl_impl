@@ -186,53 +186,76 @@ The vat is one call at a time (docs/UNIR_CHANNELS.md), so no wait for a service'
   when its second began, and the seconds bound how late that makes it.
 - **Any other service** is polled, from 50 µs apart to a millisecond, the vat given back between polls.
 
-## A sync held elsewhere
+## A full-screen job's loop
 
-A program whose replica's syncs are held outside JACL, as an editor's deterministic core holds
-its own (theSherwood/nisaba#48), carries their frames over the store session it was granted,
-unchanged (theSherwood/unir#619):
+A full-screen job whose loop is JACL's, as an editor's is (theSherwood/nisaba#48), holds its region
+and its sessions itself, and waits on all of them at once (`runtime/job_unir.c`). Its replica's
+syncs may be held outside JACL, as the editor's deterministic core holds its own: then the loop
+carries their frames over the store session the job was granted, unchanged (theSherwood/unir#619).
+It forwards the region's cells and events unconverted too, which the editor's Nim makes and reads in
+place.
 
 ```
-def h [home "store" "n"]                 ; the session granted as `store`, as a replica's home
+def h [home "store" "region.n"]          ; the session granted as `store`, as a replica's home
 def {rq, window, rp} [home-limits $h]    ; what the held sync is made with to speak it
-[home-put $h $buf $n]                    ; one frame the sync made: N bytes of a [Buf n u8]
+[home-put $h $buf $n]                    ; one frame the sync made: N bytes of a flat buffer
 def m [home-next $h $buf]                ; one message from the home, copied in: [vec ENTRY LEN]
 [home-ended $h]                          ; how the session's edges ended, 0 while they are open
+def r [region "region" "region.n"]       ; the job's region
+[region-present $r $cells $rows $cols $crow $ccol]   ; a frame of cells
+def k [region-next $r $ev]               ; the next event, copied in: its kind, or nil
+[region-close $r]                        ; the end, its last frame the job's report
 [job-wait $ns]                           ; the job's one wait: true once something may be ready
 ```
 
 - `[home NAME N]` opens the session granted as `NAME` as a replica's home, its messages signalling
-  the vat's notification `N`, which it opens: one wait covers the homes and the services opened with
-  it. A program has up to 4 homes open; all close when it exits.
+  the vat's notification `N`, which it opens: one wait covers the homes, the regions and the
+  services opened with it. A full-screen job's region and sessions share its notification,
+  `region.n` (unir decision #374.3). A program has up to 4 homes open; all close when it exits.
 - The holder makes its sync with `home-limits`' limits (`unir_store.h`'s `unir_limits`), so the
   sync's frames fit the session. `home-put` sends one frame. `home-next` takes one message, or is
   nil if none has come. The message is in the program's schema however far the vat's has grown, with
   its catalog entry (`UNIR_STORE_REPLY`, `CHANGE` or `FED`) for the sync's `unir_sync_took`; one
   larger than the buffer stays for the next take. Once a put or a take fails, `home-ended` is the
   word the holder tells its sync (`unir_sync_ended`).
-- `[job-wait NS]` arms every home and every service opened with the notification, then parks the
-  fiber until one of them has something, one of the program's tasks writes to a transcript or ends,
-  or `NS` nanoseconds pass (negative: no bound). A task's write or end since the last `job-wait`
+- `[region NAME N]` opens the region granted as `NAME` (a full-screen job's is `region`) and the
+  vat's notification `N`, which its events signal. `region-present` presents `ROWS` by `COLS` cells
+  as its next frame, the cursor at row `CROW` and column `CCOL`, hidden if either is outside: the
+  cells are `unir_cell`s, four u32 each (the character, its colour, the colour behind it and its
+  style), row by row, in a flat buffer of any scalar type. It never waits. `region-next` sends what
+  waits to be sent, then copies the next `unir_event` into a flat buffer and returns its kind
+  (`UNIR_EVENT_SIZE` 1, `KEY` 2, `FOCUS` 3, ...), or nil if none has come: in a `[Buf 32 u32]` the
+  kind is element 0, a size's rows and columns 1 and 2, a key's code and modifiers 3 and 4.
+  `region-close` ends the region; its last frame is the job's report. A program has up to 2 regions
+  open; all close when it exits.
+- `[job-wait NS]` arms every home and region and every service opened with the notification, then
+  parks the fiber until one of them has something (a region also once a frame waiting to go has
+  room, which `region-next` sends), one of the program's tasks writes to a transcript or ends, or
+  `NS` nanoseconds pass (negative: no bound). A task's write or end since the last `job-wait`
   returned ends the next at once, so none is lost while the program looks at what it holds. It
   parks as `service-event` does ("Waiting" above), so the program's other tasks run meanwhile. It is
   true once something may be ready, and false once `NS` passed. The runtime reads no clock: a
   program times its syncs on the one it was granted (`[clock]`). jacl_impl#270's slice 2, the
   scheduler's own waits, takes it over as it takes over `service-event`'s.
 
+The shell starts such a job with `[full-screen IMAGE ARGS FUEL MEMORY]` ("The shell" below).
+
 `codegen.rs::a_sync_held_elsewhere_carries_its_frames_through_a_home` runs `held.jacl` as the store
 vat's client, twice, on all three engines. Its store and its sync are a C unit linked beside it
 (`held.c`), which its `extern`s call, and its loop is an editor's: it steps the sync at the time
 `[clock]` gives, puts what the sync made, waits in `job-wait` for the home or the sync's time, and
 takes what came. Each run pulls `doc` and forwards an edit, which the vat then holds: `hello`, then
-`hello world`.
+`hello world`. `repl.rs::a_full_screen_job_draws_its_region_and_keeps_its_store` runs `drawn.jacl`
+as a full-screen job of `shell.jacl`, on all three engines: it commits a line through its store
+session, reads it back, draws it at its region's size, and ends on a key typed into its region.
 
 ## Build
 
 `runtime/service_unir.c`, included by `chan.c` with the unir backend, is the whole JACL side: the
-session table and the three builtins over `unir.h`'s `unir_service_*`. `runtime/home_unir.c`
-beside it is the homes and `job-wait`, over `unir_home_*`. The unit converts between the
-service's types and JACL's value frames (`runtime/unir/value.usc`), so no service needs code here.
-Without the unir backend the builtins return an error value.
+session table and the three builtins over `unir.h`'s `unir_service_*`. `runtime/job_unir.c` beside
+it is a full-screen job's homes, regions and `job-wait`, over `unir_home_*` and `unir_drawer_*`. The
+unit converts between the service's types and JACL's value frames (`runtime/unir/value.usc`), so no
+service needs code here. Without the unir backend the builtins return an error value.
 
 ## A pane
 
@@ -348,7 +371,13 @@ defines, the lines after it see: a binding, a `mut` a later line sets, a proc, a
 - **A job's input.** While the shell waits for a job, the pane's keys (but Ctrl-C and Ctrl-Z) and
   sizes are the job's (`$ctx->in`, an atom of a vector of them, which the job empties as it takes
   them). What the job leaves is typed at the prompt once it ends, after what was already waiting
-  there. A full-screen job's keys go to its region, not to the pane (`legacy-job`).
+  there. A full-screen job's keys go to its region, not to the pane (`legacy-job`, `full-screen`).
+- **Full-screen jobs.** `[legacy-job IMAGE ARGS FUEL MEMORY]` runs the legacy adapter around a POSIX
+  program as the line's full-screen job (theSherwood/unir#369); `[full-screen IMAGE ARGS FUEL
+  MEMORY]` runs `IMAGE` as one that draws its own region ("A full-screen job's loop" above), given
+  the clock if the shell holds one, and a session with the store as `store` if the shell holds a
+  desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Each screen the job reports
+  replaces the last in the line's live grid block, and the line's value is the job's exit status.
 - **References.** A reference activated in the transcript runs `open NAME` as a job, `NAME` the
   reference's, which shows only its output: the profile says what opening a name means.
 - **Waiting.** The shell opens its pane with the notification its events signal (`[service "pane"

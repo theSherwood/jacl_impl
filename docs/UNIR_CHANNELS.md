@@ -138,7 +138,7 @@ runtime/unir/         vendored from unir: the C ABI's unit and headers, the stor
   one commit's C ABI talks to the store vat of the same commit.
 - **The TEMEN pins.** The unit and the images were translated by unir's `vendor/temen`, and this
   repo's temen decodes and runs them, so the two must share temen's wire format and IR. They are
-  one temen today: unir 044d2a3 pins temen fdeffd2, as this repo does. They may differ otherwise,
+  one temen today: unir 31ace05 pins temen fdeffd2, as this repo does. They may differ otherwise,
   where neither `temen-encode` nor temen's instruction set changed between them. A re-vendor checks
   this before it moves `UNIR_REV`.
 - **Later:** the runtime itself can join the base, laid out once with the unit. That gives #250's

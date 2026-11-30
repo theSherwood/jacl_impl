@@ -755,8 +755,10 @@ typedef enum {
   HEAD_SERVICE_SCHEMA,
 
   /* A replica's home, carried for a sync held elsewhere, and a job's one wait
-   * (runtime/home_unir.c; jacl_impl#295) */
+   * (runtime/job_unir.c; jacl_impl#295) */
   HEAD_HOME, HEAD_HOME_LIMITS, HEAD_HOME_PUT, HEAD_HOME_NEXT, HEAD_HOME_ENDED, HEAD_JOB_WAIT,
+  /* A full-screen job's region, and the shell's job that draws its own (jacl_impl#295) */
+  HEAD_REGION, HEAD_REGION_PRESENT, HEAD_REGION_NEXT, HEAD_REGION_CLOSE, HEAD_FULL_SCREEN,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;

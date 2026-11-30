@@ -85,8 +85,8 @@ fn compile_driver_defs(driver_abs: &str, defines: &[&str]) -> PathBuf {
 }
 
 /// The C at `src` compiled to textual IR as the runtime is compiled: with `JACL_UNIR`, so channels
-/// run on Unir edges (docs/UNIR_CHANNELS.md). Returns the IR's path.
-fn compile_unir_c(src: &str) -> PathBuf {
+/// run on Unir edges (docs/UNIR_CHANNELS.md), and `defines` (each a `-D`). Returns the IR's path.
+fn compile_unir_c(src: &str, defines: &[&str]) -> PathBuf {
     let tag = format!("{}_{:?}", std::process::id(), std::thread::current().id());
     let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
     let stem = std::path::Path::new(src).file_stem().and_then(|s| s.to_str()).unwrap_or("unit");
@@ -94,6 +94,7 @@ fn compile_unir_c(src: &str) -> PathBuf {
     let status = Command::new("clang")
         .args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
         .args(["-DJACL_UNIR", "--target=x86_64-unknown-linux-gnu"])
+        .args(defines.iter().map(|d| format!("-D{d}")))
         .arg("-I").arg(RUNTIME_DIR)
         .arg(src)
         .arg("-o").arg(&ll)
@@ -323,13 +324,23 @@ pub fn link_image(
 /// capability imports (`write`, …) stay in the linked module's manifest, and the host binds them
 /// at `instantiate_with_imports` time.
 pub fn translate_runtime() -> temen_llvm::Translated {
-    translate_c_unit(&format!("{RUNTIME_DIR}/jaclrt.c"))
+    translate_runtime_with(&[])
+}
+
+/// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: a test's
+/// build, such as one whose scheduler holds its lock longer (`JACL_SCHED_HOLD`, `sched.c`).
+pub fn translate_runtime_with(defines: &[&str]) -> temen_llvm::Translated {
+    translate_unir_c(&format!("{RUNTIME_DIR}/jaclrt.c"), defines)
 }
 
 /// The C at `src` compiled as the runtime is ([`compile_unir_c`]) and translated as a link unit
 /// ([`translate_unit`]).
 pub fn translate_c_unit(src: &str) -> temen_llvm::Translated {
-    let ll = compile_unir_c(src);
+    translate_unir_c(src, &[])
+}
+
+fn translate_unir_c(src: &str, defines: &[&str]) -> temen_llvm::Translated {
+    let ll = compile_unir_c(src, defines);
     let t = translate_unit(&ll);
     // Each is megabytes, written per call: left behind, a test suite's runs fill the disk.
     let _ = std::fs::remove_file(&ll);

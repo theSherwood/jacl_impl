@@ -1,0 +1,61 @@
+##
+## drawn — a full-screen job (jacl_impl#295) that `shell.jacl` runs with `full-screen`: it draws in
+## its own region, and keeps what it shows in the store through the session it was given beside
+## the region (theSherwood/unir#374, unir#624). It commits a line to ref `job/drawn`, reads the line
+## back through the session, and draws the bytes it read on the region's first row, at the size
+## the region gave it. It ends once `q` is typed into the region, and its last frame is the job's
+## block. A failed check is its error value, which fails the job.
+##
+
+## The payload of reply REQ's variant KIND; any other reply fails the job.
+proc ask {s, req, kind} {
+  def r [service-call $s $req]
+  assert [not [error? $r]]
+  assert [map-has $r $kind]
+  map-get $r $kind
+}
+
+proc main {} {
+  ## The region and the store session share the job's notification, `region.n` (decision #374.3).
+  def r [region "region" "region.n"]
+  assert [not [error? $r]]
+  def s [service "store" "region.n"]
+  assert [not [error? $s]]
+  def edit [map "at" 0 "delete" 0 "insert" "drawn by a job"]
+  def v [ask $s [map "Commit" [map "name" "job/drawn" "base" $nil "edits" [vec $edit]]] "Version"]
+  def len [map-get [ask $s [map "Info" $v] "Info"] "len"]
+  def text [ask $s [map "Read" [map "version" $v "at" 0 "len" $len]] "Data"]
+  ## Its size comes first, an event of kind 1 (UNIR_EVENT_SIZE): the unir_event's u32s are its
+  ## kind, then its rows and columns, then a key's code.
+  def [Buf 32 u32] ev
+  mut k [region-next $r $ev]
+  while [!= $k 1] {
+    assert [not [error? $k]]
+    if [== $k $nil] { job-wait 10000000000 }
+    set k [region-next $r $ev]
+  }
+  def rows $ev->1
+  def cols $ev->2
+  assert [<= [* $rows $cols] 1920]
+  ## Each cell four u32s: its character, its colour, the colour behind it and its style. Blank
+  ## but for the bytes read back, on the first row.
+  def [Buf 7680 u32] cells
+  mut i 0
+  while [< $i [buf-len $text]] {
+    buf-set $cells [* $i 4] [index $text $i]
+    set i [+ $i 1]
+  }
+  assert [== [region-present $r $cells $rows $cols -1 -1] $nil]
+  ## Until `q` (113) is typed, an event of kind 2 (UNIR_EVENT_KEY).
+  mut typed 0
+  while [!= $typed 113] {
+    set k [region-next $r $ev]
+    assert [not [error? $k]]
+    if [== $k $nil] { job-wait 10000000000 }
+    if [== $k 2] { set typed $ev->3 }
+  }
+  region-close $r
+  0
+}
+
+main

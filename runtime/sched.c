@@ -124,14 +124,28 @@ static int   jacl_task_stack_nfree = -1;   /* -1 = uninitialized */
  * (FiberFault: running fiber on another vCPU), so park_if_requested no-ops in-task. A waiter
  * waits until sunlock wakes it: the holder never waits or parks for a collection meanwhile. */
 static int32_t jacl_sched_lock;
+/* A test's spin inside every hold of the lock, that many turns (`JACL_SCHED_HOLD`), so that the
+ * waits behind a holder a race needs come at once
+ * (codegen.rs::a_fiber_waiting_on_the_scheduler_lock_strands_no_worker). 0 in every other build. */
+#ifndef JACL_SCHED_HOLD
+#define JACL_SCHED_HOLD 0
+#endif
 static void slock(void) {
   while (__vm_atomic_cas32(&jacl_sched_lock, 0, 1) != 0) {
     jacl_gc_safepoint();                 /* fiber context: suspend for the collection */
     jacl_gc_worker_park_if_requested();  /* bare context: park the vCPU (no-op in-task) */
     __vm_wait32(&jacl_sched_lock, 1, -1);
   }
+#if JACL_SCHED_HOLD
+  for (volatile long i = 0; i < JACL_SCHED_HOLD; i++) {}
+#endif
 }
-static void sunlock(void) { __vm_atomic_store32(&jacl_sched_lock, 0); __vm_notify(&jacl_sched_lock, 1); }
+/* Wakes every waiter, not one. A fiber that waits for the lock parks in temen and runs only when
+ * its own worker re-polls it (repoll_blocked), and that worker may itself be waiting here, to file
+ * the fiber as blocked: one wake that went to the fiber left the lock free and the rest asleep
+ * (jacl_impl#299). The waiters are the workers and their blocked fibers, a handful, and each holds
+ * the lock briefly, so waking them all costs little. */
+static void sunlock(void) { __vm_atomic_store32(&jacl_sched_lock, 0); __vm_notify(&jacl_sched_lock, 1 << 30); }
 
 /* stack pool (called under slock) */
 static void *grab_task_stack(void) {
