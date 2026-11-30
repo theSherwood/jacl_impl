@@ -1,0 +1,10 @@
+# expect: 81985529216486895
+# expect: 1
+# [entropy] is 64 random bits, the granted "entropy" capability's op 0: here an entropy the test
+# grants, which counts up from 0x0123456789abcdef, so the bits are wider than 32. Ungranted, it is
+# a catchable error.
+def e0 [entropy]
+if [error? $e0] { print "no entropy" } else {
+  print [to-string $e0]
+  print [- [entropy] $e0]
+}

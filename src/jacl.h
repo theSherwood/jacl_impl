@@ -722,7 +722,7 @@ typedef enum {
   HEAD_STDIN, HEAD_STDOUT, HEAD_STDERR, HEAD_ARGS, HEAD_EMIT,
 
   /* Job control on Futures (docs/UNIR_PIPELINES.md); `cancel` is HEAD_CANCEL */
-  HEAD_SUSPEND, HEAD_RESUME, HEAD_DONE_Q, HEAD_CLOCK,
+  HEAD_SUSPEND, HEAD_RESUME, HEAD_DONE_Q, HEAD_CLOCK, HEAD_ENTROPY,
 
   /* The environment a vat's children are spawned with (docs/CTX_ENV.md) */
   HEAD_WITH_ENV,

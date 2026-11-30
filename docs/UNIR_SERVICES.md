@@ -439,3 +439,8 @@ engines, its profile defining the session's commands.
 (`runtime/clockcap.c`), and an error where no clock is granted. temen's own clock is deterministic;
 in unir's session this is the clock its host stamps keys and frames with, so a job can say when it
 wrote what a frame shows, as the session's benchmark needs (`codegen.rs::clock_reads_the_granted_clock`).
+
+`[entropy]` is 64 random bits, the granted `entropy` capability's op 0 (`runtime/entropycap.c`,
+#300), and an error where none is granted. temen has no randomness of its own; unir's host grants
+every vat its entropy, which a program draws its store's source (unir §9.3) and its own ids from
+(`codegen.rs::entropy_reads_the_granted_entropy`).

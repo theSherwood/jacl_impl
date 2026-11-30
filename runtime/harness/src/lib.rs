@@ -327,8 +327,9 @@ pub fn translate_runtime() -> temen_llvm::Translated {
     translate_runtime_with(&[])
 }
 
-/// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: a test's
-/// build, such as one whose scheduler holds its lock longer (`JACL_SCHED_HOLD`, `sched.c`).
+/// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: the build
+/// of an application that serves unir's heap itself (`JACL_UNIR_APP_HEAP`, `chan_unir.c`, #301),
+/// or a test's, such as one whose scheduler holds its lock longer (`JACL_SCHED_HOLD`, `sched.c`).
 pub fn translate_runtime_with(defines: &[&str]) -> temen_llvm::Translated {
     translate_unir_c(&format!("{RUNTIME_DIR}/jaclrt.c"), defines)
 }

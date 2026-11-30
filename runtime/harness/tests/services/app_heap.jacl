@@ -1,0 +1,11 @@
+##
+## app_heap — a program linked beside an application that serves unir's heap itself (#301): its
+## runtime was built without its own (`jacl_units --app-heap`), so its channel's ends, which unir's
+## unit allocates, are in `app_heap.c`'s heap, which counts them.
+##
+extern app_heap_count {} i64
+
+def {w, r} [channel]
+write $w "through the application's heap"
+print [buf-string [read $r 100]]
+print [> [app_heap_count] 0]

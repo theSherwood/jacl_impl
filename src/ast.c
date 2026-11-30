@@ -145,7 +145,7 @@ typedef enum {
   HEAD_STDIN, HEAD_STDOUT, HEAD_STDERR, HEAD_ARGS, HEAD_EMIT,
 
   /* Job control on Futures (docs/UNIR_PIPELINES.md); `cancel` is HEAD_CANCEL */
-  HEAD_SUSPEND, HEAD_RESUME, HEAD_DONE_Q, HEAD_CLOCK,
+  HEAD_SUSPEND, HEAD_RESUME, HEAD_DONE_Q, HEAD_CLOCK, HEAD_ENTROPY,
 
   /* The environment a vat's children are spawned with (docs/CTX_ENV.md) */
   HEAD_WITH_ENV,
@@ -295,6 +295,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "unwatch", 7) == 0) return HEAD_UNWATCH;
       if (memcmp(s, "suspend", 7) == 0) return HEAD_SUSPEND;
       if (memcmp(s, "channel", 7) == 0) return HEAD_CHANNEL;
+      if (memcmp(s, "entropy", 7) == 0) return HEAD_ENTROPY;
       if (memcmp(s, "service", 7) == 0) return HEAD_SERVICE;
       if (memcmp(s, "vec-get", 7) == 0) return HEAD_VEC_GET;
       if (memcmp(s, "vec-len", 7) == 0) return HEAD_VEC_LEN;
