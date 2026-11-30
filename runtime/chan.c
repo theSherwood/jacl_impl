@@ -264,6 +264,7 @@ JaclVal jacl_chan_close(JaclVal ch) {
 #include "chan_unir.c"
 #include "value.c"
 #include "service_unir.c"
+#include "home_unir.c"
 #include "transcript_unir.c"
 #include "pipe_unir.c"
 #else
@@ -290,6 +291,12 @@ JaclVal jacl_service_call(JaclVal s, JaclVal r) { (void)s; (void)r; return chan_
 JaclVal jacl_service_event(JaclVal s, JaclVal w) { (void)s; (void)w; return chan_err("service-event: unavailable without vats"); }
 JaclVal jacl_service_send(JaclVal s, JaclVal m) { (void)s; (void)m; return chan_err("service-send: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
+JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
+JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }
+JaclVal jacl_home_put(JaclVal h, JaclVal b, JaclVal n) { (void)h; (void)b; (void)n; return chan_err("home-put: unavailable without vats"); }
+JaclVal jacl_home_next(JaclVal h, JaclVal b) { (void)h; (void)b; return chan_err("home-next: unavailable without vats"); }
+JaclVal jacl_home_ended(JaclVal h) { (void)h; return chan_err("home-ended: unavailable without vats"); }
+JaclVal jacl_job_wait(JaclVal ns) { (void)ns; return chan_err("job-wait: unavailable without vats"); }
 JaclVal jacl_service_schema(JaclVal s, JaclVal n) { (void)s; (void)n; return chan_err("service-schema: unavailable without vats"); }
 JaclVal jacl_transcript(JaclVal n, JaclVal t, JaclVal l) { (void)n; (void)t; (void)l; return chan_err("transcript: unavailable without vats"); }
 JaclVal jacl_transcript_line(JaclVal t, JaclVal x) { (void)t; (void)x; return chan_err("transcript-line: unavailable without vats"); }

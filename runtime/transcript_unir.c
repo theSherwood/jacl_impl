@@ -785,7 +785,7 @@ JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memor
   }
   /* It holds the vat until the activator has answered and the adapter is spawned. */
   unir_job *job = jobs ? unir_job_open(vat, jobs, id, module, 0, (const uint8_t *)ab,
-                                       (uint64_t)al, g, gn, (uint64_t)f, (uint64_t)m,
+                                       (uint64_t)al, g, gn, 0, 0, (uint64_t)f, (uint64_t)m,
                                        JACL_JOB_ANSWER_NS, &st)
                        : 0;
   vat_give();

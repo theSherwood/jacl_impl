@@ -2396,13 +2396,15 @@ fn pipelines_run_on_temen() {
 const EDITOR_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/editor.jacl");
 const FILES_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/files.jacl");
 
-/// Runs the JACL program at `path` as the one client of unir's store vat, twice on one store
-/// directory (sessions 1 and 2), on every engine: the vendored vat is the root, persisting to a
-/// directory granted as `fs`, and the program is spawned with the store granted as `store`.
-/// Self-checking: a failed check is the client's error status, which fails the test. Calls
-/// `check` with each engine and each run's report: ref `doc`'s text and the version count.
-fn serve_twice(path: &str, check: impl Fn(temen_run::Backend, [Vec<String>; 2])) {
-    let (linked, entry) = emit_and_link_file(path);
+/// Runs the JACL program at `path`, linked with the units in `with` (its externs' C, say), as the
+/// one client of unir's store vat, twice on one store directory (sessions 1 and 2), on every
+/// engine: the vendored vat is the root, persisting to a directory granted as `fs`, with the
+/// host's clock ([`host_clock`]), and the program is spawned with the store granted as `store`,
+/// and the clock. Self-checking: a failed check is the client's error status, which fails the
+/// test. Calls `check` with each engine and each run's report: ref `doc`'s text and the version
+/// count.
+fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backend, [Vec<String>; 2])) {
+    let (linked, entry) = link_program(path, emit_file(path), with);
     let client = temen_ir::synth_manifest_child_start(linked, entry, false)
         .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
     let log2 = client.memory.map(|m| m.size_log2).expect("a window");
@@ -2437,8 +2439,9 @@ fn serve_twice(path: &str, check: impl Fn(temen_run::Backend, [Vec<String>; 2]))
                 ..Default::default()
             };
             let fs = temen_run::fs::host_fs(dir.clone());
+            let caps = [("fs", fs), ("clock", host_clock())];
             let run = inst
-                .run_with_caps_and_host(backend, &config, &[("fs", fs)], Some(&mut grant))
+                .run_with_caps_and_host(backend, &config, &caps, Some(&mut grant))
                 .unwrap_or_else(|e| panic!("run the store vat on {backend:?}: {e}"));
             let out = String::from_utf8_lossy(&run.stdout).into_owned();
             // The vat's report is its last three lines (a client may print before it).
@@ -2467,7 +2470,7 @@ fn an_editor_keeps_its_document_in_the_store_vat() {
     // A JACL program as a client of unir's store vat (docs/UNIR_SERVICES.md, theSherwood/unir#51):
     // the editor types, undoes, redoes, branches and saves, then after the restart finds what it
     // saved and not what it typed after.
-    serve_twice(EDITOR_JACL, |backend, [first, second]| {
+    serve_twice(EDITOR_JACL, Vec::new(), |backend, [first, second]| {
         // 11 versions typed, 6 more on the branch, 3 unsaved, and the System the vat runs as
         // (ref `sys/serve`, theSherwood/unir#262): its document, and the composition the ref
         // names, which pins it (theSherwood/unir decision #262.13).
@@ -2483,13 +2486,46 @@ fn a_directory_of_files_lives_in_the_store_vat() {
     // A versioned directory (theSherwood/unir#57, #65): files written on refs of their own, then
     // committed into directory `root` twice; after the restart the tree is as committed and the
     // first commit still holds the first version of main.
-    serve_twice(FILES_JACL, |backend, [first, second]| {
+    serve_twice(FILES_JACL, Vec::new(), |backend, [first, second]| {
         // Four file versions (main twice), two directory versions and the System's two, its
         // document and the composition that pins it (theSherwood/unir#262, decision #262.13);
         // nothing on `doc`.
         assert_eq!(first, ["doc \"\"", "versions 8"], "{backend:?}");
         // And the second session's System, two more, which names that session.
         assert_eq!(second, ["doc \"\"", "versions 10"], "{backend:?}");
+    });
+}
+
+/// The host's clock, as a unir host grants one: op 0 the nanoseconds since the Unix epoch, so a
+/// time read in one run is never read again in the next.
+fn host_clock() -> temen_run::HostCap {
+    temen_run::HostCap::host_proc(0, |_, _| {
+        let read: temen_interp::HostProc = Box::new(|_, _, out, _, _| {
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            temen_interp::put_results(out, &[since.map_or(0, |d| d.as_nanos() as i64)])
+        });
+        Some((read, temen_interp::CapState::Stateless))
+    })
+}
+
+const HELD_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/held.jacl");
+const HELD_C: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/held.c");
+
+#[test]
+fn a_sync_held_elsewhere_carries_its_frames_through_a_home() {
+    // jacl_impl#295: a program whose replica's sync is held outside JACL, as an editor's core holds
+    // its own (theSherwood/nisaba#48), carries the sync's frames over the store session it was
+    // granted (`home`, `home-put`, `home-next`), waiting for the home or the sync's time in
+    // `job-wait`. The store and the sync are `held.c`'s, linked beside it. Each run pulls `doc`,
+    // then writes to it and forwards the commit, which the vat then holds.
+    let core = jacl_runtime_harness::translate_c_unit(HELD_C);
+    let core = LinkUnit { module: core.module, exports: core.exports, ..Default::default() };
+    serve_twice(HELD_JACL, vec![core], |backend, [first, second]| {
+        // `hello`; the writer's outcome (theSherwood/unir#187), in the outcomes ref the home makes
+        // empty for its first, then that row; and the System's two (theSherwood/unir#262).
+        assert_eq!(first, ["doc \"hello\"", "versions 5"], "{backend:?}");
+        // ` world` and its outcome's row, and the second session's System, two more.
+        assert_eq!(second, ["doc \"hello world\"", "versions 9"], "{backend:?}");
     });
 }
 

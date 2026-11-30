@@ -754,6 +754,10 @@ typedef enum {
   /* One entry of a service's schema, for a transcript block (theSherwood/unir decision #282.5) */
   HEAD_SERVICE_SCHEMA,
 
+  /* A replica's home, carried for a sync held elsewhere, and a job's one wait
+   * (runtime/home_unir.c; jacl_impl#295) */
+  HEAD_HOME, HEAD_HOME_LIMITS, HEAD_HOME_PUT, HEAD_HOME_NEXT, HEAD_HOME_ENDED, HEAD_JOB_WAIT,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
