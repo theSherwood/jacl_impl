@@ -202,9 +202,7 @@ fn the_shell_runs_each_line_in_its_own_domain() {
     // domain, on the Jit capability unir's store vat passes it, as a task whose output goes to its
     // blocks of the transcript. A line sees what the lines before it defined; programs run as jobs,
     // their typed output shown as values; and jobs run in the background, stop, resume and end.
-    let (client, log2) =
-        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("the image");
-    let programs: Vec<(&str, temen_ir::Module)> = ["gen", "upcase", "nums", "forever", "sink"]
+    let programs = ["gen", "upcase", "nums", "forever", "sink"]
         .into_iter()
         .map(|name| {
             let path = format!("{PROGRAMS}/{name}.jacl");
@@ -213,6 +211,19 @@ fn the_shell_runs_each_line_in_its_own_domain() {
             (name, image)
         })
         .collect();
+    shell_sessions(programs, SHELL_SCRIPT, check_shell_session);
+}
+
+/// Runs `script` against `shell.jacl` in a pane on every engine, the shell granted `programs` as
+/// `bin.NAME`, and checks each engine's output with `check`. Each engine runs on a thread of its
+/// own, so one's failure is reported and the rest still run.
+fn shell_sessions(
+    programs: Vec<(&'static str, temen_ir::Module)>,
+    script: &'static [(&'static str, &'static str, usize)],
+    check: fn(temen_run::Backend, &str),
+) {
+    let (client, log2) =
+        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("the image");
     let programs = std::sync::Arc::new(programs);
     let mut failed = Vec::new();
     for backend in [
@@ -221,24 +232,27 @@ fn the_shell_runs_each_line_in_its_own_domain() {
         temen_run::Backend::Jit,
     ] {
         let (client, programs) = (client.clone(), std::sync::Arc::clone(&programs));
-        // Each engine on its own thread, so one's failure is reported and the rest still run.
-        if std::thread::spawn(move || shell_session(&client, log2, &programs, backend))
-            .join()
-            .is_err()
-        {
+        let session = move || {
+            let out = shell_session(&client, log2, &programs, backend, script);
+            check(backend, &out);
+        };
+        if std::thread::spawn(session).join().is_err() {
             failed.push(backend);
         }
     }
     assert!(failed.is_empty(), "failed on {failed:?}");
 }
 
-/// One scripted session of `shell.jacl` in a pane on `backend`, checked.
+/// One session of `shell.jacl` in a pane on `backend`, its terminal typing `script`: each step's
+/// keys, typed once the terminal has been sent the step's marker at least that many times. Its
+/// output, once the terminal, the viewer, the view and the shell all ended well.
 fn shell_session(
     client: &temen_ir::Module,
     log2: u8,
     programs: &[(&'static str, temen_ir::Module)],
     backend: temen_run::Backend,
-) {
+    script: &'static [(&'static str, &'static str, usize)],
+) -> String {
     use jacl_runtime_harness::pane;
     use std::sync::{Arc, Mutex};
     let dir = std::env::temp_dir().join(format!("jacl_shell_{}_{backend:?}", std::process::id()));
@@ -262,7 +276,7 @@ fn shell_session(
             }));
             let keys = Arc::clone(&keys);
             h.set_stdin_source(Box::new(move || {
-                let (typed, marker, times) = *SHELL_SCRIPT.get(step)?;
+                let (typed, marker, times) = *script.get(step)?;
                 if keys.lock().unwrap().matches(marker).count() < times {
                     return None;
                 }
@@ -308,6 +322,11 @@ fn shell_session(
         !is_jacl_error(status[3]) && status[3] != -1,
         "{backend:?}: shell.jacl failed: {out:?}"
     );
+    out
+}
+
+/// `the_shell_runs_each_line_in_its_own_domain`'s checks of a session's output.
+fn check_shell_session(backend: temen_run::Backend, out: &str) {
     let at = |s: &str| {
         out.find(s)
             .unwrap_or_else(|| panic!("{backend:?}: no {s:?} in {out:?}"))
@@ -382,4 +401,39 @@ fn shell_session(
         at("looping") < at(&format!("stopped  {looping}")) && cancelled(looping),
         "{backend:?}"
     );
+}
+
+const DRAWN_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/drawn.jacl");
+
+/// The scripted terminal for a full-screen job: the shell runs `drawn.jacl` with `full-screen`, and
+/// `q` is typed into the job's region once the region shows what the job read back from the store.
+/// The job ends, the line prints, and the shell quits.
+const FULL_SCREEN_SCRIPT: &[(&str, &str, usize)] = &[
+    (
+        "full-screen \"bin.drawn\" \"\" 10000000000 1073741824; print [concat \"job \" \"done\"]\r",
+        "$ ",
+        1,
+    ),
+    ("q", "drawn by a job", 1),
+    ("quit\r", "job done", 1),
+];
+
+#[test]
+fn a_full_screen_job_draws_its_region_and_keeps_its_store() {
+    // jacl_impl#295: `full-screen` runs a JACL program as the line's full-screen job, in a region
+    // the shell's jobs session gives it, with a session with the store beside the region
+    // (theSherwood/unir#374, #624), as an editor runs (theSherwood/nisaba#48). The job commits a
+    // line through its session and reads it back, then draws what it read at the size its region
+    // gave it (`region`, `region-next`, `region-present`), waiting in `job-wait`. A key typed into
+    // the region ends it (`region-close`), and the line goes on.
+    let (image, _) = jacl_runtime_harness::child_image(Path::new(DRAWN_JACL))
+        .unwrap_or_else(|e| panic!("drawn.jacl: {e}"));
+    shell_sessions(vec![("drawn", image)], FULL_SCREEN_SCRIPT, |backend, out| {
+        // The region showed the bytes read back through the job's store session; and once the job
+        // ended, its last frame was its block in the transcript, drawn there again.
+        let shown = out.matches("drawn by a job").count();
+        assert!(shown >= 2, "{backend:?}: the job's frame shown {shown} times: {out:?}");
+        let done = out.find("job done").expect("the line went on");
+        assert!(out.find("drawn by a job").is_some_and(|at| at < done), "{backend:?}: {out:?}");
+    });
 }

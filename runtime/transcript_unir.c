@@ -661,7 +661,13 @@ JaclVal jacl_transcript_job_end(JaclVal s, JaclVal complete) {
  *       The terminal shows the region over the whole display while the program runs, and the
  *       keys typed go to it, not to the shell. Each screen the adapter reports replaces the last
  *       in the job's live grid block. The adapter's exit status, or an error. Cancelled, it kills
- *       the adapter first. */
+ *       the adapter first.
+ *   [full-screen IMAGE ARGS FUEL MEMORY]
+ *       in a job: IMAGE run with ARGS as the job's full-screen job, as `legacy-job` runs the
+ *       adapter, drawing its own region ([region], job_unir.c; jacl_impl#295). It is given the
+ *       clock if the shell holds one, and a session with the store as `store` if the shell holds
+ *       a desk for them, `store-jobs` (theSherwood/unir#374, #624). Its exit status, or an
+ *       error. */
 #define JACL_HANDLERS 16u
 #define JACL_SCREEN (128u << 10)   /* the largest screen, a message of the grid's */
 static int64_t jacl_handlers[JACL_HANDLERS];
@@ -753,15 +759,26 @@ static int64_t job_region_named(JaclVal s, const unir_schema *grid) {
   return r < 0 ? r : 0;
 }
 
-/* [legacy-job IMAGE ARGS FUEL MEMORY] */
-JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memory) {
+/* The shell's desk for its jobs' sessions with the store (theSherwood/unir#374, #624), opened on
+ * first use if the shell holds one, under the vat's lock. */
+static unir_jobs *jacl_unir_store_jobs;
+
+/* The line's full-screen job (theSherwood/unir#369): IMAGE run with ARGS in a region the shell's
+ * jobs session gives it, granted FUEL and MEMORY. The terminal shows the region over the whole
+ * display while it runs, the keys typed go to it, and each screen it reports replaces the last in
+ * the job's live grid block. The legacy adapter (`adapter`) is passed the program's terminal; a
+ * job that draws its own region, the clock if the shell holds one, and a session with the store
+ * as `store` if the shell holds a desk for them (`store-jobs`). Both are passed this vat's output.
+ * Its exit status, or an error naming `what`. Cancelled, it kills the job first. */
+static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, JaclVal fuel,
+                               JaclVal memory, int adapter) {
   int64_t f, m;
   if (!jaclrt_is_string(args) || !jacl_int_val_checked(fuel, &f) ||
       !jacl_int_val_checked(memory, &m) || f < 0 || m < 0)
-    return chan_err("legacy-job: an image, its arguments and a budget");
+    return end_err(what, "an image, its arguments and a budget");
   JaclVal s;
   JaclJob *named;
-  if (!job_named(&s) || !(named = job_of_handle(s))) return chan_err("legacy-job: only in a job");
+  if (!job_named(&s) || !(named = job_of_handle(s))) return end_err(what, "only in a job");
   uint32_t id = named->job;   /* the region's id: the job's number */
   static unir_schema *grid;
   if (!grid) grid = unir_schema_grid();
@@ -771,26 +788,34 @@ JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memor
   JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
   uint8_t *screen = (uint8_t *)fb_data(keep[0]);
   unir_vat *vat = al >= 0 && grid ? granted(image, &module) : 0;
-  if (!vat) return chan_err("legacy-job: no image granted by that name");
+  if (!vat) return end_err(what, "no image granted by that name");
   int64_t st = 0;
   if (!jacl_unir_jobs) jacl_unir_jobs = unir_jobs_open(vat, "jobs", 4, &st);
   unir_jobs *jobs = jacl_unir_jobs;
-  /* The program's terminal and this vat's output, passed on to the adapter. */
   unir_grant g[3];
   uint64_t gn = 0;
+  unir_job_session session[1];
+  uint64_t sn = 0;
   if (jobs) {
     job_pass(vat, "stdout", 6, g, &gn);
-    job_pass(vat, "pty", 3, g, &gn);
-    job_pass(vat, "pty.bell", 8, g, &gn);
+    if (adapter) {
+      job_pass(vat, "pty", 3, g, &gn);
+      job_pass(vat, "pty.bell", 8, g, &gn);
+    } else {
+      job_pass(vat, "clock", 5, g, &gn);
+      if (!jacl_unir_store_jobs) jacl_unir_store_jobs = unir_jobs_open(vat, "store-jobs", 10, &st);
+      if (jacl_unir_store_jobs)
+        session[sn++] = (unir_job_session){jacl_unir_store_jobs, "store", 5, 0, 0};
+    }
   }
-  /* It holds the vat until the activator has answered and the adapter is spawned. */
+  /* It holds the vat until the activator has answered and the job is spawned. */
   unir_job *job = jobs ? unir_job_open(vat, jobs, id, module, 0, (const uint8_t *)ab,
-                                       (uint64_t)al, g, gn, 0, 0, (uint64_t)f, (uint64_t)m,
-                                       JACL_JOB_ANSWER_NS, &st)
+                                       (uint64_t)al, g, gn, session, sn, (uint64_t)f,
+                                       (uint64_t)m, JACL_JOB_ANSWER_NS, &st)
                        : 0;
   vat_give();
-  if (!jobs) return chan_err("legacy-job: no jobs session granted as `jobs`");
-  if (!job) return chan_err("legacy-job: the job's region did not open");
+  if (!jobs) return end_err(what, "no jobs session granted as `jobs`");
+  if (!job) return end_err(what, "the job's region did not open");
   int64_t failed = job_region_named(s, grid);
   int woken = jacl_unir_note != 0;
   while (!failed) {
@@ -833,8 +858,18 @@ JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memor
   vat = vat_take();
   st = unir_job_close(vat, jobs, job);
   vat_give();
-  if (failed) return chan_err("legacy-job: the job failed");
+  if (failed) return end_err(what, "the job failed");
   return jacl_int_result(st);
+}
+
+/* [legacy-job IMAGE ARGS FUEL MEMORY] */
+JaclVal jacl_legacy_job(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memory) {
+  return full_screen_job("legacy-job", image, args, fuel, memory, 1);
+}
+
+/* [full-screen IMAGE ARGS FUEL MEMORY] */
+JaclVal jacl_full_screen(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memory) {
+  return full_screen_job("full-screen", image, args, fuel, memory, 0);
 }
 
 /* At exit, once the pane is closed: a handler ends when a person closes it, and this vat after

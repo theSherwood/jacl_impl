@@ -178,8 +178,10 @@ typedef enum {
   HEAD_SERVICE_SCHEMA,
 
   /* A replica's home, carried for a sync held elsewhere, and a job's one wait
-   * (runtime/home_unir.c; jacl_impl#295) */
+   * (runtime/job_unir.c; jacl_impl#295) */
   HEAD_HOME, HEAD_HOME_LIMITS, HEAD_HOME_PUT, HEAD_HOME_NEXT, HEAD_HOME_ENDED, HEAD_JOB_WAIT,
+  /* A full-screen job's region, and the shell's job that draws its own (jacl_impl#295) */
+  HEAD_REGION, HEAD_REGION_PRESENT, HEAD_REGION_NEXT, HEAD_REGION_CLOSE, HEAD_FULL_SCREEN,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -287,6 +289,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "cancel", 6) == 0) return HEAD_CANCEL;
       if (memcmp(s, "resume", 6) == 0) return HEAD_RESUME;
       if (memcmp(s, "extern", 6) == 0) return HEAD_EXTERN;
+      if (memcmp(s, "region", 6) == 0) return HEAD_REGION;
       return HEAD_NONE;
     case 7:
       if (memcmp(s, "unwatch", 7) == 0) return HEAD_UNWATCH;
@@ -366,6 +369,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "assert-type", 11) == 0) return HEAD_ASSERT_TYPE;
       if (memcmp(s, "delete-file", 11) == 0) return HEAD_DELETE_FILE;
       if (memcmp(s, "home-limits", 11) == 0) return HEAD_HOME_LIMITS;
+      if (memcmp(s, "region-next", 11) == 0) return HEAD_REGION_NEXT;
+      if (memcmp(s, "full-screen", 11) == 0) return HEAD_FULL_SCREEN;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
@@ -375,6 +380,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "service-call", 12) == 0) return HEAD_SERVICE_CALL;
       if (memcmp(s, "handler-open", 12) == 0) return HEAD_HANDLER_OPEN;
       if (memcmp(s, "service-send", 12) == 0) return HEAD_SERVICE_SEND;
+      if (memcmp(s, "region-close", 12) == 0) return HEAD_REGION_CLOSE;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
@@ -384,6 +390,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "service-schema", 14) == 0) return HEAD_SERVICE_SCHEMA;
       if (memcmp(s, "transcript-end", 14) == 0) return HEAD_TRANSCRIPT_END;
       if (memcmp(s, "transcript-job", 14) == 0) return HEAD_TRANSCRIPT_JOB;
+      if (memcmp(s, "region-present", 14) == 0) return HEAD_REGION_PRESENT;
       return HEAD_NONE;
     case 15:
       if (memcmp(s, "transcript-line", 15) == 0) return HEAD_TRANSCRIPT_LINE;
