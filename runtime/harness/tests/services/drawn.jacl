@@ -1,7 +1,7 @@
 ##
 ## drawn — a full-screen job (jacl_impl#295) that `shell.jacl` runs with `full-screen`: it draws in
 ## its own region, and keeps what it shows in the store through the session it was given beside
-## the region (theSherwood/unir#374, #624). It commits a line to ref `job/drawn`, reads the line
+## the region (theSherwood/unir#374, unir#624). It commits a line to ref `job/drawn`, reads the line
 ## back through the session, and draws the bytes it read on the region's first row, at the size
 ## the region gave it. It ends once `q` is typed into the region, and its last frame is the job's
 ## block. A failed check is its error value, which fails the job.

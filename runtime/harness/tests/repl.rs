@@ -422,10 +422,10 @@ const FULL_SCREEN_SCRIPT: &[(&str, &str, usize)] = &[
 fn a_full_screen_job_draws_its_region_and_keeps_its_store() {
     // jacl_impl#295: `full-screen` runs a JACL program as the line's full-screen job, in a region
     // the shell's jobs session gives it, with a session with the store beside the region
-    // (theSherwood/unir#374, #624), as an editor runs (theSherwood/nisaba#48). The job commits a
-    // line through its session and reads it back, then draws what it read at the size its region
-    // gave it (`region`, `region-next`, `region-present`), waiting in `job-wait`. A key typed into
-    // the region ends it (`region-close`), and the line goes on.
+    // (theSherwood/unir#374, unir#624), as an editor runs (theSherwood/nisaba#48). The job
+    // commits a line through its session and reads it back, then draws what it read at the size
+    // its region gave it (`region`, `region-next`, `region-present`), waiting in `job-wait`. A
+    // key typed into the region ends it (`region-close`), and the line goes on.
     let (image, _) = jacl_runtime_harness::child_image(Path::new(DRAWN_JACL))
         .unwrap_or_else(|e| panic!("drawn.jacl: {e}"));
     shell_sessions(vec![("drawn", image)], FULL_SCREEN_SCRIPT, |backend, out| {

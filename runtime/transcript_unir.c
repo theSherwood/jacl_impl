@@ -666,7 +666,7 @@ JaclVal jacl_transcript_job_end(JaclVal s, JaclVal complete) {
  *       in a job: IMAGE run with ARGS as the job's full-screen job, as `legacy-job` runs the
  *       adapter, drawing its own region ([region], job_unir.c; jacl_impl#295). It is given the
  *       clock if the shell holds one, and a session with the store as `store` if the shell holds
- *       a desk for them, `store-jobs` (theSherwood/unir#374, #624). Its exit status, or an
+ *       a desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Its exit status, or an
  *       error. */
 #define JACL_HANDLERS 16u
 #define JACL_SCREEN (128u << 10)   /* the largest screen, a message of the grid's */
@@ -759,8 +759,8 @@ static int64_t job_region_named(JaclVal s, const unir_schema *grid) {
   return r < 0 ? r : 0;
 }
 
-/* The shell's desk for its jobs' sessions with the store (theSherwood/unir#374, #624), opened on
- * first use if the shell holds one, under the vat's lock. */
+/* The shell's desk for its jobs' sessions with the store (theSherwood/unir#374, unir#624), opened
+ * on first use if the shell holds one, under the vat's lock. */
 static unir_jobs *jacl_unir_store_jobs;
 
 /* The line's full-screen job (theSherwood/unir#369): IMAGE run with ARGS in a region the shell's
