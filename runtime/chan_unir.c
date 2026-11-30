@@ -18,23 +18,29 @@
 #define JACL_UNIR_MAP_BYTES (8u << 20)
 static uint8_t jacl_unir_map[JACL_UNIR_MAP_BYTES] __attribute__((aligned(65536)));
 
+static void unir_lock(int32_t *l) {
+  while (__vm_atomic_cas32(l, 0, 1) != 0) {}
+}
+static void unir_unlock(int32_t *l) { __vm_atomic_store32(l, 0); }
+
 /* The unit's heap: unir_host_alloc/free over a static pool outside the GC heap. Size classes
  * of 16 << k bytes (k < 15, so up to 256 KiB: a legacy job's screen, which the adapter sends as
  * one frame of up to 100 KiB, is read into one buffer, as a service's schema is, which passes
  * 4 KiB), each with a free list, carved from a bump arena. A request the pool cannot serve fails
  * the unit's allocation, which traps.
- * Its lock is held only inside these two functions, which never park or call out. */
+ * Its lock is held only inside these two functions, which never park or call out.
+ *
+ * An application that serves the unit's heap itself, as one keeping a store in the unit must, has
+ * the runtime built with JACL_UNIR_APP_HEAP (`jacl_units --app-heap`, #301): the pool and the two
+ * functions are left out, and the runtime's own allocations through them go to the application's.
+ * A program links the unit once, so one of its units defines the heap. */
+#ifndef JACL_UNIR_APP_HEAP
 #define JACL_UNIR_POOL_BYTES (4u << 20)
 #define JACL_UNIR_CLASSES 15
 static uint8_t jacl_unir_pool[JACL_UNIR_POOL_BYTES] __attribute__((aligned(16)));
 static uint32_t jacl_unir_pool_used;
 static void *jacl_unir_free[JACL_UNIR_CLASSES];
 static int32_t jacl_unir_pool_lock;   /* the pool's free lists and bump pointer */
-
-static void unir_lock(int32_t *l) {
-  while (__vm_atomic_cas32(l, 0, 1) != 0) {}
-}
-static void unir_unlock(int32_t *l) { __vm_atomic_store32(l, 0); }
 
 static int unir_class(uint64_t size) {
   for (int k = 0; k < JACL_UNIR_CLASSES; k++)
@@ -66,6 +72,7 @@ void unir_host_free(void *ptr, uint64_t size, uint64_t align) {
   jacl_unir_free[k] = ptr;
   unir_unlock(&jacl_unir_pool_lock);
 }
+#endif
 
 static unir_vat *jacl_unir_vat;
 static int jacl_stage(void);

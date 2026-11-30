@@ -390,6 +390,7 @@ JaclVal jacl_suspend(JaclVal fut);
 JaclVal jacl_resume(JaclVal fut);
 JaclVal jacl_done(JaclVal fut);   /* [done? F]: whether F's task has finished; never waits */
 JaclVal jacl_clock(void);         /* [clock]: the host's time, in ns (clockcap.c) */
+JaclVal jacl_entropy(void);       /* [entropy]: 64 random bits, the granted entropy's (entropycap.c) */
 #define JACL_CTL_CANCEL  1
 #define JACL_CTL_SUSPEND 2
 int  jacl_ctl_pending(void);   /* the running task's pending request, or 0 */

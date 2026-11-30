@@ -375,8 +375,9 @@ defines, the lines after it see: a binding, a `mut` a later line sets, a proc, a
 - **Full-screen jobs.** `[legacy-job IMAGE ARGS FUEL MEMORY]` runs the legacy adapter around a POSIX
   program as the line's full-screen job (theSherwood/unir#369); `[full-screen IMAGE ARGS FUEL
   MEMORY]` runs `IMAGE` as one that draws its own region ("A full-screen job's loop" above), given
-  the clock if the shell holds one, and a session with the store as `store` if the shell holds a
-  desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Each screen the job reports
+  the clock and entropy if the shell holds them, and a session with the store as `store` if the
+  shell holds a desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Its `[args]` are
+  `ARGS`, one string (#303). Each screen the job reports
   replaces the last in the line's live grid block, and the line's value is the job's exit status.
 - **References.** A reference activated in the transcript runs `open NAME` as a job, `NAME` the
   reference's, which shows only its output: the profile says what opening a name means.
@@ -439,3 +440,8 @@ engines, its profile defining the session's commands.
 (`runtime/clockcap.c`), and an error where no clock is granted. temen's own clock is deterministic;
 in unir's session this is the clock its host stamps keys and frames with, so a job can say when it
 wrote what a frame shows, as the session's benchmark needs (`codegen.rs::clock_reads_the_granted_clock`).
+
+`[entropy]` is 64 random bits, the granted `entropy` capability's op 0 (`runtime/entropycap.c`,
+#300), and an error where none is granted. temen has no randomness of its own; unir's host grants
+every vat its entropy, which a program draws its store's source (unir §9.3) and its own ids from
+(`codegen.rs::entropy_reads_the_granted_entropy`).

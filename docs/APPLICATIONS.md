@@ -11,7 +11,8 @@ it on the tree-walker, the bytecode engine and the JIT.
 
 ## JACL's parts
 
-`jacl_units <prog.jacl> <outdir>` (`runtime/harness/src/bin/jacl_units.rs`) writes three link units:
+`jacl_units <prog.jacl> <outdir> [--app-heap]` (`runtime/harness/src/bin/jacl_units.rs`) writes three
+link units:
 
 | Unit | What it is |
 |---|---|
@@ -32,11 +33,16 @@ temen-link -o:app.temen --edge:caps <its Nim modules> jaclrt.temeno prog.temeno 
   `proc jaclEntry(): int64 {.importc: "__jacl_entry".}`. It brings the runtime up, runs the
   program's top level as the root fiber of JACL's scheduler, and returns the value of its last
   form when the program ends.
-- **One unir unit.** Link the `unir_cabi.temeno` that `jacl_units` writes and no other copy. A second
-  copy exports every unir name again, and the link fails.
-- **One owner of unir's heap.** The runtime serves the unit's heap: `unir_host_alloc` and
-  `unir_host_free` (`runtime/chan_unir.c`). An application whose own code exports them too, as
-  unir's `unir_store.nim` does, leaves its copy out. With both, temen-link fails the link (exit 3).
+- **One unir unit.** Link one copy of unir's unit: the `unir_cabi.temeno` that `jacl_units` writes,
+  or the application's own built from the same unir (`runtime/unir/UNIR_REV`). A second copy
+  exports every unir name again, and the link fails.
+- **One owner of unir's heap.** A program defines the unit's heap, `unir_host_alloc` and
+  `unir_host_free`, once: with both, temen-link fails the link (exit 3, `link_nim`'s
+  `DuplicateSymbol`). The runtime serves it by default (`runtime/chan_unir.c`), from a 4 MiB pool
+  sized for its channels and a job's screen, with no allocation over 256 KiB. An application whose
+  own code serves it, as unir's `unir_store.nim` does over Nim's allocator, builds the units with
+  `jacl_units --app-heap`, and the runtime leaves its own out (#301). One that keeps a store in the
+  unit must: a document outgrows the pool.
 - **`extern`.** A JACL program calls an application's C function or Nim `exportc` proc by its C
   name. Every param has a type, and a scalar crosses in its declared width (SYNTAX.md,
   `[Buf N T]`): a `dyn` value reaches one through `[to T $v]`, and an argument's arithmetic errors
@@ -48,7 +54,7 @@ temen-link -o:app.temen --edge:caps <its Nim modules> jaclrt.temeno prog.temeno 
 - **What the host grants.** The program's manifest asks for Nim's capability edge (`stream_write`,
   `stream_read`, `stderr`, `exit`, `vm_map`, `vm_page_size`), the runtime's `read` and `write`, and
   `vm_region_create`, in which unir makes a channel's edges. The runtime resolves others by name
-  when the program uses them (`stdin`, `clock`, `fs`, `exec`).
+  when the program uses them (`stdin`, `clock`, `entropy`, `fs`, `exec`).
 
 ## Building with nimony
 

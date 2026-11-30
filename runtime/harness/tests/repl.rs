@@ -410,7 +410,7 @@ const DRAWN_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/dr
 /// The job ends, the line prints, and the shell quits.
 const FULL_SCREEN_SCRIPT: &[(&str, &str, usize)] = &[
     (
-        "full-screen \"bin.drawn\" \"\" 10000000000 1073741824; print [concat \"job \" \"done\"]\r",
+        "full-screen \"bin.drawn\" \"job/drawn\" 10000000000 1073741824; print [concat \"job \" \"done\"]\r",
         "$ ",
         1,
     ),

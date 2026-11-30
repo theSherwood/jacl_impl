@@ -93,7 +93,9 @@ runtime/unir/         vendored from unir: the C ABI's unit and headers, the stor
   and a `cas32` spin lock that is never held across a park. The unit allocates a few hundred bytes per
   edge end and per spawn, a service's whole schema at once, and a legacy job's screen (up to 100 KiB)
   as one read. A request the pool cannot serve fails the unit's allocation, which traps. The pool's
-  lock is separate from the vat's, because the unit allocates inside its calls.
+  lock is separate from the vat's, because the unit allocates inside its calls. An application that
+  serves the unit's heap itself, as one keeping a store in the unit must, builds the runtime without
+  the pool (`JACL_UNIR_APP_HEAP`, `jacl_units --app-heap`; #301, docs/APPLICATIONS.md).
 - **The vat, one call at a time.** Of `unir.h`'s calls only an edge's end operations and a
   notification's wait and signal take no vat; the others read and grow the vat's tables (its posts,
   mapped notifications and children), and this runtime's fibers run on several workers. So every call
@@ -122,7 +124,8 @@ runtime/unir/         vendored from unir: the C ABI's unit and headers, the stor
   the program after it. Each of the unit's functions none of them can reach links as a trap
   (`base_live`, a copy of temen's until theSherwood/temen#2751 moves it into `temen_ir`), so an image
   carries what the runtime uses of the C ABI, not all of it (theSherwood/unir decision #409.1).
-  - The unit's heap, `unir_host_alloc` and `unir_host_free`, is the runtime's (`chan_unir.c`).
+  - The unit's heap, `unir_host_alloc` and `unir_host_free`, is the runtime's (`chan_unir.c`),
+    or an application's that serves it (#301).
   - A call through a function pointer in the unit's data, such as `core::fmt`'s and every Rust
     `dyn` call's, reaches the function it names (theSherwood/temen#2308). `tests/unir_unit.rs` calls
     `unir_sync_print`, which formats with `core::fmt`, on every engine.

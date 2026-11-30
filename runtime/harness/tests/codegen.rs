@@ -2086,6 +2086,39 @@ fn clock_reads_the_granted_clock() {
 }
 
 #[test]
+fn entropy_reads_the_granted_entropy() {
+    // `[entropy]` (runtime/entropycap.c, #300) is the granted "entropy" capability's op 0: 64
+    // random bits, which the file reads from an entropy that counts up from 0x0123456789abcdef, on
+    // the tree-walker and the JIT, against its own `# expect:` lines (a replica's source, unir
+    // §9.3, is drawn from it: theSherwood/nisaba#48).
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/entropy.jacl");
+    let src = std::fs::read_to_string(path).expect("read entropy.jacl");
+    let want: String =
+        src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
+    let (linked, entry) = emit_and_link_file(path);
+    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
+    let entropy = || {
+        temen_run::HostCap::host_proc(0, |_, _| {
+            let next = std::sync::atomic::AtomicI64::new(0x0123_4567_89ab_cdef);
+            let draw: temen_interp::HostProc = Box::new(move |_, _, out, _, _| {
+                temen_interp::put_results(out, &[next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)])
+            });
+            Some((draw, temen_interp::CapState::Stateless))
+        })
+    };
+    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+        let run = inst
+            .run_with_caps(backend, &temen_run::RunConfig::default(), &[("entropy", entropy())])
+            .unwrap_or_else(|e| panic!("run entropy.jacl on {backend:?}: {e}"));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), want, "{backend:?}");
+    }
+    // ...and ungranted, it is an error the program sees.
+    let run = inst.run_with_caps(temen_run::Backend::Jit, &temen_run::RunConfig::default(), &[]).expect("run");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "no entropy\n", "an ungranted `[entropy]` is an error value");
+}
+
+#[test]
 fn file_info_tells_a_files_size_and_kind() {
     // `[file-info PATH]` (runtime/io.c, runtime/fscap.c; #244): on the guest VFS, and through a
     // granted `fs`, the capability's stat over a real directory, on the tree-walker and the JIT,
@@ -2554,6 +2587,48 @@ fn a_sync_held_elsewhere_carries_its_frames_through_a_home() {
         // ` world` and its outcome's row, and the second session's System, two more.
         assert_eq!(second, ["doc \"hello world\"", "versions 9"], "{backend:?}");
     });
+}
+
+const APP_HEAP_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/app_heap.jacl");
+const APP_HEAP_C: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/app_heap.c");
+
+#[test]
+fn an_application_serves_the_units_heap() {
+    // #301: an application that serves unir's heap itself, as one keeping a store in unir's unit
+    // must (theSherwood/nisaba#48), has the runtime built without its own (`JACL_UNIR_APP_HEAP`,
+    // `jacl_units --app-heap`), since a program defines the unit's heap once. The program's channel
+    // then allocates in the application's heap, `app_heap.c`'s, which counts what it serves: on the
+    // tree-walker and the JIT.
+    let heap = |rt: &temen_llvm::Translated| {
+        ["unir_host_alloc", "unir_host_free"].map(|f| rt.exports.iter().any(|(n, _)| n == f))
+    };
+    assert_eq!(heap(&translate_runtime()), [true, true], "the runtime serves the unit's heap");
+    let rt = jacl_runtime_harness::translate_runtime_with(&["JACL_UNIR_APP_HEAP"]);
+    assert_eq!(heap(&rt), [false, false], "unless the application does");
+    let app = jacl_runtime_harness::translate_c_unit(APP_HEAP_C);
+    let units = vec![
+        LinkUnit { module: rt.module, exports: rt.exports, ..Default::default() },
+        LinkUnit { module: app.module, exports: app.exports, ..Default::default() },
+        LinkUnit {
+            module: emit_file(APP_HEAP_JACL),
+            exports: vec![("__prog_entry".to_string(), 0)],
+            ..Default::default()
+        },
+    ];
+    let linked = link(&units).unwrap_or_else(|e| panic!("link {APP_HEAP_JACL}: {e:?}"));
+    let entry = linked.resolve_export("__prog_entry").expect("the program's entry");
+    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
+    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+        let run = inst
+            .run_with_caps(backend, &temen_run::RunConfig::default(), &[])
+            .unwrap_or_else(|e| panic!("run {APP_HEAP_JACL} on {backend:?}: {e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "through the application's heap\ntrue\n",
+            "{backend:?}"
+        );
+    }
 }
 
 const PAIR_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/pair.jacl");
