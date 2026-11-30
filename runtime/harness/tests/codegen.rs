@@ -97,10 +97,19 @@ fn run_case_with(
     cfg: &temen_run::RunConfig,
     backend: Option<temen_run::Backend>,
 ) -> Result<(i64, Vec<u8>), String> {
+    run_case_on(translate_runtime(), case, cfg, backend)
+}
+
+/// [`run_case_with`], `case` linked with the runtime `rt` (one built for a test, say).
+fn run_case_on(
+    rt: temen_llvm::Translated,
+    case: &str,
+    cfg: &temen_run::RunConfig,
+    backend: Option<temen_run::Backend>,
+) -> Result<(i64, Vec<u8>), String> {
     let program =
         decode_emitted(&emit(case)).unwrap_or_else(|e| panic!("decode {case}: {e}"));
 
-    let rt = translate_runtime();
     // Retain the runtime's manifest capability imports (`write`, …) through the link
     // (post-IMPORTS.md-phase-4): `link` keeps an import no unit exports, and the
     // host binds it at instantiate. The program's entry is its func 0 — export it so we can
@@ -949,6 +958,24 @@ fn swap_loses_no_update_across_parallel_workers() {
     // faulted the tree-walker (jacl #167).
     for _ in 0..3 {
         let (v, _) = run_case_with("swap_race", &workers_env("4"), None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(v, i32_val(16000), "every swap must land");
+    }
+}
+
+#[test]
+fn a_fiber_waiting_on_the_scheduler_lock_strands_no_worker() {
+    // jacl_impl#299: a fiber that waits for the scheduler lock parks in temen, and runs only when
+    // its own worker re-polls it. That worker may be waiting for the same lock, to file the fiber
+    // as blocked. A single wake on unlock that went to the fiber left the lock free and every
+    // other waiter asleep: the tree-walker's deadlock, `ThreadFault`, which
+    // `swap_loses_no_update_across_parallel_workers` met once in CI. Here the scheduler holds its
+    // lock longer (`JACL_SCHED_HOLD`), so `parallel`'s spawns wait behind a holder at once: with
+    // the single wake, the first run deadlocked.
+    for _ in 0..3 {
+        let rt = jacl_runtime_harness::translate_runtime_with(&["JACL_SCHED_HOLD=20000"]);
+        let tree = Some(temen_run::Backend::TreeWalk);
+        let (v, _) = run_case_on(rt, "swap_race", &workers_env("4"), tree)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(v, i32_val(16000), "every swap must land");
     }
 }
