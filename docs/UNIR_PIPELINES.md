@@ -66,7 +66,9 @@ with `unir.stdout` is a stage.
   so `read [stdin] N` and `write [stdout] $bytes` work. `print` writes to `unir.stdout` when the vat
   has it, and to the host stream otherwise, so a program that prints is a pipeline stage with no
   changes. `[args]` is the argv it was spawned with (the payload of temen's spawn record, op 17), a
-  vector of strings.
+  vector of strings. In a vat that is no stage, as a System's vat or a full-screen job is, `[args]`
+  is the arguments it was started with, the bytes as given, as one string in a vector; or an empty
+  vector, with none (#303).
 - At exit, the runtime completes `stdout` if the program returned normally, and severs it with
   `io-error` if it returned an error value, so the error travels down the pipeline as a sever (unir
   §10, default reaction Fail). It writes that error's message to `stderr` and completes it either way:

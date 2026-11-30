@@ -803,6 +803,7 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
       job_pass(vat, "pty.bell", 8, g, &gn);
     } else {
       job_pass(vat, "clock", 5, g, &gn);
+      job_pass(vat, "entropy", 7, g, &gn);
       if (!jacl_unir_store_jobs) jacl_unir_store_jobs = unir_jobs_open(vat, "store-jobs", 10, &st);
       if (jacl_unir_store_jobs)
         session[sn++] = (unir_job_session){jacl_unir_store_jobs, "store", 5, 0, 0};

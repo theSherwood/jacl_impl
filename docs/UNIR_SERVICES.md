@@ -375,8 +375,9 @@ defines, the lines after it see: a binding, a `mut` a later line sets, a proc, a
 - **Full-screen jobs.** `[legacy-job IMAGE ARGS FUEL MEMORY]` runs the legacy adapter around a POSIX
   program as the line's full-screen job (theSherwood/unir#369); `[full-screen IMAGE ARGS FUEL
   MEMORY]` runs `IMAGE` as one that draws its own region ("A full-screen job's loop" above), given
-  the clock if the shell holds one, and a session with the store as `store` if the shell holds a
-  desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Each screen the job reports
+  the clock and entropy if the shell holds them, and a session with the store as `store` if the
+  shell holds a desk for them, `store-jobs` (theSherwood/unir#374, unir#624). Its `[args]` are
+  `ARGS`, one string (#303). Each screen the job reports
   replaces the last in the line's live grid block, and the line's value is the job's exit status.
 - **References.** A reference activated in the transcript runs `open NAME` as a job, `NAME` the
   reference's, which shows only its output: the profile says what opening a name means.

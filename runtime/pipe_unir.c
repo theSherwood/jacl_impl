@@ -268,10 +268,24 @@ static void stage_args(JaclVal *argv, JaclVal *env) {
   if (env) *env = ok ? e : bad;
 }
 
-/* [args]: the argv this stage was spawned with, as a vector of values; empty otherwise. */
+/* The arguments a vat that is no stage was started with, as a System's vat or a full-screen job
+ * is: the bytes as given, as one string, in a vector (#303); empty if none, or if no vat runs this. */
+static JaclVal vat_args(void) {
+  int32_t cap = (int32_t)JACL_STAGE_ARGS;
+  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  unir_vat *vat = vat_take();
+  int64_t n = vat ? unir_vat_args(vat, (uint8_t *)fb_data(keep[0]), JACL_STAGE_ARGS) : -1;
+  vat_give();
+  if (n <= 0) return jacl_vec_empty();
+  keep[0] = jacl_str_new((const char *)fb_data(keep[0]), (uint32_t)n);
+  return jacl_vec_push(jacl_vec_empty(), keep[0]);
+}
+
+/* [args]: the argv this stage was spawned with, as a vector of values; in a vat that is no stage,
+ * the arguments it was started with (vat_args). */
 JaclVal jacl_args(void) {
   JaclVal keep[1] = {JACL_NIL};
-  if (!jacl_stage()) return jacl_vec_empty();
+  if (!jacl_stage()) return vat_args();
   stage_args(&keep[0], 0);
   return keep[0];
 }
