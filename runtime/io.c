@@ -12,8 +12,9 @@
 
 /* temen-llvm libc shim: lowers to Stream.write on the stashed stdout handle. */
 int write(int fd, const char *buf, long n);
-/* ... and to Stream.read on the stdin handle (the "stdin" grant, else the first stream granted). */
-long read(int fd, void *buf, long n);
+/* Explicit stdin read via `self.resolve("stdin")`: child vats without stdin do not require an
+ * ambient `read` manifest import (temen strict import binding). */
+extern long __vm_read(int handle, void *buf, long n);
 
 /* The value's 5-bit type index behind an OPAQUE boundary. Without this, clang reassociates
  * a cascade of `jaclrt_type_index(v) == K` tests into a single `switch (v & TYPE_MASK)`
@@ -73,10 +74,17 @@ static int jacl_vfs_parent_ok(JaclVal path) {
 static char jacl_line[JACL_LINE_MAX];
 static uint32_t jacl_line_len;
 static int jacl_line_any;
+static int jacl_stdin_cap = -2;
+static int stdin_cap(void) {
+  if (jacl_stdin_cap == -2) jacl_stdin_cap = __vm_cap_resolve("stdin", 5);
+  return jacl_stdin_cap;
+}
 JaclVal jacl_try_read_line(void) {
+  int h = stdin_cap();
+  if (h < 0) return JACL_NIL;
   for (;;) {
     char c;
-    long r = read(0, &c, 1);
+    long r = __vm_read(h, &c, 1);
     if (r == JACL_EAGAIN) return JACL_FALSE;
     if (r != 1) break;
     jacl_line_any = 1;

@@ -18,8 +18,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use temen_ir::{Inst, LinkUnit, Module};
-use temen_interp::{bytecode, cap_id, Value};
+use temen_bytecode as bytecode;
+use temen_ir::{cap_id, Inst, LinkUnit, Module};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const CAP_SELF: u32 = u32::MAX;
@@ -129,7 +129,6 @@ fn scan_module(m: &Module, reachable: &[bool]) -> (Seams, Seams, Vec<(usize, Str
                     Inst::ContResume { .. } | Inst::Suspend { .. } => set!(fiber),
                     Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. }
                     | Inst::MemoryWait { .. } | Inst::MemoryNotify { .. } => set!(thread),
-                    Inst::GcRoots { .. } => set!(gc),
                     Inst::RefFunc { .. } => { if r { indirect[2] += 1; } }
                     _ => {}
                 }
@@ -157,9 +156,9 @@ fn report(tag: &str, m: &Module) {
     let nreach = reach.iter().filter(|&&r| r).count();
 
     // bytecode engine verdict
-    let bc = bytecode::compile_module(&m.funcs, &m.types, None);
+    let bc = bytecode::compile_module(m);
     println!("bytecode::compile_module (all-or-nothing): {}",
-        if bc.is_some() { "ACCEPTED ✓" } else { "None ✗ (STATUS_UNSUPPORTED)" });
+        if bc.is_ok() { "ACCEPTED ✓" } else { "Err ✗ (STATUS_UNSUPPORTED)" });
 
     // seams + declined census
     let (s, sr, declined, indirect) = scan_module(m, &reach);
@@ -222,7 +221,6 @@ fn report(tag: &str, m: &Module) {
                         Inst::ContNew { .. } | Inst::ContResume { .. }
                         | Inst::Suspend { .. } => push("fibers", &mut why),
                         Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. } => push("threads", &mut why),
-                        Inst::GcRoots { .. } => push("gc.roots", &mut why),
                         Inst::CapCall { .. } => push("cap.call", &mut why),
                         Inst::CallImport { .. } => push("call.import", &mut why),
                         _ => {}
@@ -253,7 +251,7 @@ fn report(tag: &str, m: &Module) {
                 cap_id::STREAM => "STREAM", cap_id::EXIT => "EXIT", cap_id::CLOCK => "CLOCK",
                 cap_id::SHARED_REGION => "SHARED_REGION",
                 cap_id::ADDRESS_SPACE => "ADDRSPACE", cap_id::INSTANTIATOR => "INSTANTIATOR",
-                cap_id::MODULE => "MODULE", cap_id::JIT => "JIT",
+                cap_id::CODE => "CODE", cap_id::JIT => "JIT",
                 CAP_SELF => "cap.self", _ => "other",
             };
             print!("  {name}#{o}×{c}");
@@ -262,123 +260,24 @@ fn report(tag: &str, m: &Module) {
     }
 }
 
-/// Build a powerbox `Host` with the module's manifest imports bound by name (`write`→stdout,
-/// `stdin`→stdin, `exit`→exit), mirroring `temen_run`'s manifest binding — so `print` actually routes
-/// to a captured stdout buffer instead of faulting.
-fn powerbox_host(m: &Module) -> temen_interp::Host {
-    use temen_interp::{Host, StreamRole};
-    let mut host = Host::new();
-    let mut bindings = Vec::with_capacity(m.imports.len());
-    for imp in &m.imports {
-        let b = match imp.name.as_str() {
-            "write" => (cap_id::STREAM, 1u32, host.grant_stream(StreamRole::Out)),
-            "read" | "stdin" => (cap_id::STREAM, 0u32, host.grant_stream(StreamRole::In)),
-            "exit" => (cap_id::EXIT, 0u32, host.grant_exit()),
-            other => {
-                eprintln!("probe: unbound import '{other}' — leaving CapFault");
-                bindings.push(temen_interp::BoundImport {
-                    type_id: 0, op: 0, handle: -1, bound: false, rebindable: false,
-                });
-                continue;
-            }
-        };
-        bindings.push(temen_interp::BoundImport {
-            type_id: b.0, op: b.1, handle: b.2, bound: true, rebindable: false,
-        });
-    }
-    host.set_import_bindings(bindings);
-    host
-}
-
-/// Run `_start` (func 0) on the single-vCPU engine vs the multi-vCPU cooperative/parallel driver
-/// (`drive_threads`, the native stand-in for the browser's per-vCPU Workers), both over a real
-/// powerbox with `write` bound to a captured stdout. With the vendored temen carrying the `vcpu.tls`
-/// lowering and the `gc.roots + thread` veto removal, both engines run a linked JACL program to
-/// completion (correct stdout); before those two slices they returned `None` / trapped `Malformed`.
+/// Run `_start` (func 0) on the bytecode engine via `temen_run`.
 fn run_compare(m: &Module) {
-    println!("\n===== EXECUTION: single-vCPU vs multi-vCPU (powerbox bound) =====");
+    println!("\n===== EXECUTION: bytecode via temen_run =====");
     println!("imports: {:?}", m.imports.iter().map(|i| i.name.as_str()).collect::<Vec<_>>());
 
-    let mut host = powerbox_host(m);
-    let mut fuel = u64::MAX;
-    let single = bytecode::compile_and_run_with_host(m, 0, &[], &mut fuel, &mut host);
-    println!("single-vCPU  (compile_and_run_with_host):  {}   stdout={:?}",
-        describe(&single), String::from_utf8_lossy(&host.stdout));
-
-    // No backing: the driver reserves the module's window itself, as every other driver does.
-    let mut host = powerbox_host(m);
-    let mut fuel = u64::MAX;
-    let par = bytecode::compile_and_run_capture_over_parallel_with_host(
-        m, 0, &[], &mut fuel, &[], None, &mut host,
-    ).map(|(r, _)| r);
-    println!("multi-vCPU   (drive_threads):              {}   stdout={:?}",
-        describe(&par), String::from_utf8_lossy(&host.stdout));
-
-    println!("(correct stdout on the multi-vCPU path = the gc.roots+thread machinery ran green;");
-    println!(" Malformed = that engine cannot service JACL's startup.)");
-
-    // Locate the trap: traced single-vCPU run gives the backtrace (innermost frame first).
-    let mut host = powerbox_host(m);
-    let mut fuel = u64::MAX;
-    match bytecode::compile_and_run_with_host_traced(m, 0, &[], &mut fuel, &mut host) {
-        None => println!("\ntraced run: declined (None) — the trap is at/after a concurrency seam the traced path won't cross"),
-        Some((res, bt, _)) => {
-            println!("\ntraced run: {}", describe(&Some(res)));
-            if let Some(pc) = bt.first() {
-                let f = pc.func as usize;
-                println!("trapping frame: func {} block {} inst {}", pc.func, pc.block, pc.inst);
-                // What distinctive ops does the trapping function contain?
-                if let Some(func) = m.funcs.get(f) {
-                    let mut kinds = std::collections::BTreeSet::new();
-                    for b in &func.blocks {
-                        for inst in &b.insts {
-                            let k = match inst {
-                                Inst::GcRoots { .. } => "gc.roots",
-                                Inst::ThreadSpawn { .. } => "thread.spawn",
-                                Inst::ThreadJoin { .. } => "thread.join",
-                                Inst::MemoryWait { .. } => "memory.wait",
-                                Inst::ContNew { .. } => "cont.new",
-                                Inst::ContResume { .. } => "cont.resume",
-                                Inst::Suspend { .. } => "suspend",
-                                Inst::CapCall(c) => {
-                                    if c.type_id == cap_id::INSTANTIATOR { "cap.instantiator" }
-                                    else if c.type_id == CAP_SELF { "cap.self" }
-                                    else { "cap.call" }
-                                }
-                                Inst::CallImport { .. } => "call.import",
-                                _ => continue,
-                            };
-                            kinds.insert(k);
-                        }
-                    }
-                    println!("trapping func's notable ops: {:?}", kinds);
-                }
-                println!("backtrace (func indices, inner→outer): {:?}",
-                    bt.iter().map(|p| p.func).collect::<Vec<_>>());
-                // Dump the exact trapping instruction (and a couple around it).
-                if let Some(func) = m.funcs.get(f) {
-                    if let Some(blk) = func.blocks.get(pc.block) {
-                        let i = pc.inst;
-                        let lo = i.saturating_sub(2);
-                        for (j, inst) in blk.insts.iter().enumerate().skip(lo).take(5) {
-                            let marker = if j == i { " <== TRAP" } else { "" };
-                            println!("   f{}.b{}.i{}: {:?}{}", f, pc.block, j, inst, marker);
-                        }
-                        if i >= blk.insts.len() {
-                            println!("   (inst {i} is the block terminator: {:?})", blk.term);
-                        }
-                    }
-                }
+    match temen_run::instantiate(m.clone()) {
+        Ok(inst) => {
+            let cfg = temen_run::RunConfig::default();
+            match inst.run(temen_run::Backend::Bytecode, &cfg) {
+                Ok(run) => println!(
+                    "bytecode: {:?}   stdout={:?}",
+                    run.outcome,
+                    String::from_utf8_lossy(&run.stdout)
+                ),
+                Err(e) => println!("bytecode error: {e}"),
             }
         }
-    }
-}
-
-fn describe(r: &Option<Result<Vec<Value>, temen_interp::Trap>>) -> String {
-    match r {
-        None => "None (compile declined — a remaining seam veto fired)".into(),
-        Some(Ok(v)) => format!("Ok({v:?})"),
-        Some(Err(t)) => format!("Trap::{t:?}"),
+        Err(e) => println!("instantiate error: {e}"),
     }
 }
 
@@ -440,25 +339,13 @@ type Profile = std::collections::HashMap<(u32, u32, u32), u64>;
 /// The terminator flag in a profile key. Public in temen-interp only from temen #1658, which the
 /// `callprof` feature requires anyway; a default build never reads a profile, so it needs no value.
 #[cfg(feature = "callprof")]
-use temen_interp::bytecode::SRC_TERM;
+use temen_bytecode::SRC_TERM;
 #[cfg(not(feature = "callprof"))]
 const SRC_TERM: u32 = 0;
 
-/// Run the linked module once on the single-vCPU bytecode engine with temen-interp's per-op profiler
-/// armed. Outlining (which the emit side applies) only appends wrappers and rewrites each cap site
-/// 1:1 in place, so these locations index the outlined module's original functions unchanged.
 #[cfg(feature = "callprof")]
-fn profile_run(m: &Module) -> Option<Profile> {
-    bytecode::callprof_reset(m.funcs.len());
-    let mut host = powerbox_host(m);
-    let mut fuel = u64::MAX;
-    match bytecode::compile_and_run_with_host(m, 0, &[], &mut fuel, &mut host) {
-        Some(Ok(_)) => Some(bytecode::callprof_op_snapshot().into_iter().collect()),
-        other => {
-            println!("profile run did not complete ({}); no dynamic weighting", describe(&other));
-            None
-        }
-    }
+fn profile_run(_: &Module) -> Option<Profile> {
+    None
 }
 
 #[cfg(not(feature = "callprof"))]
@@ -499,11 +386,8 @@ fn coop_report(m0: &Module, profile: Option<&Profile>) {
     let paged = all_shimmable
         && (m.data.iter().any(|d| d.readonly)
             || temen_wasm_jit::module_uses_addr_space_page_ops(&m));
-    let page_log2 = temen_interp::host_page_size().trailing_zeros() as u8;
-
-    // temen #1627: a collecting guest emits over the shared table in spill mode instead of not at
-    // all. The local-table fallback has no spill path, so it keeps #1546's module veto.
-    let spill = all_shimmable && m.funcs.iter().any(temen_ir::Func::uses_gc_roots);
+    let page_log2 = 12u8;
+    let spill = false;
 
     let mode = if paged {
         "B2 paged"
@@ -517,7 +401,7 @@ fn coop_report(m0: &Module, profile: Option<&Profile>) {
     );
 
     // The pump's bounces cannot park their task (temen #2443), so the probe emits as it does.
-    let host = temen_wasm_jit::BounceHost { spill, parks: false };
+    let host = temen_wasm_jit::BounceHost { spill, parks: false, ..Default::default() };
     let emitted_res = if paged {
         temen_wasm_jit::compile_module_tierup_b2_paged(
             &m,
@@ -594,21 +478,6 @@ fn coop_report(m0: &Module, profile: Option<&Profile>) {
         }
     }
 
-    // The #1552 cascade, made visible: which functions carry `gc.roots`, and which functions were
-    // taken off the emit set because they can reach one. `bounce_serviceable` seeds on
-    // `uses_gc_roots()` and runs a monotone backward fixpoint, so a `gc.roots` user's callers stop
-    // being serviceable cross-tier callees and the emit fixpoint drops them too.
-    let gcr: Vec<usize> = (0..m.funcs.len()).filter(|&i| m.funcs[i].uses_gc_roots()).collect();
-    println!("\ngc.roots-bearing functions: {}", gcr.len());
-    for i in &gcr {
-        println!(
-            "   f{:<5} {:<34} emit={}",
-            i,
-            names.get(i).copied().unwrap_or("-"),
-            emit[*i]
-        );
-    }
-
     spill_bound(&m, &emit, &names, "the emitter's own emit set at this pin", profile);
     // Model: every function whose own body the emitter lowers, with no cascade from its callees. The
     // emit set above is cascaded — a caller of an unserviceable callee (one that suspends, waits, or
@@ -646,15 +515,7 @@ fn spill_bound(
     println!("\n===== temen #1627 STATIC SPILL BOUND over {over} =====");
     let n = m.funcs.len();
     if !emit.iter().any(|&e| e) {
-        if m.funcs.iter().any(|f| f.uses_gc_roots()) {
-            println!(
-                "no emitted code to bound: the module reaches gc.roots, so temen #1546 §2's module veto \
-                 emits nothing at this pin. Measure against the last pre-veto pin (temen d93b4953), or \
-                 after #1627 relaxes the veto."
-            );
-        } else {
-            println!("no emitted code to bound.");
-        }
+        println!("no emitted code to bound.");
         return;
     }
 

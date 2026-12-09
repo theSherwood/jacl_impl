@@ -38,9 +38,9 @@ pub fn report(out: &str) -> Option<Vec<i64>> {
 
 /// Runs `client` (a JACL program compiled as a child image, its window `2^log2` bytes) in a pane
 /// of `size` on `backend`, and returns everything the terminal was sent, then the vat's report.
-/// The client may run `programs` (child images, by name). `setup` sees the root's host before the
-/// run, to attach the terminal (`Host::set_stdin_source`, `Host::set_stream_tee`). The caller rings
-/// `bell` whenever stdin may have bytes: the terminal vat waits on it rather than polling stdin.
+/// The client may run `programs` (child images, by name). `setup` sees the root's [`RunConfig`]
+/// before the run, to attach the terminal (`stdin_source`, `stdout_tee`). The caller rings `bell`
+/// whenever stdin may have bytes: the terminal vat waits on it rather than polling stdin.
 pub fn run(
     client: &temen_ir::Module,
     log2: u8,
@@ -49,12 +49,12 @@ pub fn run(
     dir: &Path,
     size: Size,
     bell: &Arc<Bell>,
-    setup: &mut dyn FnMut(&mut temen_interp::Host),
+    setup: &mut dyn FnMut(&mut RunConfig),
 ) -> String {
     let (vat, helper) = store_images();
     let vat_log2 = vat.memory.map(|m| m.size_log2).expect("a window") + 8;
     let inst = temen_run::instantiate(vat).expect("instantiate the store vat");
-    let config = RunConfig {
+    let mut config = RunConfig {
         memory_size_log2: Some(vat_log2),
         stdin: programs
             .iter()
@@ -65,24 +65,21 @@ pub fn run(
             .into_bytes(),
         ..Default::default()
     };
-    let mut grant = |h: &mut temen_interp::Host| {
-        let m = h.grant_module(client);
-        h.register_cap_name("store-client", m);
-        let m = h.grant_module(&helper);
-        h.register_cap_name("store-self", m);
-        for (name, image) in programs {
-            let m = h.grant_module(image);
-            h.register_cap_name(&format!("bin.{name}"), m);
-        }
-        h.grant_instantiator();
-        h.grant_budget(-1, -1, -1);
-        setup(h);
-    };
-    let caps = [
-        ("fs", temen_run::fs::host_fs(dir.to_path_buf())),
-        ("stdin.bell", bell::capability(bell)),
+    setup(&mut config);
+    let mut owned_caps: Vec<(String, temen_run::HostCap)> = vec![
+        ("fs".into(), temen_run::fs::host_fs(dir.to_path_buf())),
+        ("stdin.bell".into(), bell::capability(bell)),
+        ("store-client".into(), temen_run::HostCap::module(Arc::new(client.clone()))),
+        ("store-self".into(), temen_run::HostCap::module(Arc::new(helper))),
+        ("instantiator".into(), temen_run::HostCap::instantiator()),
+        ("budget".into(), temen_run::HostCap::budget(None, None, None)),
     ];
-    match inst.run_with_caps_and_host(backend, &config, &caps, Some(&mut grant)) {
+    for (name, image) in programs {
+        owned_caps.push((format!("bin.{name}"), temen_run::HostCap::module(Arc::new(image.clone()))));
+    }
+    let caps: Vec<(&str, temen_run::HostCap)> =
+        owned_caps.into_iter().map(|(k, v)| (Box::leak(k.into_boxed_str()) as &str, v)).collect();
+    match inst.run_with_caps(backend, &config, &caps) {
         Ok(run) => String::from_utf8_lossy(&run.stdout).into_owned(),
         Err(e) => format!("run failed: {e}\n"),
     }

@@ -22,10 +22,12 @@ int run(int n) {
   jacl_intern_init();
   jacl_map_init();
   fill_with_boxes(1100000);                 /* > 16 MiB of 16-byte cells, all dead */
-  JaclVal v = make_strings(2000);           /* another size class entirely */
-  if (!check_strings(v, 2000)) return -1;
-  if (!churn_large(40)) return -2;          /* 40 MiB of 1 MiB blobs through a 16 MiB heap */
-  if (!check_strings(v, 2000)) return -3;   /* the survivors outlived both churns */
+  JACL_KEEP(keep, 1);
+  keep[0] = make_strings(2000);             /* another size class entirely */
+  if (!check_strings(keep[0], 2000)) { JACL_KEEP_END(keep); return -1; }
+  if (!churn_large(40)) { JACL_KEEP_END(keep); return -2; } /* 40 MiB of 1 MiB blobs through a 16 MiB heap */
+  if (!check_strings(keep[0], 2000)) { JACL_KEEP_END(keep); return -3; } /* the survivors outlived both churns */
+  JACL_KEEP_END(keep);
   return 159;
 }
 
@@ -36,14 +38,15 @@ __attribute__((noinline)) static void fill_with_boxes(long n) {
   }
 }
 __attribute__((noinline)) static JaclVal make_strings(int n) {
-  JaclVal v = jacl_vec_empty();
+  JACL_KEEP(keep, 1);
+  keep[0] = jacl_vec_empty();
   for (int i = 0; i < n; i++) {
     char b[40];
     for (int k = 0; k < 39; k++) b[k] = (char)('a' + ((i + k) % 26));
     b[39] = '\0';
-    v = jacl_vec_push(v, jacl_str_new(b, 39));
+    keep[0] = jacl_vec_push(keep[0], jacl_str_new(b, 39));
   }
-  return v;
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 __attribute__((noinline)) static int check_strings(JaclVal v, int n) {
   if ((int)jacl_vec_count(v) != n) return 0;

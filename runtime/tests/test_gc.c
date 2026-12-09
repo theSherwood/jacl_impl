@@ -23,9 +23,15 @@ static JaclObj* child_b(JaclObj *o);
 int run(int n) {
   jacl_heap_init();
 
+  JACL_KEEP(keep, 3);
   JaclObj *c1 = mknode_with_leaf(20, 99);   /* c1 -> leaf(99); leaf is trace-only */
+  keep[0] = (JaclVal)(uintptr_t)c1;
   JaclObj *c2 = mknode(30, 0, 0);
-  JaclObj *root = mknode(10, c1, c2);        /* held across collection (a gc.roots root) */
+  keep[1] = (JaclVal)(uintptr_t)c2;
+  JaclObj *root = mknode(10, c1, c2);        /* held across collection (shadow-rooted) */
+  keep[2] = (JaclVal)(uintptr_t)root;
+  keep[0] = JACL_NIL;
+  keep[1] = JACL_NIL;
 
   spawn_garbage(n);                          /* n unreachable objects, varied sizes */
 
@@ -49,6 +55,7 @@ int run(int n) {
           && (nodeval(root) == 10) && (nodeval(child_a(root)) == 20)
           && (blobval(child_a(child_a(root))) == 99);
 
+  JACL_KEEP_END(keep);
   return ok ? (int)(after2 * 100 + nodeval(root) + nodeval(child_a(root)) + blobval(child_a(child_a(root)))) : -1;
   /* 4*100 + 10 + 20 + 99 = 529 */
 }

@@ -30,24 +30,26 @@ static JaclVal jg_spawn_one(long v) {
 
 static long jg_root(long self) {
   (void)self;
-  JaclVal held = jg_spawn_one(41);                    /* round-0 future, held across all GCs */
+  JACL_KEEP(keep, 1 + M);
+  keep[0] = jg_spawn_one(41);                         /* round-0 future, held across all GCs */
   long want_held = 41 * 3 + 1;
-  if ((long)jacl_await(held) != want_held) return -800001;
+  if ((long)jacl_await(keep[0]) != want_held) { JACL_KEEP_END(keep); return -800001; }
   for (long r = 0; r < ROUNDS; r++) {
-    JaclVal futs[M];
-    for (long i = 0; i < M; i++) futs[i] = jg_spawn_one(r * M + i);
+    for (long i = 0; i < M; i++) keep[1 + i] = jg_spawn_one(r * M + i);
     jacl_gc_collect();                                /* stress: collect with all M in flight */
     for (long i = 0; i < M; i++) {
-      long got = (long)jacl_await(futs[i]);
-      if (got != (r * M + i) * 3 + 1) return -(700000 + r * 100 + i);
+      long got = (long)jacl_await(keep[1 + i]);
+      keep[1 + i] = JACL_NIL;
+      if (got != (r * M + i) * 3 + 1) { JACL_KEEP_END(keep); return -(700000 + r * 100 + i); }
     }
     jacl_gc_collect();                                /* the M completed jobs are now garbage */
   }
-  long again = (long)jacl_await(held);                /* re-await the held round-0 future */
-  if (again != want_held) return -(800000 + (again & 0xFF));
+  long again = (long)jacl_await(keep[0]);             /* re-await the held round-0 future */
+  if (again != want_held) { JACL_KEEP_END(keep); return -(800000 + (again & 0xFF)); }
   jacl_gc_collect();
   jacl_gc_collect();
   long live = jacl_live_count();
+  JACL_KEEP_END(keep);
   /* Without reclamation >= ROUNDS*M (256) job cells survive; allow slack for the held future,
    * scheduler state, and a few conservative stale-pointer survivors. */
   if (live > (ROUNDS * M) / 2) return -(900000 + live);

@@ -111,10 +111,12 @@ static JaclVal service_result(unir_service *s, int64_t r, const char *what) {
     return chan_err(msg);
   }
   int32_t cap = (int32_t)r;
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 1);
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   uint8_t *b = (uint8_t *)fb_data(keep[0]);
-  if (unir_service_result(s, b, (uint64_t)r) != r) return chan_err("service: the result was lost");
-  return jv_decode(b, (uint64_t)r);
+  if (unir_service_result(s, b, (uint64_t)r) != r)
+    JACL_KEEP_RETURN(keep, chan_err("service: the result was lost"));
+  JACL_KEEP_RETURN(keep, jv_decode(b, (uint64_t)r));
 }
 
 /* [service-call S REQ]: REQ as the service's request; its reply. */

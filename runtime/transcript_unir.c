@@ -227,16 +227,18 @@ JaclVal jacl_transcript_line(JaclVal t, JaclVal text) {
   if (!jaclrt_is_string(text)) return chan_err("transcript-line: the line is not a string");
   uint32_t n = jacl_str_len(text);
   int32_t cap = (int32_t)n + 1;
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 2);
+  keep[1] = text;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   char *b = (char *)fb_data(keep[0]);
-  jacl_str_bytes(text, b, (uint32_t)cap);
+  jacl_str_bytes(keep[1], b, (uint32_t)cap);
   JaclVal err = JACL_NIL;
   JaclTranscript *x = transcript_take(t, "transcript-line", &err);
-  if (!x) return err;
+  if (!x) JACL_KEEP_RETURN(keep, err);
   unir_vat *vat = vat_take();
   int64_t r = unir_transcript_line(vat, x->t, (const uint8_t *)b, n);
   vat_give();
-  return transcript_done(x, r < 0 ? transcript_err("transcript-line", r) : JACL_NIL);
+  JACL_KEEP_RETURN(keep, transcript_done(x, r < 0 ? transcript_err("transcript-line", r) : JACL_NIL));
 }
 
 /* Records block `b`'s schema, growing the table as blocks come. */
@@ -393,14 +395,16 @@ JaclVal jacl_transcript_write(JaclVal t, JaclVal block, JaclVal text) {
   if (!jaclrt_is_string(text)) return chan_err("transcript-write: the output is not a string");
   uint32_t n = jacl_str_len(text);
   int32_t cap = (int32_t)n + 1;
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 2);
+  keep[1] = text;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   char *buf = (char *)fb_data(keep[0]);
-  jacl_str_bytes(text, buf, (uint32_t)cap);
+  jacl_str_bytes(keep[1], buf, (uint32_t)cap);
   JaclVal err = JACL_NIL;
   JaclTranscript *x = transcript_take(t, "transcript-write", &err);
-  if (!x) return err;
+  if (!x) JACL_KEEP_RETURN(keep, err);
   int64_t b = transcript_block_of(x, block);
-  if (b < 0) return transcript_done(x, chan_err("transcript-write: not a block"));
+  if (b < 0) JACL_KEEP_RETURN(keep, transcript_done(x, chan_err("transcript-write: not a block")));
   /* A part at a time, committing whenever a part's worth waits. */
   int64_t r = 0;
   for (uint32_t done = 0; r >= 0 && done < n;) {
@@ -412,7 +416,7 @@ JaclVal jacl_transcript_write(JaclVal t, JaclVal block, JaclVal text) {
     x->pending += part;
     if (x->pending >= JACL_TRANSCRIPT_PENDING) r = transcript_commit(x);
   }
-  return transcript_done(x, r < 0 ? transcript_err("transcript-write", r) : JACL_NIL);
+  JACL_KEEP_RETURN(keep, transcript_done(x, r < 0 ? transcript_err("transcript-write", r) : JACL_NIL));
 }
 
 /* [transcript-end T B] */
@@ -699,20 +703,23 @@ JaclVal jacl_handler_open(JaclVal image, JaclVal args, JaclVal text, JaclVal fue
   jacl_handlers[slot] = -1;
   uint32_t al = jacl_str_len(args), tl = jacl_str_len(text);
   int32_t cap = (int32_t)(al + tl + 2);
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 3);
+  keep[1] = args;
+  keep[2] = text;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   uint8_t *b = (uint8_t *)fb_data(keep[0]);
-  jacl_str_bytes(args, (char *)b, al + 1);
-  jacl_str_bytes(text, (char *)b + al + 1, tl + 1);
+  jacl_str_bytes(keep[1], (char *)b, al + 1);
+  jacl_str_bytes(keep[2], (char *)b + al + 1, tl + 1);
   int64_t module;
   unir_vat *vat = granted(image, &module);
-  if (!vat) return chan_err("handler-open: no image granted by that name");
+  if (!vat) JACL_KEEP_RETURN(keep, chan_err("handler-open: no image granted by that name"));
   /* It holds the vat until the file is sent: the handler reads it as it starts. */
   int64_t h = unir_handler_open(vat, module, 0, b, al, b + al + 1, tl, JACL_SERVICE_FRAMES,
                                 JACL_SERVICE_SLOT, (uint64_t)f, (uint64_t)m);
   vat_give();
-  if (h < 0) return chan_err("handler-open: the handler did not start");
+  if (h < 0) JACL_KEEP_RETURN(keep, chan_err("handler-open: the handler did not start"));
   jacl_handlers[slot] = h;
-  return jacl_int_result(h);
+  JACL_KEEP_RETURN(keep, jacl_int_result(h));
 }
 
 /* The shell's jobs session (unir decision #236.5), opened on first use, under the vat's lock. */
@@ -785,10 +792,13 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
   char ab[256];
   int64_t al = transcript_str(args, ab, sizeof ab), module;
   int32_t cap = (int32_t)JACL_SCREEN;
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 3);
+  keep[1] = image;
+  keep[2] = s;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   uint8_t *screen = (uint8_t *)fb_data(keep[0]);
-  unir_vat *vat = al >= 0 && grid ? granted(image, &module) : 0;
-  if (!vat) return end_err(what, "no image granted by that name");
+  unir_vat *vat = al >= 0 && grid ? granted(keep[1], &module) : 0;
+  if (!vat) JACL_KEEP_RETURN(keep, end_err(what, "no image granted by that name"));
   int64_t st = 0;
   if (!jacl_unir_jobs) jacl_unir_jobs = unir_jobs_open(vat, "jobs", 4, &st);
   unir_jobs *jobs = jacl_unir_jobs;
@@ -815,9 +825,9 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
                                        (uint64_t)m, JACL_JOB_ANSWER_NS, &st)
                        : 0;
   vat_give();
-  if (!jobs) return end_err(what, "no jobs session granted as `jobs`");
-  if (!job) return end_err(what, "the job's region did not open");
-  int64_t failed = job_region_named(s, grid);
+  if (!jobs) JACL_KEEP_RETURN(keep, end_err(what, "no jobs session granted as `jobs`"));
+  if (!job) JACL_KEEP_RETURN(keep, end_err(what, "the job's region did not open"));
+  int64_t failed = job_region_named(keep[2], grid);
   int woken = jacl_unir_note != 0;
   while (!failed) {
     int ctl = jacl_ctl_pending();
@@ -826,6 +836,7 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
       (void)unir_job_kill(vat, job);
       (void)unir_job_close(vat, jobs, job);
       vat_give();
+      JACL_KEEP_END(keep);
       jacl_ctl_point();   /* does not return */
     }
     if (ctl) jacl_ctl_point();   /* stopped, until resumed */
@@ -837,7 +848,7 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
     if (n == UNIR_EENDED) break;
     if (n > 0) {
       n = unir_job_screen(job, screen, JACL_SCREEN);
-      if (n > 0) n = job_screen(s, grid, screen, (uint64_t)n);
+      if (n > 0) n = job_screen(keep[2], grid, screen, (uint64_t)n);
       if (n < 0) failed = n;
       continue;
     }
@@ -859,8 +870,8 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
   vat = vat_take();
   st = unir_job_close(vat, jobs, job);
   vat_give();
-  if (failed) return end_err(what, "the job failed");
-  return jacl_int_result(st);
+  if (failed) JACL_KEEP_RETURN(keep, end_err(what, "the job failed"));
+  JACL_KEEP_RETURN(keep, jacl_int_result(st));
 }
 
 /* [legacy-job IMAGE ARGS FUEL MEMORY] */

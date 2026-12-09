@@ -15,10 +15,13 @@ static int      check(JaclObj *fan);
 int run(int n) {
   (void)n;
   jacl_heap_init();
+  JACL_KEEP(keep, 1);
   JaclObj *fan = build();
+  keep[0] = (JaclVal)(uintptr_t)fan;
   long before = jacl_live_count();   /* fan + N children + N leaves */
   jacl_gc_collect();
   long after = jacl_live_count();
+  JACL_KEEP_END(keep);
   if (before != 1 + 2L * N) return -1;
   if (after != before) return -2;     /* something reachable was swept */
   if (!check(fan)) return -3;
@@ -26,14 +29,18 @@ int run(int n) {
 }
 
 __attribute__((noinline)) static JaclObj* build(void) {
+  JACL_KEEP(keep, 2);
   JaclObj *fan = (JaclObj *)jacl_alloc(JOBJ_NODE, N * 8);
+  keep[0] = (JaclVal)(uintptr_t)fan;
   for (long i = 0; i < N; i++) {
     JaclObj *leaf = (JaclObj *)jacl_alloc(JOBJ_BLOB, 8);
+    keep[1] = (JaclVal)(uintptr_t)leaf;
     *(long *)jacl_obj_payload(leaf) = i * 7 + 1;
     JaclObj *child = (JaclObj *)jacl_alloc(JOBJ_NODE, 8);
     *(JaclObj **)jacl_obj_payload(child) = leaf;
     ((JaclObj **)jacl_obj_payload(fan))[i] = child;
   }
+  JACL_KEEP_END(keep);
   return fan;
 }
 __attribute__((noinline)) static int check(JaclObj *fan) {

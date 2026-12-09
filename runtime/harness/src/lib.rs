@@ -14,9 +14,11 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use temen_interp::Value;
+use std::sync::{Arc, Mutex};
 use temen_ir::ValType;
-use temen_jit::JitOutcome;
+use temen_kernel::{CapOutcome, ContextExit, ContextId, DomainId, GuestMem};
+use temen_run::HostCap;
+use temen_runtime::CapHandler;
 
 /// C-ABI bridge (`jacl_temen_stage`) that runs a codegen'd staged-macro module on TEMEN
 /// in-process, for the native frontend's `JACL_STAGE_ON_TEMEN` path.
@@ -38,13 +40,50 @@ pub mod repl;
 
 const RUNTIME_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
-/// A live terminal's tee: `tee` sees each write to the guest's stdout as it is made, and none of
-/// stderr's (`Host::set_stream_tee` hands it both).
-pub fn stdout_tee(mut tee: impl FnMut(&[u8]) + Send + 'static) -> temen_interp::StreamTee {
-    Box::new(move |role, bytes| {
-        if matches!(role, temen_interp::StreamRole::Out) {
-            tee(bytes)
+/// Wraps a synchronous host capability closure as a native [`HostCap`].
+pub fn host_cap<F>(f: F) -> HostCap
+where
+    F: Fn(u32, &[i64], Option<&dyn GuestMem>) -> i64 + Send + Sync + 'static,
+{
+    struct FnCap<F>(F);
+    impl<F> CapHandler for FnCap<F>
+    where
+        F: Fn(u32, &[i64], Option<&dyn GuestMem>) -> i64 + Send + Sync + 'static,
+    {
+        fn call(
+            &self,
+            _domain: DomainId,
+            _ctx: ContextId,
+            _handle: i32,
+            _type_id: u32,
+            op: u32,
+            args: &[i64],
+            mem: Option<&dyn GuestMem>,
+        ) -> CapOutcome {
+            CapOutcome::Ready(vec![(self.0)(op, args, mem)])
         }
+    }
+    let handler: Arc<dyn CapHandler> = Arc::new(FnCap(f));
+    HostCap::cap_handler(0, move || Arc::clone(&handler))
+}
+
+/// Reads `len` bytes from guest memory at `ptr`, or `None` if out of bounds.
+pub fn read_guest(mem: &dyn GuestMem, ptr: u64, len: u64) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; usize::try_from(len).ok()?];
+    mem.read_bytes(ptr, &mut buf).ok()?;
+    Some(buf)
+}
+
+/// Writes `bytes` into guest memory at `ptr`, returning `true` on success.
+pub fn write_guest(mem: &dyn GuestMem, ptr: u64, bytes: &[u8]) -> bool {
+    mem.write_bytes(ptr, bytes).is_ok()
+}
+
+/// A live terminal's tee: `tee` sees each write to the guest's stdout as it is made.
+pub fn stdout_tee(tee: impl FnMut(&[u8]) + Send + 'static) -> temen_run::StdoutTee {
+    let tee = Mutex::new(tee);
+    temen_run::StdoutTee::new(move |bytes| {
+        (tee.lock().unwrap_or_else(|e| e.into_inner()))(bytes);
     })
 }
 
@@ -378,74 +417,74 @@ pub fn translate_runtime_heap(heap_bytes: u32) -> temen_llvm::Translated {
     temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate runtime (small heap)")
 }
 
+fn test_run_config() -> temen_runtime::RunConfig {
+    let mut cfg = temen_runtime::RunConfig::default();
+    temen_runtime::StdPowerbox::new(Vec::new()).configure_run(&mut cfg);
+    cfg
+}
+
 /// Compile `runtime/tests/<driver>`, translate via temen-llvm, verify, and run
-/// `run(n)` (func 0) on interp + JIT. Asserts the two backends agree; returns the
+/// `run(n)` (func 0) on bytecode + JIT. Asserts the two backends agree; returns the
 /// i32 result.
 pub fn run_test(driver: &str, n: i32) -> i32 {
     let driver_abs = format!("{RUNTIME_DIR}/tests/{driver}");
     let bc = compile_driver(&driver_abs);
 
     let t = temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate bitcode");
-    // A non-printing runtime test carries the `write` capability import but never calls it, so the
-    // module runs func 0 directly with the import declared-but-unbound (dead). Programs that DO
-    // print are powerbox programs — run them via `run_powerbox`.
     let module = t.module;
     temen_verify::verify_module(&module).expect("verify translated IR");
 
     let results = module.funcs[0].results.clone();
-    let full = vec![Value::I64(t.entry_sp as i64), Value::I32(n)];
+    let slots = vec![t.entry_sp as i64, n as i64];
 
-    let mut fuel = 2_000_000_000u64;
-    let interp = temen_interp::run(&module, 0, &full, &mut fuel).expect("interp run");
-    let iv = match interp[0] {
-        Value::I32(x) => x,
-        other => panic!("unexpected interp value {other:?}"),
+    let interp = temen_runtime::run_module(&module, 0, &slots, test_run_config())
+        .expect("bytecode run");
+    let iv = match interp.exit {
+        ContextExit::Returned(s) => match results[0] {
+            ValType::I32 => s[0] as i32,
+            other => panic!("unexpected result type {other:?}"),
+        },
+        other => panic!("bytecode did not return: {other:?}"),
     };
 
-    let slots: Vec<i64> = full.iter().map(|v| match v {
-        Value::I64(x) => *x,
-        Value::I32(x) => *x as i64,
-        other => panic!("unsupported arg {other:?}"),
-    }).collect();
-    let jv = match temen_jit::compile_and_run(&module, 0, &slots).expect("jit run") {
-        JitOutcome::Returned(s) => match results[0] {
+    let jit = temen_runtime::run_cranelift(&module, 0, &slots, test_run_config())
+        .expect("jit run");
+    let jv = match jit.exit {
+        ContextExit::Returned(s) => match results[0] {
             ValType::I32 => s[0] as i32,
             other => panic!("unexpected result type {other:?}"),
         },
         other => panic!("jit did not return: {other:?}"),
     };
 
-    assert_eq!(iv, jv, "interp ({iv}) != jit ({jv}) for {driver} run({n})");
+    assert_eq!(iv, jv, "bytecode ({iv}) != jit ({jv}) for {driver} run({n})");
     iv
 }
 
 /// Like `run_test`, but for a driver whose **point is that it traps**: returns each backend's
-/// outcome as a short string, `("Returned(n)" | "Trap(T)", …)` for (interp, JIT). A trap terminates
-/// the run and cannot be observed from inside the guest, so this is the only place a "this must
-/// fault" rule can be asserted (jacl #141).
+/// outcome as a short string, `("Returned(n)" | "Trap(T)", …)` for (bytecode, JIT).
 pub fn run_test_outcome(driver: &str, n: i32) -> (String, String) {
     let driver_abs = format!("{RUNTIME_DIR}/tests/{driver}");
     let bc = compile_driver(&driver_abs);
     let t = temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate bitcode");
     let module = t.module;
     temen_verify::verify_module(&module).expect("verify translated IR");
-    let full = vec![Value::I64(t.entry_sp as i64), Value::I32(n)];
-
-    let mut fuel = 2_000_000_000u64;
-    let interp = match temen_interp::run(&module, 0, &full, &mut fuel) {
-        Ok(v) => match v.first() {
-            Some(Value::I32(x)) => format!("Returned({x})"),
-            other => format!("Returned({other:?})"),
-        },
-        Err(t) => format!("Trap({t:?})"),
-    };
-
     let slots = vec![t.entry_sp as i64, n as i64];
-    let jit = match temen_jit::compile_and_run(&module, 0, &slots).expect("jit compile") {
-        JitOutcome::Returned(s) => format!("Returned({})", s[0] as i32),
-        JitOutcome::Trapped(t) => format!("Trap({t:?})"),
-        other => format!("{other:?}"),
+    let fmt = |exit: ContextExit| match exit {
+        ContextExit::Returned(s) => format!("Returned({})", s.first().copied().unwrap_or(0) as i32),
+        ContextExit::Trapped(t) => format!("Trap({t:?})"),
+        ContextExit::Exited(c) => format!("Exited({c})"),
     };
+    let interp = fmt(
+        temen_runtime::run_module(&module, 0, &slots, test_run_config())
+            .expect("bytecode compile")
+            .exit,
+    );
+    let jit = fmt(
+        temen_runtime::run_cranelift(&module, 0, &slots, test_run_config())
+            .expect("jit compile")
+            .exit,
+    );
     (interp, jit)
 }
 

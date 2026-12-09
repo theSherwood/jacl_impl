@@ -44,15 +44,18 @@ int run(int n) {
 long bi_task(long arg) {
   JaclObj *a = (JaclObj *)arg;                       /* heap arg blob (batch arg) */
   long argstamp = *(long *)jacl_obj_payload(a);
+  JACL_KEEP(keep, 1);
   JaclObj *r = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));   /* heap result */
+  keep[0] = (JaclVal)(uintptr_t)r;
   *(long *)jacl_obj_payload(r) = argstamp + 1;
   for (long i = 0; i < BI_ITERS; i++) {
     JaclObj *g = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));  /* garbage */
     if (g) *(long *)jacl_obj_payload(g) = i;
     if ((i % 15) == 0) jacl_gc_collect();
-    if (*(long *)jacl_obj_payload(a) != argstamp) return 0;        /* arg blob corrupted */
-    if (*(long *)jacl_obj_payload(r) != argstamp + 1) return 0;    /* result blob corrupted */
+    if (*(long *)jacl_obj_payload(a) != argstamp) { JACL_KEEP_END(keep); return 0; }        /* arg blob corrupted */
+    if (*(long *)jacl_obj_payload(r) != argstamp + 1) { JACL_KEEP_END(keep); return 0; }    /* result blob corrupted */
   }
+  JACL_KEEP_END(keep);
   return (long)r;
 }
 

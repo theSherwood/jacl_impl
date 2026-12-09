@@ -34,13 +34,6 @@
 #include <stdint.h>
 #include <string.h>
 
-/* temen op: scan the calling fiber's roots into buf, return total candidate count.
- * `mask` is AND-ed with each scanned word before the range test (and the masked
- * value is what is returned), so a tagged JaclVal (tag in the high byte) resolves
- * to its bare heap offset. temen constrains the mask to top-byte-strip only, so no
- * host address can be folded into the heap window. */
-long __vm_gc_roots(long heap_lo, long heap_hi, long mask, void *buf, long cap);
-
 /* temen §12 atomics + futex, the per-vCPU TLS register, and fiber suspend (temen-llvm
  * lowers these). The TLS word is seeded to a dense vCPU id (root 0, children
  * sequential) and read at the execution point, so it is the current worker's index
@@ -143,6 +136,61 @@ static inline uint32_t round_granule(uint32_t n) { return (n + (JACL_GRANULE - 1
 static inline void startbit_set(uint32_t off)   { uint32_t g = off / JACL_GRANULE; jacl_startmap[g >> 3] |=  (uint8_t)(1u << (g & 7)); }
 static inline int  startbit_test(uint32_t off)  { uint32_t g = off / JACL_GRANULE; return (jacl_startmap[g >> 3] >> (g & 7)) & 1; }
 
+/* ---- in-window shadow root stack & C allocation pin stack (jacl_impl#304) ----
+ * Replaces retired temen `gc.roots`: each worker holds the head of its currently-running
+ * `JaclRootFrame` chain (swapped per fiber in sched.c/fiber.c), plus a short per-worker pin
+ * stack that keeps intermediate cells allocated inside multi-alloc C runtime calls (rrb_vec,
+ * hamt, flatbuf, …) alive until the C call returns. */
+#define JACL_PIN_CAP 256u
+static JaclRootFrame *jacl_root_head[JACL_MAX_WORKERS];
+static long           jacl_pins[JACL_MAX_WORKERS][JACL_PIN_CAP];
+static uint32_t       jacl_pin_sp[JACL_MAX_WORKERS];
+static uint32_t       jacl_pin_depth[JACL_MAX_WORKERS];
+
+__attribute__((noinline))
+void jacl_root_enter(JaclRootFrame *frame) {
+  int w = jacl_gc_self();
+  frame->prev = jacl_root_head[w];
+  frame->count = 0;
+  jacl_root_head[w] = frame;
+}
+
+__attribute__((noinline))
+void jacl_root_leave(JaclRootFrame *frame) {
+  int w = jacl_gc_self();
+  jacl_root_head[w] = frame->prev;
+}
+
+__attribute__((noinline))
+JaclRootFrame *jacl_root_swap(JaclRootFrame *next) {
+  int w = jacl_gc_self();
+  JaclRootFrame *old = jacl_root_head[w];
+  jacl_root_head[w] = next;
+  return old;
+}
+
+__attribute__((noinline))
+uint32_t jacl_pin_scope_enter(void) {
+  int w = jacl_gc_self();
+  jacl_pin_depth[w]++;
+  return jacl_pin_sp[w];
+}
+
+__attribute__((noinline))
+void jacl_pin_scope_leave(uint32_t saved_sp) {
+  int w = jacl_gc_self();
+  jacl_pin_sp[w] = saved_sp;
+  if (jacl_pin_depth[w] > 0) jacl_pin_depth[w]--;
+}
+
+void jacl_gc_mark_root_chain(JaclRootFrame *head) {
+  for (JaclRootFrame *f = head; f; f = f->prev) {
+    uint64_t n = f->count;
+    const int64_t *slots = (const int64_t *)(f + 1);
+    for (uint64_t i = 0; i < n; i++) jacl_gc_mark_word((long)slots[i]);
+  }
+}
+
 void __vm_vcpu_tls_set(long v);
 void jacl_heap_init(void) {
   /* The main vCPU is worker 0. The TLS word is the worker index everywhere (jacl_gc_self,
@@ -154,6 +202,9 @@ void jacl_heap_init(void) {
     jacl_worker[w].bump = 0;
     jacl_worker[w].limit = 0;
     for (uint32_t i = 0; i <= JACL_NCLASS; i++) jacl_worker[w].freelist[i] = 0;
+    if (w != 0) jacl_root_head[w] = 0;
+    jacl_pin_sp[w] = 0;
+    jacl_pin_depth[w] = 0;
   }
   memset(jacl_startmap, 0, sizeof(jacl_startmap));
   memset(jacl_region_owner, 0, sizeof(jacl_region_owner));
@@ -370,6 +421,10 @@ void* jacl_alloc(uint32_t obj_type, uint32_t payload) {
   o->_rsv = 0;
   memset(jacl_obj_payload(o), 0, cell - (uint32_t)sizeof(JaclObj));
   startbit_set(off);
+  int pw = jacl_gc_self();
+  if (jacl_pin_depth[pw] > 0 && jacl_pin_sp[pw] < JACL_PIN_CAP) {
+    jacl_pins[pw][jacl_pin_sp[pw]++] = jacl_pti(o);
+  }
   return o;
 }
 
@@ -528,23 +583,19 @@ static long jacl_gc_collect_stw(void) {
       ((JaclObj*)&jacl_heap_mem[off])->mark = 0;
     }
   }
-  /* 2. roots from the temen gc.roots op.
-   * Stack roots are tagged JaclVals (tag in the high byte: STRING<<56, VECTOR<<56,
-   * …) whose full word sits far above the heap range, plus raw heap pointers
-   * (tag byte 0) on C frames. We pass JACL_PAYLOAD_MASK so temen strips the tag byte
-   * before the range test and returns the bare offset: a tagged JaclVal masks to
-   * its heap offset (in range → kept), a raw heap pointer is unchanged (kept), and
-   * a host address never folds into the heap window (the mask only clears the top
-   * byte). The returned words are already masked + in [heap_lo, heap_hi). */
-  static long rootbuf[8192];
-  long n = __vm_gc_roots(jacl_heap_lo(), jacl_heap_hi(), (long)JACL_PAYLOAD_MASK, rootbuf, 8192);
-  long scan = n < 8192 ? n : 8192;
+  /* 2. Walk every worker's active in-window shadow-root chain and C allocation pin stack
+   *    (replaces retired temen `gc.roots`, jacl_impl#304). Suspended fibers' shadow-root chains
+   *    are walked below by `jacl_sched_mark_roots` and `jacl_fiber_mark_roots`. */
   mark_sp = 0;
   mark_overflow = 0;
-  for (long i = 0; i < scan; i++) mark_push_word(rootbuf[i]);
-  /* 2b. runtime-internal roots (intern table, …) — not visible to gc.roots */
+  for (int w = 0; w < JACL_MAX_WORKERS; w++) {
+    jacl_gc_mark_root_chain(jacl_root_head[w]);
+    for (uint32_t i = 0; i < jacl_pin_sp[w]; i++) mark_push_word(jacl_pins[w][i]);
+  }
+  /* 2b. runtime-internal roots (intern table, scheduler jobs + fiber root chains, generators) */
   jacl_mark_runtime_roots();
-  jacl_sched_mark_roots();   /* pending spawn futures (main is parked in join during a flush) */
+  jacl_sched_mark_roots();
+  jacl_fiber_mark_roots();
   /* 3. trace */
   mark_drain();
   /* 4. sweep, a region at a time. Unmarked cells become free; a region left with no live cell

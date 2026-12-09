@@ -19,38 +19,54 @@ long __vm_fiber_resume(long k, long arg, int *done);
 
 #define JACL_GEN_STACKS      32
 #define JACL_GEN_STACK_BYTES (1u << 16)
-static char jacl_gen_stacks[JACL_GEN_STACKS][JACL_GEN_STACK_BYTES] __attribute__((aligned(16)));
-static int  jacl_gen_stack_next;
+static char           jacl_gen_stacks[JACL_GEN_STACKS][JACL_GEN_STACK_BYTES] __attribute__((aligned(16)));
+static JaclRootFrame *jacl_gen_roots[JACL_GEN_STACKS];
+static int            jacl_gen_stack_next;
 
-/* Grab the next fiber data stack from the pool (NULL when exhausted). Shared by
- * generators and spawned tasks. */
-static void *jacl_grab_fiber_stack(void) {
-  if (jacl_gen_stack_next >= JACL_GEN_STACKS) return 0;
-  return jacl_gen_stacks[jacl_gen_stack_next++];
+/* Grab the next fiber data stack from the pool (-1 when exhausted). */
+static int jacl_grab_fiber_stack(void) {
+  if (jacl_gen_stack_next >= JACL_GEN_STACKS) return -1;
+  int slot = jacl_gen_stack_next++;
+  jacl_gen_roots[slot] = 0;
+  return slot;
 }
 
-/* generator payload (32 bytes, a JOBJ_FUNC: its function's slot first, so a collection can note
+void jacl_fiber_mark_roots(void) {
+  for (int i = 0; i < jacl_gen_stack_next; i++) {
+    if (jacl_gen_roots[i]) jacl_gc_mark_root_chain(jacl_gen_roots[i]);
+  }
+}
+
+/* generator payload (40 bytes, a JOBJ_FUNC: its function's slot first, so a collection can note
  * which unit's code it may still run, #215; and traced, so the prime arg lives until it is passed):
  * i64 [0..1] the function's slot, [2..3] fiber handle, int32 [4] done, [5] started, i64 [6..7] the
- * prime arg passed on the first resume. */
+ * prime arg passed on the first resume, int32 [8] stack slot. */
 JaclVal jacl_gen_new(JaclVal fnref, JaclVal arg) {
-  void *stk = jacl_grab_fiber_stack();
-  if (!stk) return jaclrt_error();
-  long h = __vm_fiber_new((long (*)(long))(uintptr_t)(uint64_t)fnref, stk);
-  JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_FUNC, 32);
+  int slot = jacl_grab_fiber_stack();
+  if (slot < 0) return jaclrt_error();
+  long h = __vm_fiber_new((long (*)(long))(uintptr_t)(uint64_t)fnref, jacl_gen_stacks[slot]);
+  JACL_ROOTS_1(arg);
+  JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_FUNC, 40);
   int32_t *p = (int32_t *)jacl_obj_payload(o);
   *(int64_t *)(p + 0) = (int64_t)fnref;
   *(int64_t *)(p + 2) = h; p[4] = 0; p[5] = 0;
   *(int64_t *)(p + 6) = (int64_t)arg;
-  return jaclrt_from_ptr(JACL_TAG_STREAM, o);
+  p[8] = slot; p[9] = 0;
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_STREAM, o);
+  JACL_ROOTS_END();
+  return res;
 }
 
 JaclVal jacl_gen_next(JaclVal gen) {
   int32_t *p = (int32_t *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(gen));
   long resume_arg = p[5] ? 0 : (long)*(int64_t *)(p + 6); /* prime once */
   p[5] = 1;
+  int slot = p[8];
   int done = 0;
+  JaclRootFrame *saved = jacl_root_swap(jacl_gen_roots[slot]);
   long v = __vm_fiber_resume(*(int64_t *)(p + 2), resume_arg, &done);
+  JaclRootFrame *cur = jacl_root_swap(saved);
+  jacl_gen_roots[slot] = done ? 0 : cur;
   p[4] = done;
   return (JaclVal)v;
 }

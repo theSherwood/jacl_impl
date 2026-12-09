@@ -26,14 +26,16 @@ typedef struct {
 static Stream* str_of(JaclVal v) { return (Stream*)jacl_obj_payload((JaclObj*)jaclrt_as_ptr(v)); }
 
 static JaclVal mkstream(uint32_t kind, JaclVal source, int64_t i, int64_t n, void *fn) {
+  JACL_ROOTS_1(source);
   JaclObj *o = (JaclObj*)jacl_alloc(JOBJ_NODE, (uint32_t)sizeof(Stream));
   Stream *s = (Stream*)jacl_obj_payload(o);
   s->kind = kind; s->_pad = 0; s->source = source; s->i = i; s->n = n; s->fn = fn;
-  return jaclrt_from_ptr(JACL_TAG_STREAM, o);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_STREAM, o);
+  JACL_ROOTS_END();
+  return res;
 }
 
-/* constructors noinline so stream values are opaque runtime values (found by
-   gc.roots when held across a collection). */
+/* constructors noinline so stream values are opaque runtime values. */
 __attribute__((noinline)) JaclVal jacl_stream_range(int64_t n) { return mkstream(STK_RANGE, JACL_NIL, 0, n, NULL); }
 __attribute__((noinline)) JaclVal jacl_stream_vec(JaclVal vec) { return mkstream(STK_VEC, vec, 0, 0, NULL); }
 __attribute__((noinline)) JaclVal jacl_stream_map(JaclVal src, JaclMapFn f) { return mkstream(STK_MAP, src, 0, 0, (void*)f); }
@@ -73,8 +75,16 @@ int jacl_stream_next(JaclVal sv, JaclVal *out) {
 }
 
 JaclVal jacl_stream_collect(JaclVal sv) {
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)sv; rf.slots[1] = 0;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   JaclVal vec = jacl_vec_empty();
+  rf.slots[1] = (int64_t)vec;
   JaclVal v;
-  while (jacl_stream_next(sv, &v)) vec = jacl_vec_push(vec, v);
+  while (jacl_stream_next(sv, &v)) {
+    vec = jacl_vec_push(vec, v);
+    rf.slots[1] = (int64_t)vec;
+  }
+  jacl_root_leave(&rf.hdr);
   return vec;
 }

@@ -21,20 +21,25 @@ int run(int n) {
   const int N = 8;
 
   /* vector of heap strings + map (heap string key -> i32 index) */
-  JaclVal words = jacl_vec_empty();
-  JaclVal index = jacl_map_empty();
+  JACL_KEEP(keep, 3);
+  keep[0] = jacl_vec_empty();
+  keep[1] = jacl_map_empty();
   for (int i = 0; i < N; i++) {
-    words = jacl_vec_push(words, word(i));
-    index = jacl_map_set(index, word(i), jaclrt_i32(i));
+    keep[0] = jacl_vec_push(keep[0], word(i));
+    keep[1] = jacl_map_set(keep[1], word(i), jaclrt_i32(i));
   }
 
   /* interning */
-  JaclVal a = jacl_str_intern("interned-token-A", 16);
-  ok &= (a == jacl_str_intern("interned-token-A", 16));
+  keep[2] = jacl_str_intern("interned-token-A", 16);
+  ok &= (keep[2] == jacl_str_intern("interned-token-A", 16));
 
   /* spawn garbage, then collect with words/index/a all live across the call */
   make_garbage(n);
   jacl_gc_collect();
+
+  JaclVal words = keep[0];
+  JaclVal index = keep[1];
+  JaclVal a = keep[2];
 
   /* everything reachable survived the collection, intact */
   ok &= (jacl_vec_count(words) == (uint32_t)N);
@@ -64,6 +69,7 @@ int run(int n) {
   jacl_str_bytes(jacl_typeof(a), buf, sizeof buf);     ok &= seq(buf, "string");
   ok &= (jaclrt_as_i32(jacl_len(words)) == N);
 
+  JACL_KEEP_END(keep);
   return ok ? 1234 : -1;
 }
 

@@ -17,19 +17,18 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [features]
-# Weight probe_temen's temen #1627 spill bound by per-call-site execution counts from temen-interp's
-# opt-in per-op profiler. Off by default: it instruments the interpreter's dispatch loop, so it must
-# never be on for a benchmark build.
-callprof = ["temen-interp/callprof"]
+callprof = []
 
 [dependencies]
-temen-ir     = { path = "../../vendor/temen/crates/temen-ir" }
-temen-llvm   = { path = "../../vendor/temen/crates/temen-llvm" }
-temen-text   = { path = "../../vendor/temen/crates/temen-text" }
-temen-verify = { path = "../../vendor/temen/crates/temen-verify" }
-temen-interp = { path = "../../vendor/temen/crates/temen-interp" }
-temen-jit    = { path = "../../vendor/temen/crates/temen-jit" }
-temen-run    = { path = "../../vendor/temen/crates/temen-run" }
-temen-encode = { path = "../../vendor/temen/crates/temen-encode" }
+temen-ir       = { path = "../../vendor/temen/crates/temen-ir" }
+temen-llvm     = { path = "../../vendor/temen/crates/temen-llvm" }
+temen-text     = { path = "../../vendor/temen/crates/temen-text" }
+temen-verify   = { path = "../../vendor/temen/crates/temen-verify" }
+temen-kernel   = { path = "../../vendor/temen/crates/temen-kernel" }
+temen-bytecode = { path = "../../vendor/temen/crates/temen-bytecode" }
+temen-runtime  = { path = "../../vendor/temen/crates/temen-runtime" }
+temen-jit      = { path = "../../vendor/temen/crates/temen-jit" }
+temen-run      = { path = "../../vendor/temen/crates/temen-run" }
+temen-encode   = { path = "../../vendor/temen/crates/temen-encode" }
 temen-opt      = { path = "../../vendor/temen/crates/temen-opt" }
 temen-wasm-jit = { path = "../../vendor/temen/crates/temen-wasm-jit" }

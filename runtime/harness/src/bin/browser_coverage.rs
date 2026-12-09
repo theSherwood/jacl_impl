@@ -18,8 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::Command;
 
-use temen_interp::{bytecode, cap_id, BoundImport, Host, StreamRole};
-use temen_ir::{LinkUnit, Module};
+use temen_ir::LinkUnit;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -50,28 +49,6 @@ fn parse_expects(src: &str) -> (Vec<String>, Option<String>) {
         }
     }
     (expects, expect_error)
-}
-
-/// Build the powerbox `Host` the on-ramp uses: grant a stdout/stdin stream + exit, and bind the
-/// module's manifest imports to them **by name** (`write`→stdout write, `read`/`stdin`→stdin read,
-/// `exit`→exit) — mirroring `temen-browser`'s `grant_onramp_caps` / `onramp_cap_resolver`.
-fn onramp_host(m: &Module) -> Host {
-    let mut host = Host::new();
-    let out = host.grant_stream(StreamRole::Out);
-    let inp = host.grant_stream(StreamRole::In);
-    let exit = host.grant_exit();
-    let bindings: Vec<BoundImport> = m
-        .imports
-        .iter()
-        .map(|im| match im.name.as_str() {
-            "write" => BoundImport::required(cap_id::STREAM, 1, out),
-            "read" | "stdin" => BoundImport::required(cap_id::STREAM, 0, inp),
-            "exit" => BoundImport::required(cap_id::EXIT, 0, exit),
-            _ => BoundImport::rebindable(0, 0, None), // unbound → CapFault if actually used
-        })
-        .collect();
-    host.set_import_bindings(bindings);
-    host
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,23 +125,26 @@ fn run_case(driver: &PathBuf, rt: &temen_llvm::Translated, cat: &temen_llvm::Tra
         Err(_) => return Stage::LinkFail,
     };
 
-    // 3. the browser's engine: pure bytecode, no tree-walker fallback.
-    if bytecode::compile_module(&module.funcs, &module.types, None).is_none() {
+    // 3. the browser's engine: pure bytecode.
+    if temen_bytecode::compile_module(&module).is_err() {
         return Stage::Unsupported;
     }
-    let mut host = onramp_host(&module);
-    let mut fuel = fuel_cap;
-    match bytecode::compile_and_run_with_host(&module, 0, &[], &mut fuel, &mut host) {
-        None => Stage::Unsupported, // shouldn't happen (compile_module accepted), but classify safely
-        Some(Err(temen_interp::Trap::Exit(_))) | Some(Ok(_)) => {
-            if fuel == 0 {
-                return Stage::Hang;
-            }
-            let stdout = String::from_utf8_lossy(&host.stdout);
+    let inst = match temen_run::instantiate(module) {
+        Ok(i) => i,
+        Err(_) => return Stage::LinkFail,
+    };
+    let cfg = temen_run::RunConfig {
+        limits: temen_run::Limits { fuel: Some(fuel_cap), ..Default::default() },
+        ..Default::default()
+    };
+    match inst.run(temen_run::Backend::Bytecode, &cfg) {
+        Ok(run) => {
+            let stdout = String::from_utf8_lossy(&run.stdout);
             let got: Vec<String> = stdout.lines().map(str::to_string).collect();
             if got == case.expects { Stage::Pass } else { Stage::WrongOutput }
         }
-        Some(Err(t)) => Stage::Trap(format!("{t:?}")),
+        Err(e) if e.contains("OutOfFuel") => Stage::Hang,
+        Err(e) => Stage::Trap(e),
     }
 }
 

@@ -198,15 +198,16 @@ JaclVal jacl_emit(JaclVal v) {
 /* Sends `v`, the program's value, on stderr's value substream in frames of at most a slot, and
  * returns whether it went: a value that cannot cross goes as the error saying so. */
 static void stage_send_value(JaclVal v) {
-  JaclVal keep[2] = {v, JACL_NIL};
+  JACL_KEEP(keep, 2);
+  keep[0] = v;
   uint64_t n = jv_size(keep[0], &keep[1]);
   if (!n) {
     keep[0] = keep[1];
     n = jv_size(keep[0], &keep[1]);
-    if (!n) return;
+    if (!n) { JACL_KEEP_END(keep); return; }
   }
   int32_t dims = (int32_t)n;
-  keep[1] = fb_alloc_nd(1, 1, &dims);   /* zeroed; may collect, and `keep` is on the data stack */
+  keep[1] = fb_alloc_nd(1, 1, &dims);
   uint8_t *b = (uint8_t *)fb_data(keep[1]);
   jv_write(keep[0], b);
   JaclChan *c = stage_claim(jacl_stage_ends[2]);
@@ -216,6 +217,7 @@ static void stage_send_value(JaclVal v) {
     off += k;
   }
   chan_release(c);
+  JACL_KEEP_END(keep);
 }
 
 /* At exit: report an error value on stderr, end the stdio edges the program left open, and
@@ -255,7 +257,8 @@ JaclVal jacl_stage_finish(JaclVal result) {
  * not one gives an error value for each. */
 static void stage_args(JaclVal *argv, JaclVal *env) {
   int32_t cap = (int32_t)JACL_STAGE_ARGS;
-  JaclVal keep[2] = {fb_alloc_nd(1, 1, &cap), JACL_NIL};
+  JACL_KEEP(keep, 2);
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   unir_vat *vat = vat_take();
   int64_t n = vat ? unir_vat_args(vat, (uint8_t *)fb_data(keep[0]), JACL_STAGE_ARGS) : -1;
   vat_give();
@@ -266,28 +269,30 @@ static void stage_args(JaclVal *argv, JaclVal *env) {
   JaclVal bad = ok ? JACL_NIL : chan_err("args: this stage's payload is not [argv env]");
   if (argv) *argv = ok ? a : bad;
   if (env) *env = ok ? e : bad;
+  JACL_KEEP_END(keep);
 }
 
 /* The arguments a vat that is no stage was started with, as a System's vat or a full-screen job
  * is: the bytes as given, as one string, in a vector (#303); empty if none, or if no vat runs this. */
 static JaclVal vat_args(void) {
   int32_t cap = (int32_t)JACL_STAGE_ARGS;
-  JaclVal keep[1] = {fb_alloc_nd(1, 1, &cap)};  /* may collect; `keep` is on the data stack */
+  JACL_KEEP(keep, 1);
+  keep[0] = fb_alloc_nd(1, 1, &cap);
   unir_vat *vat = vat_take();
   int64_t n = vat ? unir_vat_args(vat, (uint8_t *)fb_data(keep[0]), JACL_STAGE_ARGS) : -1;
   vat_give();
-  if (n <= 0) return jacl_vec_empty();
+  if (n <= 0) JACL_KEEP_RETURN(keep, jacl_vec_empty());
   keep[0] = jacl_str_new((const char *)fb_data(keep[0]), (uint32_t)n);
-  return jacl_vec_push(jacl_vec_empty(), keep[0]);
+  JACL_KEEP_RETURN(keep, jacl_vec_push(jacl_vec_empty(), keep[0]));
 }
 
 /* [args]: the argv this stage was spawned with, as a vector of values; in a vat that is no stage,
  * the arguments it was started with (vat_args). */
 JaclVal jacl_args(void) {
-  JaclVal keep[1] = {JACL_NIL};
   if (!jacl_stage()) return vat_args();
+  JACL_KEEP(keep, 1);
   stage_args(&keep[0], 0);
-  return keep[0];
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 
 /* $env: this vat's environment, read once. A stage's is what its spawner passed (empty unless it
@@ -295,10 +300,11 @@ JaclVal jacl_args(void) {
 JaclVal jacl_env_cur = JACL_NIL;
 JaclVal jacl_env(void) {
   if (jaclrt_is_nil(jacl_env_cur)) {
-    JaclVal keep[1] = {JACL_NIL};
+    JACL_KEEP(keep, 1);
     if (jacl_stage()) stage_args(0, &keep[0]);
     else keep[0] = jacl_root_env();
     jacl_env_cur = keep[0];
+    JACL_KEEP_END(keep);
   }
   return jacl_env_cur;
 }
@@ -316,12 +322,15 @@ static int jacl_host_stdout(void) {
 }
 
 static JaclVal pipe_err(const char *what, JaclVal name, JaclVal detail) {
+  JACL_ROOTS_2(name, detail);
   uint32_t wl = 0;
   while (what[wl]) wl++;
   JaclVal m = jacl_str_concat(jacl_str_new("pipeline: ", 10), jacl_str_new(what, wl));
   if (!jaclrt_is_nil(name)) m = jacl_str_concat(m, name);
   if (!jaclrt_is_nil(detail)) m = jacl_str_concat(jacl_str_concat(m, jacl_str_new(": ", 2)), detail);
-  return jacl_error_new(m);
+  JaclVal err = jacl_error_new(m);
+  JACL_ROOTS_END();
+  return err;
 }
 
 /* The environment for the programs this task starts: `$ctx`'s `env` field, which `with-env` sets
@@ -329,11 +338,13 @@ static JaclVal pipe_err(const char *what, JaclVal name, JaclVal detail) {
  * No field, no environment: a child inherits nothing implicitly. An error value if the field is
  * not a map. */
 static JaclVal pipe_env(void) {
-  JaclVal keep[4] = {jacl_map_get(jacl_ctx_get(), jacl_str_new("env", 3)), jacl_map_empty(), JACL_NIL, JACL_NIL};
-  if (jaclrt_is_nil(keep[0])) return keep[1];
+  JACL_KEEP(keep, 4);
+  keep[0] = jacl_map_get(jacl_ctx_get(), jacl_str_new("env", 3));
+  keep[1] = jacl_map_empty();
+  if (jaclrt_is_nil(keep[0])) JACL_KEEP_RETURN(keep, keep[1]);
   if (jaclrt_type_index(keep[0]) != 0x07 || jaclrt_is_error(keep[0]))
-    return pipe_err("with-env: the environment must be a map", JACL_NIL, JACL_NIL);
-  if (!jaclrt_as_ptr(keep[0])) return keep[1];
+    JACL_KEEP_RETURN(keep, pipe_err("with-env: the environment must be a map", JACL_NIL, JACL_NIL));
+  if (!jaclrt_as_ptr(keep[0])) JACL_KEEP_RETURN(keep, keep[1]);
   jmap_iter it = jmap_iter_init((jmap_node *)jaclrt_as_ptr(keep[0]));
   for (;;) {
     jmap_iter_result r = jmap_next_leaf(&it);
@@ -342,20 +353,23 @@ static JaclVal pipe_env(void) {
     keep[3] = jacl_to_string(*(JaclVal *)((char *)r.item->slots + sizeof(JaclVal) * r.item->key_stride));
     keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
   }
-  return keep[1];
+  JACL_KEEP_RETURN(keep, keep[1]);
 }
 
 /* Stage `argv`'s spawn payload: the value `[argv env]`, encoded, as a [Buf n u8]; or an error
  * value if it cannot cross or is larger than the argument area. */
 static JaclVal stage_payload(JaclVal argv, JaclVal env) {
-  JaclVal keep[3] = {jacl_vec_push(jacl_vec_push(jacl_vec_empty(), argv), env), JACL_NIL, JACL_NIL};
+  JACL_KEEP(keep, 4);
+  keep[3] = argv;
+  keep[0] = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), argv), env);
   uint64_t n = jv_size(keep[0], &keep[1]);
-  if (!n) return keep[1];
-  if (n > JACL_STAGE_ARGS) return pipe_err("arguments too large for a stage: ", jacl_vec_get_at(argv, jaclrt_i32(0)), JACL_NIL);
+  if (!n) JACL_KEEP_RETURN(keep, keep[1]);
+  if (n > JACL_STAGE_ARGS)
+    JACL_KEEP_RETURN(keep, pipe_err("arguments too large for a stage: ", jacl_vec_get_at(keep[3], jaclrt_i32(0)), JACL_NIL));
   int32_t dims = (int32_t)n;
   keep[2] = fb_alloc_nd(1, 1, &dims);
   jv_write(keep[0], (uint8_t *)fb_data(keep[2]));
-  return keep[2];
+  JACL_KEEP_RETURN(keep, keep[2]);
 }
 
 /* A running pipeline: the state its read end carries after its tail (JaclChan.pipe). Bytes
@@ -545,13 +559,14 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     }
   }
   /* Each stage's payload, `[argv env]` encoded (docs/CTX_ENV.md), before anything starts; kept
-   * in `pay` (on the fiber's data stack, which the collector scans). */
-  JaclVal pay[1 + JACL_STAGES_MAX];
-  pay[0] = pipe_env();
-  if (jaclrt_is_error(pay[0])) return pay[0];
+   * in `pay` (shadow-rooted across spawns). */
+  JACL_KEEP(pay, 3 + JACL_STAGES_MAX);
+  pay[0] = stages;
+  pay[1] = pipe_env();
+  if (jaclrt_is_error(pay[1])) JACL_KEEP_RETURN(pay, pay[1]);
   for (int32_t i = 0; i < n; i++) {
-    pay[1 + i] = stage_payload(jacl_vec_get_at(stages, jaclrt_i32(i)), pay[0]);
-    if (jaclrt_is_error(pay[1 + i])) return pay[1 + i];
+    pay[2 + i] = stage_payload(jacl_vec_get_at(pay[0], jaclrt_i32(i)), pay[1]);
+    if (jaclrt_is_error(pay[2 + i])) JACL_KEEP_RETURN(pay, pay[2 + i]);
   }
   int64_t len = unir_edge_len(JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   vat_take();
@@ -562,20 +577,20 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
   }
   vat_give();
   for (int32_t i = 0; i < n; i++)
-    if (out[i] < 0 || err[i] < 0) return pipe_err("out of edge memory", JACL_NIL, JACL_NIL);
+    if (out[i] < 0 || err[i] < 0) JACL_KEEP_RETURN(pay, pipe_err("out of edge memory", JACL_NIL, JACL_NIL));
   /* The read end, and with it the pipeline's state; it lives across the stages' spawns in
-   * `keep` (on the fiber's data stack, which the collector scans), as do the argvs. */
+   * `pay[2 + JACL_STAGES_MAX]`, as do the argvs and payloads. */
   uint32_t max = (uint32_t)unir_edge_max_payload(JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   uint32_t state = (uint32_t)(((sizeof(JaclPipe) + 7u) & ~(size_t)7u) + (size_t)n * JACL_STAGE_VALUE);
-  JaclVal keep[2] = {stages, chan_end_ex(CHAN_R, 0, max, state)};
-  JaclChan *c = chan_of(keep[1]);
+  pay[2 + JACL_STAGES_MAX] = chan_end_ex(CHAN_R, 0, max, state);
+  JaclChan *c = chan_of(pay[2 + JACL_STAGES_MAX]);
   c->typed = CHAN_UNKNOWN;
   JaclPipe *p = pipe_of(c);
   p->n = n;
   p->cause = -1;
   int host = jacl_host_stdout();
   for (int32_t i = 0; i < n; i++) {
-    JaclVal argv = jacl_vec_get_at(keep[0], jaclrt_i32(i));
+    JaclVal argv = jacl_vec_get_at(pay[0], jaclrt_i32(i));
     jacl_str_bytes(jacl_vec_get_at(argv, jaclrt_i32(0)), p->name[i], JACL_STAGE_NAME);
   }
   /* The spawns and opens under the vat's lock; nothing here allocates on the heap. */
@@ -587,8 +602,8 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     g[ng++] = (unir_grant){"unir.stdout", 11, out[i]};
     g[ng++] = (unir_grant){"unir.stderr", 11, err[i]};
     if (host >= 0) g[ng++] = (unir_grant){"stdout", 6, host};
-    p->child[i] = unir_spawn(vat, module[i], JACL_STAGE_LOG2, (const uint8_t *)fb_data(pay[1 + i]),
-                             (uint64_t)fb_outer(pay[1 + i]), g, ng, JACL_STAGE_FUEL);
+    p->child[i] = unir_spawn(vat, module[i], JACL_STAGE_LOG2, (const uint8_t *)fb_data(pay[2 + i]),
+                             (uint64_t)fb_outer(pay[2 + i]), g, ng, JACL_STAGE_FUEL);
     p->errc[i] = p->child[i] >= 0 ? unir_consumer_open(vat, err[i], JACL_STAGE_FRAMES, JACL_UNIR_SLOT) : 0;
     if (p->child[i] < 0 || !p->errc[i]) break;
     p->spawned++;
@@ -606,10 +621,10 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     vat_give();
     pipe_finish(p);
     JaclVal e = pipe_failure(p);
-    return jaclrt_is_nil(e) ? pipe_err("could not open the output", JACL_NIL, JACL_NIL) : e;
+    JACL_KEEP_RETURN(pay, jaclrt_is_nil(e) ? pipe_err("could not open the output", JACL_NIL, JACL_NIL) : e);
   }
   vat_give();
-  return keep[1];
+  JACL_KEEP_RETURN(pay, pay[2 + JACL_STAGES_MAX]);
 }
 
 /* [pipeline STAGES]: runs the pipeline as jacl_pipeline_stream does, copying its output to the
@@ -619,9 +634,10 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
  * Otherwise it goes to `jacl_out`: the host stream in the shell, this stage's stdout in a stage;
  * values are emitted there, which in the shell prints them. */
 JaclVal jacl_pipeline(JaclVal stages) {
-  JaclVal keep[3] = {jacl_pipeline_stream(stages), JACL_NIL, JACL_NIL};
+  JACL_KEEP(keep, 3);
+  keep[0] = jacl_pipeline_stream(stages);
   JaclChan *c = chan_of(keep[0]);
-  if (!c || !c->pipe) return keep[0];      /* an error value, or `exec`'s output */
+  if (!c || !c->pipe) JACL_KEEP_RETURN(keep, keep[0]);      /* an error value, or `exec`'s output */
   JaclVal job;
   int named = job_named(&job);
   if (named) c->typed = CHAN_ADOPT;        /* before its first frame says what it carries */
@@ -638,7 +654,7 @@ JaclVal jacl_pipeline(JaclVal stages) {
   }
   if (named) job_pipeline_done(job);
   c->closed = 1;
-  if (s != CHAN_BE_END) return keep[1];
+  if (s != CHAN_BE_END) JACL_KEEP_RETURN(keep, keep[1]);
   JaclPipe *p = pipe_of(c);
-  return pipe_value(p, p->n - 1);
+  JACL_KEEP_RETURN(keep, pipe_value(p, p->n - 1));
 }

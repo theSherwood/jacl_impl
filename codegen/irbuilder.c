@@ -921,7 +921,7 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   static const uint8_t magic[8] = {'T', 'E', 'M', 'E', 'N', 0, 0, 0};
   out_raw(&o, magic, 8);
   out_u8(&o, has_data_self ? 0x01 : 0x00); out_u8(&o, 0x00); /* kind:u16 LE (0=module, 1=object) */
-  out_u8(&o, 17); out_u8(&o, 0x00);                          /* version:u16 LE = 17 */
+  out_u8(&o, 19); out_u8(&o, 0x00);                          /* version:u16 LE = 19 */
   out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); /* flags:u32 LE = 0 */
   /* Memory descriptor: presence flag, then size_log2, then the v11 shadow-arena flag (and, if
    * set, its `[base, end)` as two ulebs). JACL's GC owns its heap placement and declares no
@@ -997,6 +997,287 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   if (!o.buf) { o.buf = xmalloc(1); }
   *out_len = o.len;
   return (uint8_t *)o.buf;
+}
+
+/* ---- GC shadow-root instrumentation (jacl_impl#304) ----
+ *
+ * Replaces retired temen `gc.roots` with an explicit in-window linked `JaclRootFrame` chain on
+ * each function's data stack (`v0 = sp`). Because `irbuilder` IR is strictly block-local SSA,
+ * liveness across calls/suspends is a single linear scan per block: any i64 value `v >= 1`
+ * defined before a call/suspend `i` and used after `i` (within the same block or its terminator)
+ * is spilled into `[sp + 16 + slot*8]` right before `i`, and `[sp + 8]` (`frame->count`) is
+ * updated to the live count. Leaf functions (max_live == 0) are untouched. */
+
+static int irb_is_safepoint_inst(const Inst *in) {
+  return in->kind == K_CALL || in->kind == K_CALL_IMPORT ||
+         in->kind == K_CALL_INDIRECT || in->kind == K_SUSPEND;
+}
+
+static IrType irb_inst_res_type(const IrModule *m, const Inst *in, int r) {
+  switch (in->kind) {
+    case K_CONST_I32: case K_INTCMP: case K_REF_FUNC: return IRB_I32;
+    case K_CONST_I64: case K_DATA_SELF: case K_SUSPEND: return IRB_I64;
+    case K_INTBIN: return in->ty;
+    case K_LOAD:
+      if (in->op == IRB_LOAD_F32) return IRB_F32;
+      if (in->op == IRB_LOAD_F64) return IRB_F64;
+      if (in->op == IRB_LOAD_I64 || in->op >= IRB_LOAD_I64_8S) return IRB_I64;
+      return IRB_I32;
+    case K_CONVERT: return in->op == IRB_WRAP_I64 ? IRB_I32 : IRB_I64;
+    case K_CALL: return m->funcs[in->callee]->results[r];
+    case K_CALL_IMPORT: case K_CALL_INDIRECT: return in->sig_results[r];
+    default: return IRB_I32;
+  }
+}
+
+static void irb_mark_use(IrVal v, int at, int *last_use, uint32_t nvals) {
+  if (v < nvals && at > last_use[v]) last_use[v] = at;
+}
+
+static void irb_scan_block_liveness(const IrModule *m, const Block *blk,
+                                    IrType *vtype, int *def_at, int *last_use) {
+  uint32_t nvals = blk->next_val;
+  for (uint32_t v = 0; v < nvals; v++) { vtype[v] = IRB_I32; def_at[v] = -2; last_use[v] = -2; }
+  for (int p = 0; p < blk->nparams; p++) { vtype[p] = blk->params[p]; def_at[p] = -1; }
+  uint32_t next = (uint32_t)blk->nparams;
+  for (int i = 0; i < blk->ninsts; i++) {
+    const Inst *in = &blk->insts[i];
+    switch (in->kind) {
+      case K_INTBIN: case K_INTCMP:
+        irb_mark_use(in->a, i, last_use, nvals);
+        irb_mark_use(in->x, i, last_use, nvals);
+        break;
+      case K_LOAD:
+        irb_mark_use(in->addr, i, last_use, nvals);
+        break;
+      case K_STORE:
+        irb_mark_use(in->addr, i, last_use, nvals);
+        irb_mark_use(in->value, i, last_use, nvals);
+        break;
+      case K_CALL:
+        for (int k = 0; k < in->nargs; k++) irb_mark_use(in->args[k], i, last_use, nvals);
+        break;
+      case K_CALL_IMPORT:
+        irb_mark_use(in->handle, i, last_use, nvals);
+        for (int k = 0; k < in->nargs; k++) irb_mark_use(in->args[k], i, last_use, nvals);
+        break;
+      case K_CALL_INDIRECT:
+        irb_mark_use(in->addr, i, last_use, nvals);
+        for (int k = 0; k < in->nargs; k++) irb_mark_use(in->args[k], i, last_use, nvals);
+        break;
+      case K_CONVERT: case K_SUSPEND:
+        irb_mark_use(in->a, i, last_use, nvals);
+        break;
+      default: break;
+    }
+    for (int r = 0; r < in->nresults; r++) {
+      vtype[next] = irb_inst_res_type(m, in, r);
+      def_at[next] = i;
+      next++;
+    }
+  }
+  const Term *t = &blk->term;
+  int tat = blk->ninsts;
+  switch (t->kind) {
+    case T_BR:
+      for (int k = 0; k < t->nargs; k++) irb_mark_use(t->args[k], tat, last_use, nvals);
+      break;
+    case T_BRIF:
+      irb_mark_use(t->cond, tat, last_use, nvals);
+      for (int k = 0; k < t->nthen; k++) irb_mark_use(t->then_args[k], tat, last_use, nvals);
+      for (int k = 0; k < t->nelse; k++) irb_mark_use(t->else_args[k], tat, last_use, nvals);
+      break;
+    case T_RETURN:
+      for (int k = 0; k < t->nret; k++) irb_mark_use(t->ret_vals[k], tat, last_use, nvals);
+      break;
+    case T_RETURN_CALL:
+      for (int k = 0; k < t->nargs; k++) irb_mark_use(t->args[k], tat, last_use, nvals);
+      break;
+    default: break;
+  }
+}
+
+static void irb_emit_root_call(Block *dst, const char *fn, IrVal callee_sp, IrVal frame_ptr) {
+  Inst *ih = push_inst(dst);
+  ih->kind = K_CONST_I32; ih->nresults = 1; ih->c32 = 0;
+  IrVal vh = take_val(dst);
+  IrType sig[2] = {IRB_I64, IRB_I64};
+  IrVal args[2] = {callee_sp, frame_ptr};
+  Inst *ic = push_inst(dst);
+  ic->kind = K_CALL_IMPORT; ic->nresults = 0;
+  ic->name = xmalloc(strlen(fn) + 1); strcpy(ic->name, fn);
+  ic->sig_params = dup_types(sig, 2); ic->sig_np = 2;
+  ic->sig_results = dup_types(NULL, 0); ic->sig_nr = 0;
+  ic->handle = vh;
+  ic->args = dup_vals(args, 2); ic->nargs = 2;
+}
+
+static void irb_remap_inst(Inst *in, const IrVal *map) {
+  switch (in->kind) {
+    case K_INTBIN: case K_INTCMP: in->a = map[in->a]; in->x = map[in->x]; break;
+    case K_LOAD: in->addr = map[in->addr]; break;
+    case K_STORE: in->addr = map[in->addr]; in->value = map[in->value]; break;
+    case K_CALL:
+      for (int k = 0; k < in->nargs; k++) in->args[k] = map[in->args[k]];
+      break;
+    case K_CALL_IMPORT:
+      in->handle = map[in->handle];
+      for (int k = 0; k < in->nargs; k++) in->args[k] = map[in->args[k]];
+      break;
+    case K_CALL_INDIRECT:
+      in->addr = map[in->addr];
+      for (int k = 0; k < in->nargs; k++) in->args[k] = map[in->args[k]];
+      break;
+    case K_CONVERT: case K_SUSPEND: in->a = map[in->a]; break;
+    default: break;
+  }
+}
+
+static void irb_instrument_func(IrModule *m, IrFunc *f) {
+  if (f->nblocks == 0 || f->nparams == 0 || f->params[0] != IRB_I64) return;
+  /* Guard: block 0 must be a pure entry (no branch back to block 0) and every block must carry
+   * the data stack pointer as param 0. */
+  for (int bi = 0; bi < f->nblocks; bi++) {
+    if (f->blocks[bi].nparams == 0 || f->blocks[bi].params[0] != IRB_I64) return;
+    const Term *t = &f->blocks[bi].term;
+    if (t->kind == T_BR && t->target == 0) return;
+    if (t->kind == T_BRIF && (t->then_blk == 0 || t->else_blk == 0)) return;
+  }
+  /* Pass 1: find maximum live i64 count across any call/suspend in any block. */
+  int max_live = 0;
+  for (int bi = 0; bi < f->nblocks; bi++) {
+    const Block *blk = &f->blocks[bi];
+    uint32_t nv = blk->next_val;
+    if (nv <= 1) continue;
+    IrType *vt = xmalloc(nv * sizeof(*vt));
+    int *def = xmalloc(nv * sizeof(*def));
+    int *use = xmalloc(nv * sizeof(*use));
+    irb_scan_block_liveness(m, blk, vt, def, use);
+    for (int i = 0; i < blk->ninsts; i++) {
+      if (!irb_is_safepoint_inst(&blk->insts[i])) continue;
+      int live = 0;
+      for (uint32_t v = 1; v < nv; v++)
+        if (vt[v] == IRB_I64 && def[v] < i && use[v] > i) live++;
+      if (live > max_live) max_live = live;
+    }
+    free(vt); free(def); free(use);
+  }
+  if (max_live == 0) return;
+
+  uint64_t frame_bytes = (uint64_t)((16 + max_live * 8 + 15) & ~15);
+  /* Pass 2: temen-llvm grows the data stack UPWARD (`[sp, sp + frame_bytes)` is this function's
+   * shadow-root frame, and callees receive `callee_sp = sp + frame_bytes` so their frames sit
+   * strictly above ours). Block 0 links `frame_ptr = v0` and threads `callee_sp = v0 + frame_bytes`
+   * into `v0` of all successor blocks; non-entry blocks recover `frame_ptr = v0 - frame_bytes`
+   * when they spill or unlink. */
+  for (int bi = 0; bi < f->nblocks; bi++) {
+    Block *old = &f->blocks[bi];
+    uint32_t nv = old->next_val;
+    IrType *vt = xmalloc((nv ? nv : 1) * sizeof(*vt));
+    int *def = xmalloc((nv ? nv : 1) * sizeof(*def));
+    int *use = xmalloc((nv ? nv : 1) * sizeof(*use));
+    irb_scan_block_liveness(m, old, vt, def, use);
+
+    IrVal *map = xmalloc((nv ? nv : 1) * sizeof(*map));
+    for (uint32_t v = 0; v < nv; v++) map[v] = v;
+
+    Block nb;
+    memset(&nb, 0, sizeof(nb));
+    nb.params = old->params;
+    nb.nparams = old->nparams;
+    nb.next_val = (uint32_t)old->nparams;
+    nb.term = old->term;
+
+    int needs_frame = (bi == 0) || old->term.kind == T_RETURN || old->term.kind == T_RETURN_CALL;
+    if (!needs_frame) {
+      for (int i = 0; i < old->ninsts; i++) {
+        if (irb_is_safepoint_inst(&old->insts[i])) { needs_frame = 1; break; }
+      }
+    }
+
+    IrVal frame_ptr = 0;
+    IrVal callee_sp = 0;
+    if (bi == 0) {
+      frame_ptr = 0;
+      Inst *isz = push_inst(&nb);
+      isz->kind = K_CONST_I64; isz->nresults = 1; isz->c64 = (int64_t)frame_bytes;
+      IrVal vsz = take_val(&nb);
+      Inst *iadd = push_inst(&nb);
+      iadd->kind = K_INTBIN; iadd->nresults = 1; iadd->ty = IRB_I64;
+      iadd->op = (int)IRB_ADD; iadd->a = 0; iadd->x = vsz;
+      callee_sp = take_val(&nb);
+      map[0] = callee_sp;
+      irb_emit_root_call(&nb, "jacl_root_enter", callee_sp, frame_ptr);
+    } else if (needs_frame) {
+      callee_sp = 0;
+      Inst *isz = push_inst(&nb);
+      isz->kind = K_CONST_I64; isz->nresults = 1; isz->c64 = (int64_t)frame_bytes;
+      IrVal vsz = take_val(&nb);
+      Inst *isub = push_inst(&nb);
+      isub->kind = K_INTBIN; isub->nresults = 1; isub->ty = IRB_I64;
+      isub->op = (int)IRB_SUB; isub->a = 0; isub->x = vsz;
+      frame_ptr = take_val(&nb);
+    }
+
+    uint32_t orig_next = (uint32_t)old->nparams;
+    for (int i = 0; i < old->ninsts; i++) {
+      Inst in = old->insts[i];
+      if (irb_is_safepoint_inst(&in)) {
+        int slot = 0;
+        for (uint32_t v = 1; v < nv; v++) {
+          if (vt[v] == IRB_I64 && def[v] < i && use[v] > i) {
+            Inst *st = push_inst(&nb);
+            st->kind = K_STORE; st->nresults = 0; st->op = (int)IRB_STORE_I64;
+            st->addr = frame_ptr; st->value = map[v];
+            st->offset = (uint64_t)(16 + slot * 8); st->align = 3;
+            slot++;
+          }
+        }
+        Inst *icnt = push_inst(&nb);
+        icnt->kind = K_CONST_I64; icnt->nresults = 1; icnt->c64 = (int64_t)slot;
+        IrVal vcnt = take_val(&nb);
+        Inst *scnt = push_inst(&nb);
+        scnt->kind = K_STORE; scnt->nresults = 0; scnt->op = (int)IRB_STORE_I64;
+        scnt->addr = frame_ptr; scnt->value = vcnt; scnt->offset = 8; scnt->align = 3;
+      }
+      irb_remap_inst(&in, map);
+      *push_inst(&nb) = in;
+      for (int r = 0; r < in.nresults; r++) {
+        map[orig_next++] = take_val(&nb);
+      }
+    }
+
+    Term *t = &nb.term;
+    switch (t->kind) {
+      case T_BR:
+        for (int k = 0; k < t->nargs; k++) t->args[k] = map[t->args[k]];
+        break;
+      case T_BRIF:
+        t->cond = map[t->cond];
+        for (int k = 0; k < t->nthen; k++) t->then_args[k] = map[t->then_args[k]];
+        for (int k = 0; k < t->nelse; k++) t->else_args[k] = map[t->else_args[k]];
+        break;
+      case T_RETURN:
+        irb_emit_root_call(&nb, "jacl_root_leave", callee_sp, frame_ptr);
+        for (int k = 0; k < t->nret; k++) t->ret_vals[k] = map[t->ret_vals[k]];
+        break;
+      case T_RETURN_CALL: {
+        irb_emit_root_call(&nb, "jacl_root_leave", callee_sp, frame_ptr);
+        for (int k = 0; k < t->nargs; k++) t->args[k] = map[t->args[k]];
+        if (t->nargs > 0 && t->args[0] == callee_sp) t->args[0] = frame_ptr;
+        break;
+      }
+      default: break;
+    }
+
+    free(old->insts);
+    *old = nb;
+    free(vt); free(def); free(use); free(map);
+  }
+}
+
+void irb_instrument_roots(IrModule *m) {
+  for (int i = 0; i < m->nfuncs; i++) irb_instrument_func(m, m->funcs[i]);
 }
 
 /* ---- teardown ---- */

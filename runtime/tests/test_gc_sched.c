@@ -86,7 +86,9 @@ long gc_worker(long arg) {
  * find. Returns 1 iff the keeper stayed intact through every collection. */
 long gc_task(long arg) {
   int w = (int)arg;
+  JACL_KEEP(keep, 1);
   JaclObj *keeper = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));
+  keep[0] = (JaclVal)(uintptr_t)keeper;
   long stamp = (long)w * GC_STRIDE + 7;
   *(long *)jacl_obj_payload(keeper) = stamp;
 
@@ -94,8 +96,9 @@ long gc_task(long arg) {
     JaclObj *g = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));  /* garbage (dropped) */
     if (g) *(long *)jacl_obj_payload(g) = i;
     if ((i % 12) == 0) jacl_gc_collect();              /* trigger STW collections during the run */
-    if (*(long *)jacl_obj_payload(keeper) != stamp) return 0;   /* keeper must survive */
+    if (*(long *)jacl_obj_payload(keeper) != stamp) { JACL_KEEP_END(keep); return 0; }   /* keeper must survive */
   }
+  JACL_KEEP_END(keep);
   return 1;
 }
 

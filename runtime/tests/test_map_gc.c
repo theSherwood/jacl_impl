@@ -13,19 +13,21 @@ int run(int n) {
   jacl_map_init();
   int N = 12;
 
-  JaclVal m = build_map(N);   /* keys/values reachable only via the map; held across GC */
+  JACL_KEEP(keep, 1);
+  keep[0] = build_map(N);     /* keys/values reachable only via the map; held across GC */
   make_garbage(n);
   jacl_gc_collect();
 
-  int ok = (jacl_map_count(m) == (uint32_t)N);
+  int ok = (jacl_map_count(keep[0]) == (uint32_t)N);
   char buf[16];
   for (int i = 0; i < N; i++) {
-    JaclVal got = jacl_map_get(m, kv('k', i));     /* look up by a fresh, content-equal key */
-    ok &= jaclrt_is_heap(got);                      /* value string survived collection */
+    JaclVal got = jacl_map_get(keep[0], kv('k', i)); /* look up by a fresh, content-equal key */
+    ok &= jaclrt_is_heap(got);                       /* value string survived collection */
     jacl_str_bytes(got, buf, sizeof buf);
     ok &= (buf[0] == 'm' && buf[1] == 'v'
         && buf[3] == (char)('0' + i / 10) && buf[4] == (char)('0' + i % 10));
   }
+  JACL_KEEP_END(keep);
   return ok ? 565 : -1;
 }
 
@@ -37,9 +39,13 @@ static JaclVal kv(char tag, int i) {
   return jacl_str_new(b, 10);                        /* len 10 -> heap string */
 }
 static JaclVal build_map(int N) {
-  JaclVal m = jacl_map_empty();
-  for (int i = 0; i < N; i++) m = jacl_map_set(m, kv('k', i), kv('v', i));
-  return m;
+  JACL_KEEP(keep, 2);
+  keep[0] = jacl_map_empty();
+  for (int i = 0; i < N; i++) {
+    keep[1] = kv('k', i);
+    keep[0] = jacl_map_set(keep[0], keep[1], kv('v', i));
+  }
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 static void make_garbage(long n) {
   for (long i = 0; i < n; i++) {

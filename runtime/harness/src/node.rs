@@ -108,45 +108,41 @@ fn reader(sock: &Arc<TcpStream>, bell: &Arc<Bell>) -> Receiver<Vec<u8>> {
 /// time `bell` rings (theSherwood/unir#349), and the reader thread rings it ([`bell::capability`]).
 fn link(sock: Arc<TcpStream>, bell: &Arc<Bell>) -> HostCap {
     let queue = Arc::new(Mutex::new(reader(&sock, bell)));
-    HostCap::host_proc(0, move |_, _| {
-        let (sock, queue) = (Arc::clone(&sock), Arc::clone(&queue));
-        // A delivery longer than the caller's buffer, and how much of it was handed over.
-        let mut rest: Option<(Vec<u8>, usize)> = None;
-        let proc: temen_interp::HostProc = Box::new(move |op, args, out, mem, _| {
-            use std::io::Write;
-            let r = match (op, args, mem) {
-                (0, [ptr, len, ..], Some(mem)) => match mem.read_bytes(*ptr as u64, *len as u64) {
-                    Some(b) if (&*sock).write_all(&b).is_ok() => 0,
-                    _ => -1,
-                },
-                (1, [ptr, len, ..], Some(mem)) => {
-                    if rest.is_none() {
-                        let got = match queue.lock().expect("the reader's queue").try_recv() {
-                            Err(TryRecvError::Empty) => return temen_interp::put_results(out, &[-2]),
-                            r => r.ok(),
-                        };
-                        let Some(d) = got else { return temen_interp::put_results(out, &[-1]) };
-                        rest = Some((d, 0));
-                    }
-                    let (bytes, at) = rest.take().expect("taken above");
-                    let n = (bytes.len() - at).min(*len as usize);
-                    if mem.write_bytes(*ptr as u64, &bytes[at..at + n]).is_none() {
-                        return temen_interp::put_results(out, &[-1]);
-                    }
-                    if at + n < bytes.len() {
-                        rest = Some((bytes, at + n));
-                    }
-                    n as i64
-                }
-                (2, [how, ..], _) => {
-                    let _ = sock.shutdown(if *how == 0 { Shutdown::Write } else { Shutdown::Both });
-                    0
-                }
+    let rest: Arc<Mutex<Option<(Vec<u8>, usize)>>> = Arc::new(Mutex::new(None));
+    crate::host_cap(move |op, args, mem| {
+        use std::io::Write;
+        match (op, args, mem) {
+            (0, [ptr, len, ..], Some(mem)) => match crate::read_guest(mem, *ptr as u64, *len as u64)
+            {
+                Some(b) if (&*sock).write_all(&b).is_ok() => 0,
                 _ => -1,
-            };
-            temen_interp::put_results(out, &[r])
-        });
-        Some((proc, temen_interp::CapState::Uncaptured))
+            },
+            (1, [ptr, len, ..], Some(mem)) => {
+                let mut rest = rest.lock().expect("pending link delivery");
+                if rest.is_none() {
+                    let got = match queue.lock().expect("the reader's queue").try_recv() {
+                        Err(TryRecvError::Empty) => return -2,
+                        r => r.ok(),
+                    };
+                    let Some(d) = got else { return -1 };
+                    *rest = Some((d, 0));
+                }
+                let (bytes, at) = rest.take().expect("taken above");
+                let n = (bytes.len() - at).min(*len as usize);
+                if !crate::write_guest(mem, *ptr as u64, &bytes[at..at + n]) {
+                    return -1;
+                }
+                if at + n < bytes.len() {
+                    *rest = Some((bytes, at + n));
+                }
+                n as i64
+            }
+            (2, [how, ..], _) => {
+                let _ = sock.shutdown(if *how == 0 { Shutdown::Write } else { Shutdown::Both });
+                0
+            }
+            _ => -1,
+        }
     })
 }
 
@@ -191,7 +187,7 @@ pub fn pair(vat: &temen_ir::Module, backend: Backend) -> Result<[Keys; 2], Strin
     };
     let caps = vec![("entropy", entropy())];
     let out = inst
-        .run_with_caps_and_host(backend, &config, &caps, None)
+        .run_with_caps(backend, &config, &caps)
         .map_err(|e| format!("pair: {e}"))?;
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut keys: [Option<Keys>; 2] = [None, None];
@@ -229,54 +225,42 @@ pub fn kept(dir: &Path, role: u8) -> Result<Keys, String> {
 /// the key the machine's names vouch for, the same here; op 3 returns 0, the root key never
 /// rotating; op 5 returns -1, introducing no petnames.
 fn keys(k: Keys) -> HostCap {
-    HostCap::host_proc(0, move |_, _| {
-        let k = k.clone();
-        let give: temen_interp::HostProc = Box::new(move |op, args, out, mem, _| {
-            let put = match (op, args) {
-                (1, _) => return temen_interp::put_results(out, &[k.keystore.len() as i64]),
-                (3, _) => return temen_interp::put_results(out, &[0]),
-                (0 | 4, [ptr, 32, ..]) => Some((*ptr, k.peer.to_vec())),
-                (2, [ptr, len, ..]) if *len as usize == k.keystore.len() => {
-                    Some((*ptr, k.keystore.clone()))
-                }
-                _ => None,
-            };
-            let written = match (put, mem) {
-                (Some((at, b)), Some(mem)) => mem.write_bytes(at as u64, &b).is_some(),
-                _ => false,
-            };
-            temen_interp::put_results(out, &[if written { 0 } else { -1 }])
-        });
-        Some((give, temen_interp::CapState::Uncaptured))
+    crate::host_cap(move |op, args, mem| {
+        let put = match (op, args) {
+            (1, _) => return k.keystore.len() as i64,
+            (3, _) => return 0,
+            (0 | 4, [ptr, 32, ..]) => Some((*ptr, k.peer.as_slice())),
+            (2, [ptr, len, ..]) if *len as usize == k.keystore.len() => {
+                Some((*ptr, k.keystore.as_slice()))
+            }
+            _ => None,
+        };
+        let written = match (put, mem) {
+            (Some((at, b)), Some(mem)) => crate::write_guest(mem, at as u64, b),
+            _ => false,
+        };
+        if written { 0 } else { -1 }
     })
 }
 
 /// The time (the guest's `Clock`): op 0 the nanoseconds since `epoch`, op 1 the seconds since the
 /// Unix epoch, which a token's validity is in.
 fn clock(epoch: Instant) -> HostCap {
-    HostCap::host_proc(0, move |_, _| {
-        let tick: temen_interp::HostProc = Box::new(move |op, _, out, _, _| {
-            temen_interp::put_results(out, &[match op {
-                1 => std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64),
-                _ => epoch.elapsed().as_nanos() as i64,
-            }])
-        });
-        Some((tick, temen_interp::CapState::Stateless))
+    crate::host_cap(move |op, _, _| match op {
+        1 => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64),
+        _ => epoch.elapsed().as_nanos() as i64,
     })
 }
 
 /// 64 random bits from the OS, a host procedure's op 0: each store's session source, so the two
 /// machines' chunk ids never collide.
 fn entropy() -> HostCap {
-    HostCap::host_proc(0, |_, _| {
-        let draw: temen_interp::HostProc = Box::new(|_, _, out, _, _| {
-            let mut b = [0u8; 8];
-            let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-            temen_interp::put_results(out, &[if ok.is_ok() { i64::from_le_bytes(b) } else { 0 }])
-        });
-        Some((draw, temen_interp::CapState::Stateless))
+    crate::host_cap(|_, _, _| {
+        let mut b = [0u8; 8];
+        let ok = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+        if ok.is_ok() { i64::from_le_bytes(b) } else { 0 }
     })
 }
 
@@ -294,25 +278,26 @@ pub struct Images {
 /// whatever its editor printed, then the vat's report (its head's id and text, its editor's and
 /// puller's statuses, its senders'). With `dir`, the vat keeps its store in `dir/store.log`
 /// (theSherwood/unir#86): a machine run again on it picks up where it left off. `setup` sees the
-/// root's host before the run, to attach live I/O (`Host::set_stdin_source`,
-/// `Host::set_stream_tee`): the editor reads what the root's stdin holds after the vat's
-/// command, and prints to the root's stdout.
+/// root's [`RunConfig`] before the run, to attach live I/O (`stdin_source`, `stdout_tee`): the
+/// editor reads what the root's stdin holds after the vat's command, and prints to the root's
+/// stdout.
 pub fn run(
     images: &Images,
     link: Link,
     keys: Keys,
     backend: Backend,
     dir: Option<&Path>,
-    setup: &mut dyn FnMut(&mut temen_interp::Host),
+    setup: &mut dyn FnMut(&mut RunConfig),
 ) -> String {
     let inst = temen_run::instantiate(images.vat.clone()).expect("instantiate the store vat");
     let vat_log2 = images.vat.memory.map(|m| m.size_log2).expect("a window") + 8;
     let log2 = images.editor_log2;
-    let config = RunConfig {
+    let mut config = RunConfig {
         memory_size_log2: Some(vat_log2),
         stdin: format!("peer {} {log2}", link.role).into_bytes(),
         ..Default::default()
     };
+    setup(&mut config);
     let sock = Arc::clone(&link.sock);
     // The root's input bell (#253; theSherwood/unir#349): the reader thread rings it.
     let bell: Arc<Bell> = Arc::default();
@@ -323,20 +308,15 @@ pub fn run(
         ("entropy", entropy()),
         ("clock", clock(epoch)),
         ("keys", self::keys(keys)),
+        ("store-client", HostCap::module(Arc::new(images.editor.clone()))),
+        ("store-self", HostCap::module(Arc::new(images.helper.clone()))),
+        ("instantiator", HostCap::instantiator()),
+        ("budget", HostCap::budget(None, None, None)),
     ];
     if let Some(dir) = dir {
         caps.push(("fs", temen_run::fs::host_fs(dir.to_path_buf())));
     }
-    let mut grant = |h: &mut temen_interp::Host| {
-        let m = h.grant_module(&images.editor);
-        h.register_cap_name("store-client", m);
-        let m = h.grant_module(&images.helper);
-        h.register_cap_name("store-self", m);
-        h.grant_instantiator();
-        h.grant_budget(-1, -1, -1);
-        setup(h);
-    };
-    let out = match inst.run_with_caps_and_host(backend, &config, &caps, Some(&mut grant)) {
+    let out = match inst.run_with_caps(backend, &config, &caps) {
         Ok(run) => String::from_utf8_lossy(&run.stdout).into_owned(),
         Err(e) => format!("run failed: {e}\n"),
     };

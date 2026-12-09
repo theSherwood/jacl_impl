@@ -140,9 +140,12 @@ JaclVal jacl_channel_n(JaclVal cap) {
   void *w, *r;
   uint32_t max;
   if (!chan_be_open((uint32_t)n, &w, &r, &max)) return chan_err("channel: unavailable");
+  JACL_ROOTS_0();
   JaclVal wv = chan_end(CHAN_W, w, max);
   JaclVal rv = chan_end(CHAN_R, r, max);
-  return jacl_vec_push(jacl_vec_push(jacl_vec_empty(), wv), rv);
+  JaclVal res = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), wv), rv);
+  JACL_ROOTS_0_END();
+  return res;
 }
 JaclVal jacl_channel(void) { return jacl_channel_n(JACL_NIL); }
 
@@ -198,15 +201,17 @@ static int chan_fill(JaclChan *c, JaclVal *err) {
  * values, the next value (N is not used): nil at the end, or a nil message. */
 JaclVal jacl_chan_read(JaclVal r, JaclVal n) {
   if (!jaclrt_is_i32(n) || jaclrt_as_i32(n) < 1) return chan_err("read: N must be a positive i32");
+  JACL_ROOTS_1(r);
   JaclVal err = JACL_NIL;
   JaclChan *c = chan_claim(r, CHAN_R, "read: channel closed", &err);
-  if (!c) return err;
+  if (!c) { JACL_ROOTS_END(); return err; }
   int got = chan_fill(c, &err);
-  if (got <= 0) { chan_release(c); return err; }
+  if (got <= 0) { chan_release(c); JACL_ROOTS_END(); return err; }
   if (c->typed == CHAN_VALUES) {
     JaclVal v = chan_value(c);   /* may collect; `c` is non-moving and `r` holds it */
     c->tail_len = 0;
     chan_release(c);
+    JACL_ROOTS_END();
     return v;
   }
   uint32_t k = (uint32_t)jaclrt_as_i32(n);
@@ -217,6 +222,7 @@ JaclVal jacl_chan_read(JaclVal r, JaclVal n) {
   c->tail_off += k;
   c->tail_len -= k;
   chan_release(c);
+  JACL_ROOTS_END();
   return out;
 }
 
@@ -226,9 +232,11 @@ JaclVal jacl_chan_read(JaclVal r, JaclVal n) {
 JaclVal jacl_collect(JaclVal src) {
   JaclChan *c = chan_of(src);
   if (!c || c->end != CHAN_R) return src;
-  JaclVal keep[2] = {jacl_str_new("", 0), JACL_NIL};   /* on the data stack across parks */
+  JACL_KEEP(keep, 3);
+  keep[2] = src;
+  keep[0] = jacl_str_new("", 0);
   c = chan_claim(src, CHAN_R, "collect: channel closed", &keep[1]);
-  if (!c) return keep[1];
+  if (!c) JACL_KEEP_RETURN(keep, keep[1]);
   int got;
   while ((got = chan_fill(c, &keep[1])) > 0) {
     if (c->typed == CHAN_VALUES) {
@@ -242,7 +250,7 @@ JaclVal jacl_collect(JaclVal src) {
     c->tail_len = 0;
   }
   chan_release(c);
-  return got < 0 ? keep[1] : keep[0];
+  JACL_KEEP_RETURN(keep, got < 0 ? keep[1] : keep[0]);
 }
 
 /* [close CH]: a write end completes (the reader sees the buffered bytes, then nil); a read
