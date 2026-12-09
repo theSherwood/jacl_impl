@@ -166,8 +166,8 @@ fn cmd_run(args: &[String]) -> ! {
         .provide("read", temen_run::HostCap::stdin())
         .provide("exit", temen_run::HostCap::exit())
         .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 5; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(5));
+        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
+        .provide("vm_region_create", temen_run::HostCap::memory(4));
     let inst = temen_run::instantiate_with_imports(module, imports)
         .unwrap_or_else(|e| die(&format!("instantiate: {e}")));
 
@@ -193,14 +193,14 @@ fn cmd_run(args: &[String]) -> ! {
         let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
         caps.push(("exec", temen_run::exec::host_exec(&allow)));
     }
+    caps.push(("stdin", temen_run::HostCap::stdin()));
 
     // `--bytecode` selects the wasm-safe bytecode engine (the browser tier). For JACL modules it
     // currently falls back to the tree-walker at compile time — the `gc.roots + thread` seam veto
     // (docs/TEMEN_BROWSER_SPIKE_FINDINGS.md) declines the linked runtime — so output matches
     // `--interp`; the flag exists to exercise that path directly as the browser migration proceeds.
     let backend = match (bytecode, interp) {
-        (true, _) => temen_run::Backend::Bytecode,
-        (false, true) => temen_run::Backend::TreeWalk,
+        (true, _) | (false, true) => temen_run::Backend::Bytecode,
         (false, false) => temen_run::Backend::Jit,
     };
     let cfg = temen_run::RunConfig {
@@ -218,7 +218,7 @@ fn cmd_run(args: &[String]) -> ! {
         // A program that ends in an uncaught error (a failed assert, a panic) fails; the runtime
         // has printed it. The error flag is JaclVal bit 61 (runtime/jaclrt.h JACL_FLAG_ERROR).
         temen_run::Outcome::Returned(v) => std::process::exit(match v.first() {
-            Some(temen_interp::Value::I64(x)) if (*x as u64) & (1 << 61) != 0 => 1,
+            Some(temen_kernel::Value::I64(x)) if (*x as u64) & (1 << 61) != 0 => 1,
             _ => 0,
         }),
     }

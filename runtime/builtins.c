@@ -626,12 +626,15 @@ JaclVal jacl_buf_offset_checked(JaclVal buf, JaclVal idx, JaclVal dim) {
 JaclVal jacl_struct_new(JaclVal typename_, JaclVal nfields) {
   int32_t n = jaclrt_is_i32(nfields) ? jaclrt_as_i32(nfields) : 0;
   if (n < 0) n = 0;
+  JACL_ROOTS_1(typename_);
   JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)((2 + 2 * n) * 8));
   JaclVal *p = (JaclVal *)jacl_obj_payload(o);
   p[0] = typename_;
   p[1] = jaclrt_i32(n);
   for (int32_t k = 0; k < n; k++) { p[2 + 2 * k] = JACL_NIL; p[3 + 2 * k] = JACL_NIL; }
-  return jaclrt_from_ptr(JACL_TAG_STRUCT, o);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_STRUCT, o);
+  JACL_ROOTS_END();
+  return res;
 }
 /* Initialize field slot `idx` (construction): sets name + value in place, returns s. */
 JaclVal jacl_struct_init_field(JaclVal s, JaclVal idx, JaclVal name, JaclVal value) {
@@ -796,11 +799,14 @@ JaclVal jacl_sleep(JaclVal secs) {
  * flat vector [k0, cb0, k1, cb1, …] in registration order, nil when empty. The whole object
  * is a JOBJ_NODE, so conservative tracing keeps both the value and the watchers alive. */
 JaclVal jacl_atom_new(JaclVal v) {
+  JACL_ROOTS_1(v);
   JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)(2 * sizeof(int64_t)));
   int64_t *p = (int64_t *)jacl_obj_payload(o);
   p[0] = (int64_t)v;
   p[1] = (int64_t)JACL_NIL;
-  return jaclrt_from_ptr(JACL_TAG_ATOM, o);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_ATOM, o);
+  JACL_ROOTS_END();
+  return res;
 }
 JaclVal jacl_is_atom_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x0C); }
 /* The atom's watcher list (nil for a box or a watcher-free atom). */

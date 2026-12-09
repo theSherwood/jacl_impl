@@ -47,8 +47,8 @@ fn an_application_links_a_jacl_program_beside_its_nim_and_c() {
     temen_verify::verify_module(&app).expect("verify app.temen");
     // `Backend::Bytecode` falls back to the tree-walker for a module outside its subset.
     assert!(
-        temen_interp::bytecode::SharedProgram::compile(&app).is_some(),
-        "app.temen is outside the bytecode engine's subset, so its bytecode run would be a tree-walk"
+        temen_bytecode::compile_module(&app).is_ok(),
+        "app.temen is outside the bytecode engine's subset"
     );
     // What the program asks its host for: Nim's streams, exit and heap on the capability edge, the
     // runtime's `read` and `write`, and the region unir's channel edges are made in.
@@ -61,9 +61,9 @@ fn an_application_links_a_jacl_program_beside_its_nim_and_c() {
         .provide("vm_page_size", temen_run::HostCap::memory(3))
         .provide("write", temen_run::HostCap::stdout())
         .provide("read", temen_run::HostCap::stdin())
-        .provide("vm_region_create", temen_run::HostCap::memory(5));
+        .provide("vm_region_create", temen_run::HostCap::memory(4));
     let inst = temen_run::instantiate_with_imports(app, imports).expect("instantiate app.temen");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
             .run(backend, &temen_run::RunConfig::default())
             .unwrap_or_else(|e| panic!("run app.temen on {backend:?}: {e}"));

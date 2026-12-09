@@ -12,8 +12,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use jacl_runtime_harness::{decode_emitted, link, translate_runtime};
-use temen_interp::Value;
 use temen_ir::LinkUnit;
+use temen_kernel::Value;
 
 const CODEGEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../codegen");
 
@@ -137,8 +137,8 @@ fn run_case_on(
         .provide("read", temen_run::HostCap::stdin())
         .provide("exit", temen_run::HostCap::exit())
         .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 5; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(5));
+        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
+        .provide("vm_region_create", temen_run::HostCap::memory(4));
     let inst = temen_run::instantiate_with_imports(pb, imports)
         .unwrap_or_else(|e| panic!("instantiate {case}: {e}"));
     let run = match backend {
@@ -973,7 +973,7 @@ fn a_fiber_waiting_on_the_scheduler_lock_strands_no_worker() {
     // the single wake, the first run deadlocked.
     for _ in 0..3 {
         let rt = jacl_runtime_harness::translate_runtime_with(&["JACL_SCHED_HOLD=20000"]);
-        let tree = Some(temen_run::Backend::TreeWalk);
+        let tree = Some(temen_run::Backend::Bytecode);
         let (v, _) = run_case_on(rt, "swap_race", &workers_env("4"), tree)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(v, i32_val(16000), "every swap must land");
@@ -1219,8 +1219,8 @@ fn jacl_imports() -> temen_run::Imports {
         .provide("read", temen_run::HostCap::stdin())
         .provide("exit", temen_run::HostCap::exit())
         .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 5; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(5))
+        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
+        .provide("vm_region_create", temen_run::HostCap::memory(4))
 }
 
 /// Emit an arbitrary `.jacl` *file* and run it through the same link → powerbox → interp==jit
@@ -1237,7 +1237,21 @@ fn run_jacl_file_with_stdin(path: &str, stdin: &[u8]) -> (i64, Vec<u8>) {
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports())
         .unwrap_or_else(|e| panic!("instantiate {path}: {e}"));
     let config = temen_run::RunConfig { stdin: stdin.to_vec(), ..Default::default() };
-    let run = inst.run_diff(&config).unwrap_or_else(|e| panic!("run {path}: {e}"));
+    let run = if stdin.is_empty() {
+        inst.run_diff(&config)
+            .unwrap_or_else(|e| panic!("run {path}: {e}"))
+    } else {
+        let caps = [("stdin", temen_run::HostCap::stdin())];
+        let bc = inst
+            .run_with_caps(temen_run::Backend::Bytecode, &config, &caps)
+            .unwrap_or_else(|e| panic!("run {path} (bytecode): {e}"));
+        let jit = inst
+            .run_with_caps(temen_run::Backend::Jit, &config, &caps)
+            .unwrap_or_else(|e| panic!("run {path} (jit): {e}"));
+        assert_eq!(bc.outcome, jit.outcome, "{path}: bytecode != jit outcome");
+        assert_eq!(bc.stdout, jit.stdout, "{path}: bytecode != jit stdout");
+        bc
+    };
     let ret = match run.outcome {
         temen_run::Outcome::Returned(ref v) => match v.first() {
             Some(Value::I64(x)) => *x,
@@ -1616,9 +1630,9 @@ fn read_line_reads_the_host_stdin_a_line_at_a_time() {
 
 /// A lazy stdin source over `lines` (temen#2019): "nothing yet" at first and until the next line
 /// comes, so a reader always waits at least once; the end once the sender is gone.
-fn lazy_stdin(lines: std::sync::mpsc::Receiver<Vec<u8>>) -> temen_interp::StdinSource {
+fn lazy_stdin(lines: std::sync::mpsc::Receiver<Vec<u8>>) -> temen_run::StdinSource {
     let mut first = true;
-    Box::new(move || {
+    temen_run::StdinSource::new(move || {
         if std::mem::take(&mut first) {
             return None;
         }
@@ -1640,7 +1654,7 @@ fn read_line_waits_on_the_stdin_bell() {
     let (linked, entry) = emit_and_link_file(READ_LINE_JACL);
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let bell: Arc<bell::Bell> = Arc::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let typist = {
@@ -1655,12 +1669,10 @@ fn read_line_waits_on_the_stdin_bell() {
                 bell::ring(&bell);
             })
         };
-        let mut rx = Some(rx);
-        let mut setup =
-            |h: &mut temen_interp::Host| h.set_stdin_source(lazy_stdin(rx.take().expect("one run")));
-        let caps = [("stdin.bell", bell::capability(&bell))];
+        let cfg = temen_run::RunConfig { stdin_source: Some(lazy_stdin(rx)), ..Default::default() };
+        let caps = [("stdin", temen_run::HostCap::stdin()), ("stdin.bell", bell::capability(&bell))];
         let run = inst
-            .run_with_caps_and_host(backend, &temen_run::RunConfig::default(), &caps, Some(&mut setup))
+            .run_with_caps(backend, &cfg, &caps)
             .unwrap_or_else(|e| panic!("run read_line.jacl on {backend:?}: {e}"));
         typist.join().expect("the typist");
         assert_eq!(String::from_utf8_lossy(&run.stdout), "1: hello\n2: \n3: world\nlines: 3\n", "{backend:?}");
@@ -1681,19 +1693,17 @@ fn a_cancel_ends_a_tasks_wait_at_once() {
     use std::sync::Arc;
     let (linked, entry) = emit_and_link_file(CANCEL_WAITS_JACL);
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let pb = pb.clone();
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
             let bell: Arc<bell::Bell> = Arc::default();
             let (_never, rx) = std::sync::mpsc::channel();
-            let mut rx = Some(rx);
-            let mut setup =
-                |h: &mut temen_interp::Host| h.set_stdin_source(lazy_stdin(rx.take().expect("one run")));
-            let caps = [("stdin.bell", bell::capability(&bell))];
+            let cfg = temen_run::RunConfig { stdin_source: Some(lazy_stdin(rx)), ..Default::default() };
+            let caps = [("stdin", temen_run::HostCap::stdin()), ("stdin.bell", bell::capability(&bell))];
             let run = inst
-                .run_with_caps_and_host(backend, &temen_run::RunConfig::default(), &caps, Some(&mut setup))
+                .run_with_caps(backend, &cfg, &caps)
                 .map(|run| run.stdout)
                 .map_err(|e| e.to_string());
             let _ = done.send((run, bell::waited(&bell)));
@@ -1771,7 +1781,7 @@ fn shell_out_runs_when_exec_is_granted() {
     let (linked, entry) = emit_and_link_file(path);
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let caps = [("exec", temen_run::exec::host_exec(&["echo"]))];
         let run = inst
             .run_with_caps(backend, &temen_run::RunConfig::default(), &caps)
@@ -2066,15 +2076,12 @@ fn clock_reads_the_granted_clock() {
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let clock = || {
-        temen_run::HostCap::host_proc(0, |_, _| {
-            let next = std::sync::atomic::AtomicI64::new(1 << 40);
-            let read: temen_interp::HostProc = Box::new(move |_, _, out, _, _| {
-                temen_interp::put_results(out, &[next.fetch_add(2_000_000, std::sync::atomic::Ordering::Relaxed)])
-            });
-            Some((read, temen_interp::CapState::Stateless))
+        let next = std::sync::atomic::AtomicI64::new(1 << 40);
+        jacl_runtime_harness::host_cap(move |_, _, _| {
+            next.fetch_add(2_000_000, std::sync::atomic::Ordering::Relaxed)
         })
     };
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
             .run_with_caps(backend, &temen_run::RunConfig::default(), &[("clock", clock())])
             .unwrap_or_else(|e| panic!("run clock.jacl on {backend:?}: {e}"));
@@ -2099,15 +2106,12 @@ fn entropy_reads_the_granted_entropy() {
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let entropy = || {
-        temen_run::HostCap::host_proc(0, |_, _| {
-            let next = std::sync::atomic::AtomicI64::new(0x0123_4567_89ab_cdef);
-            let draw: temen_interp::HostProc = Box::new(move |_, _, out, _, _| {
-                temen_interp::put_results(out, &[next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)])
-            });
-            Some((draw, temen_interp::CapState::Stateless))
+        let next = std::sync::atomic::AtomicI64::new(0x0123_4567_89ab_cdef);
+        jacl_runtime_harness::host_cap(move |_, _, _| {
+            next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         })
     };
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
             .run_with_caps(backend, &temen_run::RunConfig::default(), &[("entropy", entropy())])
             .unwrap_or_else(|e| panic!("run entropy.jacl on {backend:?}: {e}"));
@@ -2132,7 +2136,7 @@ fn file_info_tells_a_files_size_and_kind() {
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let dir = std::env::temp_dir().join(format!("jacl_file_info_{}", std::process::id()));
     std::fs::create_dir_all(dir.join("tmp")).expect("a scratch directory");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         for granted in [false, true] {
             let caps: Vec<(&str, temen_run::HostCap)> = match granted {
                 true => vec![("fs", temen_run::fs::host_fs(dir.clone()))],
@@ -2163,11 +2167,11 @@ fn an_extern_crosses_the_c_abi_in_its_declared_widths() {
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     // `Backend::Bytecode` falls back to the tree-walker for a module outside its subset.
     assert!(
-        temen_interp::bytecode::SharedProgram::compile(&pb).is_some(),
+        temen_bytecode::compile_module(&pb).is_ok(),
         "buf_extern_c is outside the bytecode engine's subset, so its bytecode run would be a tree-walk"
     );
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
             .run(backend, &temen_run::RunConfig::default())
             .unwrap_or_else(|e| panic!("run buf_extern_c on {backend:?}: {e}"));
@@ -2384,41 +2388,42 @@ fn pipelines_run_on_temen() {
     // must not, or the bytecode run below would silently be a second tree-walk.
     for m in std::iter::once(&pb).chain(stages.iter().map(|(_, m)| m)) {
         assert!(
-            temen_interp::bytecode::SharedProgram::compile(m).is_some(),
+            temen_bytecode::compile_module(m).is_ok(),
             "a pipeline image is outside the bytecode engine's subset"
         );
     }
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
-        let mut grant = |h: &mut temen_interp::Host| {
-            for (name, image) in &stages {
-                let m = h.grant_module(image);
-                h.register_cap_name(&format!("bin.{name}"), m);
-            }
-            h.grant_instantiator();
-            h.grant_budget(-1, -1, -1);
-        };
-        let compiles = temen_jit::child_compiles();
+        let mut owned_caps: Vec<(String, temen_run::HostCap)> = vec![
+            ("instantiator".into(), temen_run::HostCap::instantiator()),
+            ("budget".into(), temen_run::HostCap::budget(None, None, None)),
+        ];
+        for (name, image) in &stages {
+            owned_caps.push((format!("bin.{name}"), temen_run::HostCap::module(std::sync::Arc::new(image.clone()))));
+        }
+        let caps: Vec<(&str, temen_run::HostCap)> = owned_caps
+            .into_iter()
+            .map(|(k, v)| (Box::leak(k.into_boxed_str()) as &str, v))
+            .collect();
+        let compiles = temen_jit::module_compiles();
         let run = inst
-            .run_with_caps_and_host(
+            .run_with_caps(
                 backend,
                 // The root's `$env` (docs/CTX_ENV.md).
                 &temen_run::RunConfig {
                     env: vec![b"JACL_TEST_ENV=root".to_vec()],
                     ..Default::default()
                 },
-                &[],
-                Some(&mut grant),
+                &caps,
             )
             .unwrap_or_else(|e| panic!("run pipelines.jacl on {backend:?}: {e}"));
         // On Cranelift the stages must run as JIT children, not be refused or fall back.
         if matches!(backend, temen_run::Backend::Jit) {
             assert!(
-                temen_jit::child_compiles() > compiles,
+                temen_jit::module_compiles() > compiles,
                 "no stage was JIT-compiled"
             );
         }
@@ -2473,7 +2478,6 @@ fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backen
     let vat_log2 = vat.memory.map(|m| m.size_log2).expect("a window") + 8;
     let inst = temen_run::instantiate(vat).expect("instantiate the store vat");
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -2485,23 +2489,22 @@ fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backen
         let run = |source: u64| {
             // The client, and the vat's own child image, which its System spawns the store vat
             // from (theSherwood/unir#262).
-            let mut grant = |h: &mut temen_interp::Host| {
-                let m = h.grant_module(&client);
-                h.register_cap_name("store-client", m);
-                let m = h.grant_module(&helper);
-                h.register_cap_name("store-self", m);
-                h.grant_instantiator();
-                h.grant_budget(-1, -1, -1);
-            };
             let config = temen_run::RunConfig {
                 memory_size_log2: Some(vat_log2),
                 stdin: format!("serve 1 {source} {log2}").into_bytes(),
                 ..Default::default()
             };
             let fs = temen_run::fs::host_fs(dir.clone());
-            let caps = [("fs", fs), ("clock", host_clock())];
+            let caps = [
+                ("fs", fs),
+                ("clock", host_clock()),
+                ("store-client", temen_run::HostCap::module(std::sync::Arc::new(client.clone()))),
+                ("store-self", temen_run::HostCap::module(std::sync::Arc::new(helper.clone()))),
+                ("instantiator", temen_run::HostCap::instantiator()),
+                ("budget", temen_run::HostCap::budget(None, None, None)),
+            ];
             let run = inst
-                .run_with_caps_and_host(backend, &config, &caps, Some(&mut grant))
+                .run_with_caps(backend, &config, &caps)
                 .unwrap_or_else(|e| panic!("run the store vat on {backend:?}: {e}"));
             let out = String::from_utf8_lossy(&run.stdout).into_owned();
             // The vat's report is its last three lines (a client may print before it).
@@ -2559,12 +2562,9 @@ fn a_directory_of_files_lives_in_the_store_vat() {
 /// The host's clock, as a unir host grants one: op 0 the nanoseconds since the Unix epoch, so a
 /// time read in one run is never read again in the next.
 fn host_clock() -> temen_run::HostCap {
-    temen_run::HostCap::host_proc(0, |_, _| {
-        let read: temen_interp::HostProc = Box::new(|_, _, out, _, _| {
-            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            temen_interp::put_results(out, &[since.map_or(0, |d| d.as_nanos() as i64)])
-        });
-        Some((read, temen_interp::CapState::Stateless))
+    jacl_runtime_harness::host_cap(|_, _, _| {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_nanos() as i64)
     })
 }
 
@@ -2619,7 +2619,7 @@ fn an_application_serves_the_units_heap() {
     let entry = linked.resolve_export("__prog_entry").expect("the program's entry");
     let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
-    for backend in [temen_run::Backend::TreeWalk, temen_run::Backend::Jit] {
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
             .run_with_caps(backend, &temen_run::RunConfig::default(), &[])
             .unwrap_or_else(|e| panic!("run {APP_HEAP_JACL} on {backend:?}: {e}"));
@@ -2660,7 +2660,7 @@ fn two_machines(
     editors: [(temen_ir::Module, u8); 2],
     backend: temen_run::Backend,
     dirs: Option<&[std::path::PathBuf; 2]>,
-    mut setup: impl FnMut(usize) -> Box<dyn FnMut(&mut temen_interp::Host) + Send>,
+    mut setup: impl FnMut(usize) -> Box<dyn FnMut(&mut temen_run::RunConfig) + Send>,
 ) -> [String; 2] {
     use jacl_runtime_harness::node;
     let (vat, helper) = jacl_runtime_harness::node::store_images();
@@ -2764,14 +2764,14 @@ fn ed_session(
     let outs = two_machines([editor.clone(), editor], backend, dirs, |role| {
         let (mine, other) = (std::sync::Arc::clone(&shown[role]), std::sync::Arc::clone(&shown[1 - role]));
         let mut keys: std::collections::VecDeque<Key> = scripts[role].take().expect("one run").into();
-        Box::new(move |h: &mut temen_interp::Host| {
+        Box::new(move |cfg: &mut temen_run::RunConfig| {
             let tee = std::sync::Arc::clone(&mine);
-            h.set_stream_tee(jacl_runtime_harness::stdout_tee(move |b| tee.lock().unwrap().extend_from_slice(b)));
+            cfg.stdout_tee = Some(jacl_runtime_harness::stdout_tee(move |b| tee.lock().unwrap().extend_from_slice(b)));
             let (mine, other) = (std::sync::Arc::clone(&mine), std::sync::Arc::clone(&other));
             let mut keys = std::mem::take(&mut keys);
             // Where the last awaited text ended.
             let mut from = 0;
-            h.set_stdin_source(Box::new(move || loop {
+            cfg.stdin_source = Some(temen_run::StdinSource::new(move || loop {
                 let after = |t: &Shown, at: usize| String::from_utf8_lossy(&t.lock().unwrap()[at..]).into_owned();
                 match keys.front().cloned() {
                     None => return Some(Vec::new()),
@@ -2847,7 +2847,6 @@ fn two_people_edit_one_document_from_two_machines() {
     // never blocks on its terminal (temen#2019), so the vats that replicate run while it waits
     // (#197).
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -2883,7 +2882,10 @@ fn an_edit_means_the_line_its_user_saw() {
         // Machine 1 shows "new a b c" on the way, so it waits for machine 0's final view.
         vec![Await("3  c"), Line(":i 1 new"), Hold("--\n1  new\n2  a\n3  b\n"), Line(":q")],
     ];
-    let backend = temen_run::Backend::TreeWalk;
+    // `Key::Hold` intentionally blocks the editor's `stdin_source` thread so the editor holds its
+    // view while the store and link vats replicate on their own threads; cooperative single-threaded
+    // `Backend::Bytecode` would stall the whole machine during a blocking `stdin_source`.
+    let backend = temen_run::Backend::Jit;
     let (outs, shown) = ed_session(backend, None, scripts);
     for out in &outs {
         check_machine(backend, out);
@@ -2916,7 +2918,7 @@ fn two_people_pick_up_where_they_left_off() {
             vec![Await("1  one\n2  two\n"), Line("three"), Await("1  ONE"), Line(":q")],
         ],
     ];
-    let backend = temen_run::Backend::TreeWalk;
+    let backend = temen_run::Backend::Bytecode;
     for scripts in sessions {
         let (outs, _) = ed_session(backend, Some(&dirs), scripts);
         for out in &outs {
@@ -2943,7 +2945,6 @@ fn two_editors_share_a_document_across_machines() {
     // The editors take turns, then type at once; both machines end at the same version.
     let editors = [0, 1].map(|role| child_image(PAIR_JACL, &format!("proc role {{}} {{ {role} }}\n")));
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -2965,7 +2966,7 @@ fn the_runtime_compiles_to_bytecode() {
     let linked = link(&[LinkUnit { module: rt.module, exports: rt.exports, ..Default::default() }])
         .expect("link the runtime with unir's C ABI");
     assert!(
-        temen_interp::bytecode::SharedProgram::compile(&linked).is_some(),
+        temen_bytecode::compile_module(&linked).is_ok(),
         "jaclrt is outside the bytecode engine's subset"
     );
 }
@@ -3023,7 +3024,6 @@ fn a_jacl_program_runs_in_a_terminal_pane() {
     // what it shows waits until `fg`.
     let (client, log2) = child_image(PANE_JACL, "");
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -3105,16 +3105,16 @@ fn pane_session(
     let waited = Arc::clone(&bell);
     std::thread::spawn(move || {
         let mut step = 0;
-        let mut terminal = |h: &mut temen_interp::Host| {
+        let mut terminal = |cfg: &mut temen_run::RunConfig| {
             let (tee, rung, framed) = (Arc::clone(&tee), Arc::clone(&bell), Arc::clone(&framed));
-            h.set_stream_tee(jacl_runtime_harness::stdout_tee(move |b| {
+            cfg.stdout_tee = Some(jacl_runtime_harness::stdout_tee(move |b| {
                 let frame = String::from_utf8_lossy(b);
                 tee.lock().unwrap().push_str(&frame);
                 framed.lock().unwrap().push(frame.into_owned());
                 jacl_runtime_harness::bell::ring(&rung);
             }));
             let keys = Arc::clone(&keys);
-            h.set_stdin_source(Box::new(move || {
+            cfg.stdin_source = Some(temen_run::StdinSource::new(move || {
                 let (typed, marker, times) = *script.get(step)?;
                 if keys.lock().unwrap().matches(marker).count() < times {
                     return None;
@@ -3164,7 +3164,6 @@ fn a_pane_client_waits_on_its_notification() {
     // task that did not end one would fail this run at its limit.
     let (client, log2) = child_image(WAKE_JACL, "");
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {

@@ -8,8 +8,8 @@
 //! Phase-2 codegen builds on (compile the runtime once, link many programs).
 
 use jacl_runtime_harness::translate_runtime;
-use temen_interp::Value;
 use temen_ir::{link, LinkUnit};
+use temen_kernel::ContextExit;
 
 /// JaclVal encoding of an i32 (tag `0x02` in the high byte, value in the low 32),
 /// matching `jaclrt_i32` in `runtime/jaclrt.h`.
@@ -71,29 +71,23 @@ fn program_links_against_runtime_artifact_and_calls_jacl_add() {
     // 3. The linked module re-verifies.
     temen_verify::verify_module(&linked).expect("verify linked module");
 
-    // 4. Run the program entry on interp + JIT: jacl_add(40, 2) == 42 (as i32 JaclVals).
+    // 4. Run the program entry on bytecode + JIT: jacl_add(40, 2) == 42 (as i32 JaclVals).
     let entry = rt_func_count;
     let (a, b) = (i32_val(40), i32_val(2));
     let want = i32_val(42);
-
-    let mut fuel = 100_000_000u64;
-    let interp = temen_interp::run(
-        &linked,
-        entry,
-        &[Value::I64(entry_sp as i64), Value::I64(a), Value::I64(b)],
-        &mut fuel,
-    )
-    .expect("interp run");
-    let iv = match interp[0] {
-        Value::I64(x) => x,
-        other => panic!("unexpected interp value {other:?}"),
+    let slots = [entry_sp as i64, a, b];
+    let interp = temen_runtime::run_module(&linked, entry, &slots, temen_runtime::RunConfig::default())
+        .expect("bytecode run");
+    let iv = match interp.exit {
+        ContextExit::Returned(s) => s[0],
+        other => panic!("bytecode did not return: {other:?}"),
     };
-    assert_eq!(iv, want, "interp jacl_add(40,2)");
+    assert_eq!(iv, want, "bytecode jacl_add(40,2)");
 
-    let jv = match temen_jit::compile_and_run(&linked, entry, &[entry_sp as i64, a, b])
-        .expect("jit compile_and_run")
-    {
-        temen_jit::JitOutcome::Returned(s) => s[0],
+    let jit = temen_runtime::run_cranelift(&linked, entry, &slots, temen_runtime::RunConfig::default())
+        .expect("jit run");
+    let jv = match jit.exit {
+        ContextExit::Returned(s) => s[0],
         other => panic!("jit did not return: {other:?}"),
     };
     assert_eq!(jv, want, "jit jacl_add(40,2)");

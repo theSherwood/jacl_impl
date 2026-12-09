@@ -20,8 +20,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use jacl_runtime_harness::translate_runtime;
-use temen_interp::Value;
 use temen_ir::{link, LinkUnit, Module, ValType};
+use temen_kernel::{ContextExit, Value};
 
 const CODEGEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../codegen");
 
@@ -72,19 +72,10 @@ fn emit_encoded(module: &str) -> Vec<u8> {
     out.stdout
 }
 
-/// Run `entry` on interp + JIT, assert both equal `want` (normalized to the entry's
+/// Run `entry` on bytecode + JIT, assert both equal `want` (normalized to the entry's
 /// result type), and that the two backends agree.
 fn check(module: &Module, entry: u32, args: &[Value], want: i64) {
     let rty = module.funcs[entry as usize].results[0];
-
-    let mut fuel = 2_000_000_000u64;
-    let interp = temen_interp::run(module, entry, args, &mut fuel).expect("interp run");
-    let iv = match interp[0] {
-        Value::I32(x) => x as u32 as i64,
-        Value::I64(x) => x,
-        ref other => panic!("unexpected interp value {other:?}"),
-    };
-
     let slots: Vec<i64> = args
         .iter()
         .map(|v| match v {
@@ -93,8 +84,24 @@ fn check(module: &Module, entry: u32, args: &[Value], want: i64) {
             other => panic!("unsupported arg {other:?}"),
         })
         .collect();
-    let raw = match temen_jit::compile_and_run(module, entry, &slots).expect("jit run") {
-        temen_jit::JitOutcome::Returned(s) => s[0],
+    let raw_i = match temen_runtime::run_module(module, entry, &slots, temen_runtime::RunConfig::default())
+        .expect("bytecode run")
+        .exit
+    {
+        ContextExit::Returned(s) => s[0],
+        other => panic!("bytecode did not return: {other:?}"),
+    };
+    let iv = match rty {
+        ValType::I32 => raw_i as u32 as i64,
+        ValType::I64 => raw_i,
+        other => panic!("unhandled result type {other:?}"),
+    };
+
+    let raw = match temen_runtime::run_cranelift(module, entry, &slots, temen_runtime::RunConfig::default())
+        .expect("jit run")
+        .exit
+    {
+        ContextExit::Returned(s) => s[0],
         other => panic!("jit did not return: {other:?}"),
     };
     let jv = match rty {
@@ -107,7 +114,7 @@ fn check(module: &Module, entry: u32, args: &[Value], want: i64) {
         ValType::I32 => want as u32 as i64,
         _ => want,
     };
-    assert_eq!(iv, want_norm, "interp entry {entry}");
+    assert_eq!(iv, want_norm, "bytecode entry {entry}");
     assert_eq!(jv, want_norm, "jit entry {entry}");
 }
 
@@ -211,12 +218,14 @@ fn closure_via_call_indirect() {
     temen_verify::verify_module(&linked).expect("verify linked closure");
 
     let i32_val = |x: i32| ((0x02u64 << 56) | (x as u32 as u64)) as i64;
-    let args = [Value::I64(entry_sp as i64)];
-    let mut fuel = 100_000_000u64;
-    let interp = temen_interp::run(&linked, entry, &args, &mut fuel).expect("interp");
-    assert_eq!(match interp[0] { Value::I64(x) => x, _ => panic!() }, i32_val(42), "interp closure");
-    let jv = match temen_jit::compile_and_run(&linked, entry, &[entry_sp as i64]).expect("jit") {
-        temen_jit::JitOutcome::Returned(s) => s[0],
+    let slots = [entry_sp as i64];
+    let iv = match temen_runtime::run_module(&linked, entry, &slots, temen_runtime::RunConfig::default()).expect("bytecode").exit {
+        ContextExit::Returned(s) => s[0],
+        o => panic!("bytecode: {o:?}"),
+    };
+    assert_eq!(iv, i32_val(42), "bytecode closure");
+    let jv = match temen_runtime::run_cranelift(&linked, entry, &slots, temen_runtime::RunConfig::default()).expect("jit").exit {
+        ContextExit::Returned(s) => s[0],
         o => panic!("jit: {o:?}"),
     };
     assert_eq!(jv, i32_val(42), "jit closure");
@@ -229,7 +238,7 @@ fn closure_via_call_indirect() {
 fn gc_keeps_live_root_across_collect() {
     // Build a live 3-element vector, leak some unreachable junk vectors (in a helper
     // whose frame is gone on return), then jacl_gc_collect. The live root must survive
-    // — gc.roots conservatively finds it across the collect, so its nodes aren't swept
+    // — shadow roots keep it across the collect, so its nodes aren't swept
     // and length reads 3. Validates GC root discipline for codegen-shaped IR.
     let program = temen_text::parse_module(&emit("gc")).expect("parse gc");
     let rt = translate_runtime();
@@ -243,12 +252,14 @@ fn gc_keeps_live_root_across_collect() {
     temen_verify::verify_module(&linked).expect("verify gc");
 
     let want = ((0x02u64 << 56) | 3) as i64; // jaclval_i32(3)
-    let args = [Value::I64(entry_sp as i64)];
-    let mut fuel = 200_000_000u64;
-    let interp = temen_interp::run(&linked, entry, &args, &mut fuel).expect("interp gc");
-    assert_eq!(match interp[0] { Value::I64(x) => x, ref o => panic!("{o:?}") }, want, "interp gc");
-    let jv = match temen_jit::compile_and_run(&linked, entry, &[entry_sp as i64]).expect("jit gc") {
-        temen_jit::JitOutcome::Returned(s) => s[0],
+    let slots = [entry_sp as i64];
+    let iv = match temen_runtime::run_module(&linked, entry, &slots, temen_runtime::RunConfig::default()).expect("bytecode gc").exit {
+        ContextExit::Returned(s) => s[0],
+        o => panic!("bytecode gc: {o:?}"),
+    };
+    assert_eq!(iv, want, "bytecode gc");
+    let jv = match temen_runtime::run_cranelift(&linked, entry, &slots, temen_runtime::RunConfig::default()).expect("jit gc").exit {
+        ContextExit::Returned(s) => s[0],
         o => panic!("jit gc: {o:?}"),
     };
     assert_eq!(jv, want, "jit gc");

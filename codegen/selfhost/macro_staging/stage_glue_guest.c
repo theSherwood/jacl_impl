@@ -143,6 +143,8 @@ size_t synrt_build_symtab(unsigned char *out, size_t cap) {
 #define SYMLIST \
     /* the entry's runtime bring-up + scheduler root (temen_codegen_staged_macro func 0) */ \
     SYM(jacl_heap_init); SYM(jacl_intern_init); SYM(jacl_map_init); SYM(jacl_sched_run_main); \
+    /* GC shadow-root frame push/pop emitted by irb_instrument_roots */ \
+    SYM(jacl_root_enter); SYM(jacl_root_leave); \
     /* the staged-macro I/O glue */ \
     SYM(synrt_read_arg); SYM(synrt_read_rest); SYM(synrt_write_result); SYM(synrt_gensym); \
     /* the syntax builtins a staged body's syntax-* / make-syntax calls lower to */ \

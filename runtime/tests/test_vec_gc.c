@@ -14,7 +14,8 @@ int run(int n) {
   jacl_intern_init();
   int N = 12;
 
-  JaclVal vec = build_vec_with_strings(N);   /* held across the collection */
+  JACL_KEEP(keep, 1);
+  keep[0] = build_vec_with_strings(N);       /* held across the collection */
   make_garbage(n);                           /* n unreachable heap strings */
 
   long before = jacl_live_count();
@@ -26,11 +27,11 @@ int run(int n) {
    * the live vector + its elements must survive intact. (Exact counts are not
    * asserted — persistent versioning makes the reclaimed count implementation- and
    * n-dependent; conservative GC may also retain a little.) */
-  int ok = (after < before) && (jacl_vec_count(vec) == (uint32_t)N);
+  int ok = (after < before) && (jacl_vec_count(keep[0]) == (uint32_t)N);
 
   char buf[32];
   for (int i = 0; i < N; i++) {
-    JaclVal e = jacl_vec_get(vec, i);        /* element reachable ONLY via the vector */
+    JaclVal e = jacl_vec_get(keep[0], i);    /* element reachable ONLY via the vector */
     ok &= jaclrt_is_heap(e);                 /* survived collection -> tracing works */
     jacl_str_bytes(e, buf, sizeof buf);
     ok &= (buf[0] == 'e' && buf[5] == (char)('0' + (i % 10)));
@@ -38,36 +39,32 @@ int run(int n) {
 
   /* re-collection: a second collection (vec still held, no new garbage) leaves the
    * vector + every element intact and never grows the live set. We assert the live
-   * count is non-increasing (after2 <= live2), NOT exact stability: conservative GC
-   * may legitimately reclaim a few already-dead objects on the second pass that the
-   * first pass pinned via stale stack/register words — and which slots those are is
-   * backend-dependent (the interp retains stale operand-stack words across both
-   * collects; the JIT reuses registers between them, so it reclaims them on the
-   * second). No live object is ever lost either way; the vector survival below is the
-   * real invariant. */
+   * count is non-increasing (after2 <= live2), NOT exact stability. */
   long live2 = jacl_live_count();
   jacl_gc_collect();
-  ok &= (jacl_live_count() <= live2) && (jacl_vec_count(vec) == (uint32_t)N);
+  ok &= (jacl_live_count() <= live2) && (jacl_vec_count(keep[0]) == (uint32_t)N);
   for (int i = 0; i < N; i++) {
-    JaclVal e = jacl_vec_get(vec, i);
+    JaclVal e = jacl_vec_get(keep[0], i);
     ok &= jaclrt_is_heap(e);                  /* still reachable only via the vector */
     jacl_str_bytes(e, buf, sizeof buf);
     ok &= (buf[0] == 'e' && buf[5] == (char)('0' + (i % 10)));
   }
+  JACL_KEEP_END(keep);
   return ok ? 444 : -1;
 }
 
 __attribute__((noinline)) static JaclVal build_vec_with_strings(int N) {
-  JaclVal v = jacl_vec_empty();
+  JACL_KEEP(keep, 1);
+  keep[0] = jacl_vec_empty();
   for (int i = 0; i < N; i++) {
     char b[24];
     b[0] = 'e'; b[1] = 'l'; b[2] = 'e'; b[3] = 'm'; b[4] = '-';
     b[5] = (char)('0' + (i % 10));
     for (int k = 6; k < 20; k++) b[k] = (char)('a' + ((i + k) % 26));
     b[20] = '\0';
-    v = jacl_vec_push(v, jacl_str_new(b, 20));   /* heap string (len 20) */
+    keep[0] = jacl_vec_push(keep[0], jacl_str_new(b, 20));   /* heap string (len 20) */
   }
-  return v;
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 __attribute__((noinline)) static void make_garbage(long n) {
   for (long i = 0; i < n; i++) {

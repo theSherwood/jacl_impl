@@ -90,8 +90,7 @@ JaclVal jacl_fscap_read_file(JaclVal path) {
   long size = __vm_host_call(h, 3 /*seek*/, fd, JFS_SEEK_END, 0, 0);
   (void)__vm_host_call(h, 3 /*seek*/, fd, JFS_SEEK_SET, 0, 0);
   if (size < 0) { (void)__vm_host_call(h, 4 /*close*/, fd, 0, 0, 0); return jaclrt_error(); }
-  /* Contents land in an untraced heap blob (raw bytes; the local keeps it alive — the
-   * collector is non-moving, so the address is stable across the host calls). */
+  JACL_ROOTS_0();
   JaclObj *blob = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)(size ? size : 1));
   char *buf = (char *)jacl_obj_payload(blob);
   long got = 0;
@@ -101,7 +100,9 @@ JaclVal jacl_fscap_read_file(JaclVal path) {
     got += n;
   }
   (void)__vm_host_call(h, 4 /*close*/, fd, 0, 0, 0);
-  return jacl_str_new(buf, (uint32_t)got);
+  JaclVal res = jacl_str_new(buf, (uint32_t)got);
+  JACL_ROOTS_0_END();
+  return res;
 }
 
 /* Shared open+write-all+close for write-file / append-file. Parent-dir gated; short writes

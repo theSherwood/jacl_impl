@@ -47,6 +47,7 @@ JaclVal jacl_closure_fn_for(JaclVal c, JaclVal argc) {
  * N arguments but got M", "closure expects …" when the call names none, "at least N" when its last
  * parameter collects the rest. */
 JaclVal jacl_closure_arity_error(JaclVal name, JaclVal c, JaclVal argc) {
+  JACL_ROOTS_2(name, c);
   uint32_t shape = ((JaclObj *)jaclrt_as_ptr(c))->_rsv;
   uint32_t want = shape & ~JACL_CLOSURE_REST;
   JaclVal s = jaclrt_is_string(name)
@@ -58,7 +59,9 @@ JaclVal jacl_closure_arity_error(JaclVal name, JaclVal c, JaclVal argc) {
   s = jacl_str_concat(s, want == 1 ? jacl_str_new(" argument but got ", 18)
                                    : jacl_str_new(" arguments but got ", 19));
   s = jacl_str_concat(s, jacl_to_string(jaclrt_i32((int32_t)(uint64_t)argc)));
-  return jacl_error_new(s);
+  JaclVal res = jacl_error_new(s);
+  JACL_ROOTS_END();
+  return res;
 }
 
 /* #215: a REPL unit's closure function calls this as it returns, passing its closure, which so
@@ -83,9 +86,12 @@ JaclVal jacl_closure_upval(JaclVal c, JaclVal i) {
 }
 
 JaclVal jacl_cell_new(JaclVal v) {
+  JACL_ROOTS_1(v);
   JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)sizeof(int64_t));
   *(int64_t *)jacl_obj_payload(o) = (int64_t)v;
-  return jaclrt_from_ptr(JACL_TAG_CELL, o);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_CELL, o);
+  JACL_ROOTS_END();
+  return res;
 }
 
 JaclVal jacl_cell_get(JaclVal c) {

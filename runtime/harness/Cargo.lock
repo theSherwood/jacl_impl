@@ -405,13 +405,15 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 name = "jacl-runtime-harness"
 version = "0.0.0"
 dependencies = [
+ "temen-bytecode",
  "temen-encode",
- "temen-interp",
  "temen-ir",
  "temen-jit",
+ "temen-kernel",
  "temen-llvm",
  "temen-opt",
  "temen-run",
+ "temen-runtime",
  "temen-text",
  "temen-verify",
  "temen-wasm-jit",
@@ -513,16 +515,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "page_size"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
-dependencies = [
- "libc",
- "winapi",
-]
 
 [[package]]
 name = "pin-project-lite"
@@ -706,6 +698,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
+name = "temen-bytecode"
+version = "0.0.0"
+dependencies = [
+ "libm",
+ "temen-ir",
+ "temen-kernel",
+ "temen-mask",
+ "temen-mem",
+]
+
+[[package]]
 name = "temen-durable"
 version = "0.0.0"
 dependencies = [
@@ -724,8 +727,9 @@ dependencies = [
 name = "temen-exec"
 version = "0.0.0"
 dependencies = [
- "temen-interp",
  "temen-ir",
+ "temen-kernel",
+ "temen-runtime",
 ]
 
 [[package]]
@@ -741,26 +745,17 @@ name = "temen-fs"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
-]
-
-[[package]]
-name = "temen-interp"
-version = "0.0.0"
-dependencies = [
- "libm",
- "page_size",
- "temen-encode",
- "temen-ir",
- "temen-mask",
- "temen-mem",
- "temen-verify",
+ "temen-kernel",
+ "temen-runtime",
 ]
 
 [[package]]
 name = "temen-ir"
 version = "0.0.0"
+dependencies = [
+ "loom",
+]
 
 [[package]]
 name = "temen-jit"
@@ -777,9 +772,18 @@ dependencies = [
  "temen-encode",
  "temen-fiber",
  "temen-ir",
+ "temen-kernel",
  "temen-mask",
  "temen-verify",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "temen-kernel"
+version = "0.0.0"
+dependencies = [
+ "loom",
+ "temen-ir",
 ]
 
 [[package]]
@@ -801,6 +805,7 @@ name = "temen-mem"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -826,9 +831,10 @@ name = "temen-posix"
 version = "0.0.0"
 dependencies = [
  "temen-encode",
- "temen-interp",
  "temen-ir",
+ "temen-kernel",
  "temen-posix-abi",
+ "temen-runtime",
 ]
 
 [[package]]
@@ -848,16 +854,42 @@ dependencies = [
  "temen-encode",
  "temen-exec",
  "temen-fs",
- "temen-interp",
  "temen-ir",
  "temen-jit",
+ "temen-kernel",
  "temen-mask",
+ "temen-mem",
  "temen-opt",
  "temen-peval",
  "temen-posix",
+ "temen-runtime",
  "temen-text",
  "temen-verify",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "temen-runtime"
+version = "0.0.0"
+dependencies = [
+ "temen-bytecode",
+ "temen-durable",
+ "temen-encode",
+ "temen-ir",
+ "temen-jit",
+ "temen-kernel",
+ "temen-mask",
+ "temen-mem",
+ "temen-snapshot",
+ "temen-verify",
+]
+
+[[package]]
+name = "temen-snapshot"
+version = "0.0.0"
+dependencies = [
+ "temen-encode",
+ "temen-ir",
 ]
 
 [[package]]
@@ -972,28 +1004,6 @@ dependencies = [
  "wasmtime-internal-core",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-link"

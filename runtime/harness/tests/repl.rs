@@ -31,7 +31,6 @@ fn a_repl_line_sees_what_earlier_lines_defined() {
         jacl_runtime_harness::repl::shell_image(Path::new(SPIKE_JACL), false).expect("the image");
     let mut failed = Vec::new();
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -64,7 +63,6 @@ fn a_line_yields_at_its_loops() {
     let (image, _) =
         jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("the image");
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -227,7 +225,6 @@ fn shell_sessions(
     let programs = std::sync::Arc::new(programs);
     let mut failed = Vec::new();
     for backend in [
-        temen_run::Backend::TreeWalk,
         temen_run::Backend::Bytecode,
         temen_run::Backend::Jit,
     ] {
@@ -268,14 +265,14 @@ fn shell_session(
     let waited = Arc::clone(&bell);
     std::thread::spawn(move || {
         let mut step = 0;
-        let mut terminal = |h: &mut temen_interp::Host| {
+        let mut terminal = |cfg: &mut temen_run::RunConfig| {
             let (tee, rung) = (Arc::clone(&tee), Arc::clone(&bell));
-            h.set_stream_tee(jacl_runtime_harness::stdout_tee(move |b| {
+            cfg.stdout_tee = Some(jacl_runtime_harness::stdout_tee(move |b| {
                 tee.lock().unwrap().push_str(&String::from_utf8_lossy(b));
                 jacl_runtime_harness::bell::ring(&rung);
             }));
             let keys = Arc::clone(&keys);
-            h.set_stdin_source(Box::new(move || {
+            cfg.stdin_source = Some(temen_run::StdinSource::new(move || {
                 let (typed, marker, times) = *script.get(step)?;
                 if keys.lock().unwrap().matches(marker).count() < times {
                     return None;

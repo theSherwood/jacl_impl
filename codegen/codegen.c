@@ -3126,17 +3126,17 @@ static void emit_error_branch_if(Cx *cx, IrVal truth, IrVal errv) {
     hf[cx->try_width] = errv;
     irb_br_if(cx->f, cx->cur, truth, cx->try_target, hf, cx->try_width + 1, cont, frame, w);
   } else {
-    IrBlock err_blk = new_i64_block(cx, 1);
-    IrVal ef[1] = {errv};
-    irb_br_if(cx->f, cx->cur, truth, err_blk, ef, 1, cont, frame, w);
+    IrBlock err_blk = new_i64_block(cx, 2);
+    IrVal ef[2] = {cx->sp, errv};
+    irb_br_if(cx->f, cx->cur, truth, err_blk, ef, 2, cont, frame, w);
     cx->cur = err_blk;
-    /* err_blk's single param (v0) is the error value. A raw entry returns it as the pair's
-     * error word, with a 0 value word — the same shape emit_return_value builds. */
+    /* err_blk's param 0 is sp (for shadow-root unlink on return) and param 1 (v1) is the error
+     * value. A raw entry returns it as the pair's error word, with a 0 value word. */
     if (cx->ret_raw == REP_TAGGED) {
-      IrVal rv[1] = {(IrVal)0};
+      IrVal rv[1] = {(IrVal)1};
       irb_return(cx->f, err_blk, rv, 1);
     } else {
-      IrVal rv[2] = {irb_const_i64(cx->f, err_blk, 0), (IrVal)0};
+      IrVal rv[2] = {irb_const_i64(cx->f, err_blk, 0), (IrVal)1};
       irb_return(cx->f, err_blk, rv, 2);
     }
   }
@@ -6958,6 +6958,7 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
   free(cx.procs);
   free(cx.pending);
   if (failed) { irb_module_free(m); return NULL; }
+  irb_instrument_roots(m);
   return m;
 }
 
@@ -7052,6 +7053,7 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
   free(cx.procs);
   free(cx.pending);
   if (failed) { irb_module_free(m); return NULL; }
+  irb_instrument_roots(m);
   return m;
 }
 
@@ -7101,6 +7103,7 @@ IrModule *temen_codegen_macro_body(const char **names, const uint32_t *lens, uin
   free(cx.procs);
   free(cx.pending);
   if (failed) { irb_module_free(m); return NULL; }
+  irb_instrument_roots(m);
   return m;
 }
 
@@ -7222,5 +7225,6 @@ IrModule *temen_codegen_staged_macro(const char **names, const uint32_t *lens, u
   free(cx.procs);
   free(cx.pending);
   if (failed) { irb_module_free(m); return NULL; }
+  irb_instrument_roots(m);
   return m;
 }

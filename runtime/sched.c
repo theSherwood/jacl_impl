@@ -147,6 +147,9 @@ static void slock(void) {
  * the lock briefly, so waking them all costs little. */
 static void sunlock(void) { __vm_atomic_store32(&jacl_sched_lock, 0); __vm_notify(&jacl_sched_lock, 1 << 30); }
 
+static JaclRootFrame *jacl_task_roots[JACL_TASK_STACKS];
+static JaclRootFrame *jacl_batch_roots[JACL_SCHED_MAX_WORKERS];
+
 /* stack pool (called under slock) */
 static void *grab_task_stack(void) {
   if (jacl_task_stack_nfree < 0) {
@@ -154,35 +157,27 @@ static void *grab_task_stack(void) {
     jacl_task_stack_nfree = JACL_TASK_STACKS;
   }
   if (jacl_task_stack_nfree == 0) return 0;
-  return jacl_task_stack[jacl_task_stack_free[--jacl_task_stack_nfree]];
+  int idx = jacl_task_stack_free[--jacl_task_stack_nfree];
+  jacl_task_roots[idx] = 0;
+  return jacl_task_stack[idx];
 }
 static void release_task_stack(void *stk) {
   if (!stk) return;
   long idx = ((char *)stk - (char *)jacl_task_stack) / JACL_TASK_STACK_BYTES;
   if (idx >= 0 && idx < JACL_TASK_STACKS) {
-    /* Zero the released stack: in-use stacks are conservatively scanned as GC roots
-     * (mark_task_stacks), so stale frames from a finished job must not retain garbage
-     * when the slot is reused. */
-    memset(jacl_task_stack[idx], 0, JACL_TASK_STACK_BYTES);
+    jacl_task_roots[idx] = 0;
     jacl_task_stack_free[jacl_task_stack_nfree++] = (int)idx;
   }
 }
 
-/* Conservatively scan every IN-USE fiber data stack for heap roots. Address-taken locals
- * (parallel's futs[], any array/struct local of a job) live on these guest-memory data
- * stacks — temen's gc.roots covers the NATIVE side (control stacks; registers via the #217
- * flush trampoline), and the vCPU-top contract makes guest-memory roots the guest's own
- * to report. This is that report: without it, a job referenced only by a parked fiber's
- * futs[] is swept mid-collection. Runs under STW (free list stable). */
+/* Walk every active/suspended task fiber's in-window shadow-root chain (replaces conservative
+ * 64 KiB task-stack scanning, jacl_impl#304). Runs under STW. */
 static void mark_task_stacks(void) {
-  char inuse[JACL_TASK_STACKS];
-  for (int i = 0; i < JACL_TASK_STACKS; i++) inuse[i] = (char)(jacl_task_stack_nfree >= 0);
-  for (int i = 0; i < jacl_task_stack_nfree; i++) inuse[jacl_task_stack_free[i]] = 0;
   for (int s = 0; s < JACL_TASK_STACKS; s++) {
-    if (!inuse[s]) continue;
-    long *w = (long *)jacl_task_stack[s];
-    for (unsigned k = 0; k < JACL_TASK_STACK_BYTES / sizeof(long); k++)
-      if (w[k]) jacl_gc_mark_word(w[k]);
+    if (jacl_task_roots[s]) jacl_gc_mark_root_chain(jacl_task_roots[s]);
+  }
+  for (int w = 0; w < JACL_SCHED_MAX_WORKERS; w++) {
+    if (jacl_batch_roots[w]) jacl_gc_mark_root_chain(jacl_batch_roots[w]);
   }
 }
 
@@ -210,6 +205,7 @@ static inline long  job_get(JaclObj *j, int i)     { return *(int64_t *)(jp(j) +
 static inline void  job_set(JaclObj *j, int i, long v) { *(int64_t *)(jp(j) + i) = v; }
 
 static JaclObj *make_job(long fn, long prime, int is_root, int owner) {
+  JACL_ROOTS_1(prime);
   JaclObj *j = (JaclObj *)jacl_alloc(JOBJ_NODE, JOB_PAYLOAD);
   int32_t *p = jp(j);
   p[0] = JACL_JOB_NEW; p[1] = is_root;
@@ -219,6 +215,7 @@ static JaclObj *make_job(long fn, long prime, int is_root, int owner) {
   p[18] = 0; p[19] = 0; p[20] = owner; p[21] = 0;
   job_set(j, 22, (long)jacl_ctx_cur);   /* snapshot the spawner's $ctx (nil for the root) */
   p[24] = 0; p[25] = 0; job_set(j, 26, 0); job_set(j, 28, 0);
+  JACL_ROOTS_END();
   return j;
 }
 
@@ -386,12 +383,17 @@ static int resume_job(JaclObj *j, long *out) {
    * and restore the worker-ambient ctx on the way out, so ctx stays task-isolated. */
   JaclVal saved_ctx = jacl_ctx_cur;
   jacl_ctx_cur = (JaclVal)job_get(j, 22);
+  long sidx = ((char *)(uintptr_t)job_get(j, 16) - (char *)jacl_task_stack) / JACL_TASK_STACK_BYTES;
   int d = 0; long v = 0;
   for (;;) {
     jacl_gc_worker_park_if_requested();         /* never resume into an in-progress collection */
     jacl_running_job[self] = j;
     jacl_gc_task_begin();
+    JaclRootFrame *saved_roots = (sidx >= 0 && sidx < JACL_TASK_STACKS)
+      ? jacl_root_swap(jacl_task_roots[sidx]) : 0;
     v = __vm_fiber_resume(job_get(j, 6), arg, &d);
+    if (sidx >= 0 && sidx < JACL_TASK_STACKS)
+      jacl_task_roots[sidx] = jacl_root_swap(saved_roots);
     jacl_gc_task_end();
     arg = 0;
     if (d == JACL_FIBER_RETURNED || d == JACL_FIBER_PARKED) {
@@ -606,9 +608,9 @@ void jacl_args_blob(const unsigned char *b, uint64_t len, JaclVal *argv, JaclVal
 /* The root vat's environment: the host's blob (its endowment from the host). Called only from
  * JACL code on TEMEN, like jacl_sched_run_main's read of the same bytes. */
 JaclVal jacl_root_env(void) {
-  JaclVal keep[1] = {JACL_NIL};
+  JACL_KEEP(keep, 1);
   jacl_args_blob(JACL_ARGS_BLOB, (uint64_t)(JACL_ARGS_BLOB_END - JACL_ARGS_BLOB), 0, &keep[0]);
-  return keep[0];
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 
 /* `JACL_WORKERS=N` from the environment, or `dflt` when the entry is absent or not a number. */
@@ -884,17 +886,24 @@ JaclVal jacl_done(JaclVal fut) {
 JaclVal jacl_parallel(JaclVal closures) {
   long n = (long)jacl_vec_count(closures);
   if (n > JACL_PAR_MAX) n = JACL_PAR_MAX;
-  JaclVal futs[JACL_PAR_MAX];
-  for (long i = 0; i < n; i++) futs[i] = jacl_spawn(jacl_vec_get(closures, (uint32_t)i));
+  struct { JaclRootFrame hdr; volatile int64_t slots[JACL_PAR_MAX + 3]; } rf;
+  for (int i = 0; i < JACL_PAR_MAX + 3; i++) rf.slots[i] = 0;
+  rf.slots[0] = (int64_t)closures;
+  jacl_root_enter(&rf.hdr);
+  rf.hdr.count = (uint64_t)(n + 3);
+  for (long i = 0; i < n; i++) rf.slots[3 + i] = (int64_t)jacl_spawn(jacl_vec_get(closures, (uint32_t)i));
   /* Await every block (so all finish), collecting results. First-error-wins: if any block
    * errored, the whole `parallel` result IS that first error, not the vector of results. */
   JaclVal out = jacl_vec_empty();
+  rf.slots[1] = (int64_t)out;
   JaclVal firsterr = JACL_NIL; int have_err = 0;
   for (long i = 0; i < n; i++) {
-    JaclVal r = jacl_await(futs[i]);
-    if (!have_err && jaclrt_is_error(r)) { firsterr = r; have_err = 1; }
+    JaclVal r = jacl_await((JaclVal)rf.slots[3 + i]);
+    if (!have_err && jaclrt_is_error(r)) { firsterr = r; rf.slots[2] = (int64_t)r; have_err = 1; }
     out = jacl_vec_push(out, r);
+    rf.slots[1] = (int64_t)out;
   }
+  jacl_root_leave(&rf.hdr);
   return have_err ? firsterr : out;
 }
 
@@ -902,10 +911,16 @@ JaclVal jacl_race(JaclVal closures) {
   long n = (long)jacl_vec_count(closures);
   if (n <= 0) return JACL_NIL;
   if (n > JACL_PAR_MAX) n = JACL_PAR_MAX;
-  JaclVal futs[JACL_PAR_MAX];
-  for (long i = 0; i < n; i++) futs[i] = jacl_spawn(jacl_vec_get(closures, (uint32_t)i));
-  JaclVal first = jacl_await(futs[0]);             /* await all so they finish before we return */
-  for (long i = 1; i < n; i++) (void)jacl_await(futs[i]);
+  struct { JaclRootFrame hdr; volatile int64_t slots[JACL_PAR_MAX + 2]; } rf;
+  for (int i = 0; i < JACL_PAR_MAX + 2; i++) rf.slots[i] = 0;
+  rf.slots[0] = (int64_t)closures;
+  jacl_root_enter(&rf.hdr);
+  rf.hdr.count = (uint64_t)(n + 2);
+  for (long i = 0; i < n; i++) rf.slots[2 + i] = (int64_t)jacl_spawn(jacl_vec_get(closures, (uint32_t)i));
+  JaclVal first = jacl_await((JaclVal)rf.slots[2]);  /* await all so they finish before we return */
+  rf.slots[1] = (int64_t)first;
+  for (long i = 1; i < n; i++) (void)jacl_await((JaclVal)rf.slots[2 + i]);
+  jacl_root_leave(&rf.hdr);
   return first;
 }
 
@@ -939,13 +954,17 @@ static long jacl_batch_worker(long arg) {
     long prime = jacl_batch_arg[i];
     int done = 0;
     long v = 0;
+    jacl_batch_roots[w] = 0;
     do {
       jacl_gc_worker_park_if_requested();
       jacl_gc_task_begin();
+      JaclRootFrame *saved_roots = jacl_root_swap(jacl_batch_roots[w]);
       v = __vm_fiber_resume(task, prime, &done);
+      jacl_batch_roots[w] = jacl_root_swap(saved_roots);
       jacl_gc_task_end();
       prime = 0;
     } while (done != JACL_FIBER_RETURNED);   /* re-poll on GC-safepoint (0) or VM-wait park (3) */
+    jacl_batch_roots[w] = 0;
     jacl_batch_result[i] = v;
   }
   jacl_gc_worker_unregister();

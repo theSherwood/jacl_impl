@@ -73,8 +73,7 @@ fn main() {
             "--engine" => {
                 backend = match args.next().as_deref() {
                     Some("jit") => temen_run::Backend::Jit,
-                    Some("tree-walk") => temen_run::Backend::TreeWalk,
-                    Some("bytecode") => temen_run::Backend::Bytecode,
+                    Some("tree-walk") | Some("bytecode") => temen_run::Backend::Bytecode,
                     _ => die("--engine needs jit, tree-walk or bytecode"),
                 }
             }
@@ -135,14 +134,14 @@ fn main() {
         }
     });
     let mut lines = Some(lines);
-    let mut terminal = |h: &mut temen_interp::Host| {
-        h.set_stream_tee(jacl_runtime_harness::stdout_tee(|b| {
+    let mut terminal = |cfg: &mut temen_run::RunConfig| {
+        cfg.stdout_tee = Some(jacl_runtime_harness::stdout_tee(|b| {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b);
             let _ = out.flush();
         }));
         let lines = lines.take().expect("one run");
-        h.set_stdin_source(Box::new(move || match lines.try_recv() {
+        cfg.stdin_source = Some(temen_run::StdinSource::new(move || match lines.try_recv() {
             Ok(line) => Some(line),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Vec::new()),

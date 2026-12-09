@@ -168,6 +168,13 @@ void irb_return(IrFunc *f, IrBlock b, const IrVal *vals, int nvals);
  * function's result (the two must share a result signature). Terminates the block. */
 void irb_return_call(IrFunc *f, IrBlock b, const IrFunc *callee, const IrVal *args, int nargs);
 
+/* ---- GC shadow-root instrumentation ---- */
+
+/* Rewrite each function in `m` that holds live i64 values across calls/suspends to allocate a
+ * linked `JaclRootFrame` on its in-window data stack (`v0 = sp`), spill live i64 values before
+ * each call/suspend, and unlink on return / return_call (jacl_impl#304, retiring gc.roots). */
+void irb_instrument_roots(IrModule *m);
+
 /* ---- serialization ---- */
 
 /* Serialize the whole module to temen-text. Returns a malloc'd NUL-terminated string;

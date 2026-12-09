@@ -129,21 +129,28 @@ JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b) {
   if (lo < 0) lo = 0;
   if (hi > (int32_t)n) hi = (int32_t)n;
   if (lo >= hi) return jacl_str_new("", 0);
+  JACL_ROOTS_1(s);
   char buf[8];
-  return jacl_str_new(str_bytes_at(s, buf) + lo, (uint32_t)(hi - lo));
+  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + lo, (uint32_t)(hi - lo));
+  JACL_ROOTS_END();
+  return res;
 }
 JaclVal jacl_str_concat(JaclVal a, JaclVal b) {
   if (jaclrt_is_error(a)) return a;
   if (jaclrt_is_error(b)) return b;
   /* A non-string is concatenated as its string form, as interpolation does: read as a
    * string, a number's bits were a pointer, and the copy faulted or ran off (#193). */
-  if (!jaclrt_is_string(a) && jaclrt_is_error(a = jacl_to_string(a))) return a;
-  if (!jaclrt_is_string(b) && jaclrt_is_error(b = jacl_to_string(b))) return b;
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)a; rf.slots[1] = (int64_t)b;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
+  if (!jaclrt_is_string(a)) { a = jacl_to_string(a); rf.slots[0] = (int64_t)a; if (jaclrt_is_error(a)) { jacl_root_leave(&rf.hdr); return a; } }
+  if (!jaclrt_is_string(b)) { b = jacl_to_string(b); rf.slots[1] = (int64_t)b; if (jaclrt_is_error(b)) { jacl_root_leave(&rf.hdr); return b; } }
   uint32_t la = jacl_str_len(a), lb = jacl_str_len(b), n = la + lb;
   if (n <= 7) {
     char tmp[8];
     jacl_str_bytes(a, tmp, la + 1);
     jacl_str_bytes(b, tmp + la, lb + 1);
+    jacl_root_leave(&rf.hdr);
     return jaclrt_inline_string(tmp, n);
   }
   JaclObj *o = (JaclObj*)jacl_alloc(JOBJ_STR, (uint32_t)sizeof(JaclStr) + n + 1);
@@ -153,6 +160,7 @@ JaclVal jacl_str_concat(JaclVal a, JaclVal b) {
   jacl_str_bytes(a, d, la + 1);          /* la bytes + NUL at d[la] */
   jacl_str_bytes(b, d + la, lb + 1);     /* lb bytes + NUL at d[n]  */
   d[n] = '\0';
+  jacl_root_leave(&rf.hdr);
   return jaclrt_from_ptr(JACL_TAG_STRING, o);
 }
 

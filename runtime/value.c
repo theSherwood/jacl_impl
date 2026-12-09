@@ -203,12 +203,13 @@ static JaclVal jv_get(const uint8_t *f, uint64_t at);
 /* The list<Value> slot at `at` as a vector. */
 static JaclVal jv_get_vec(const uint8_t *f, uint64_t at) {
   uint64_t off = jv_le(f + at, 4), n = jv_le(f + at + 4, 4);
-  JaclVal keep[2] = {jacl_vec_empty(), JACL_NIL};   /* on the data stack: collections allocate */
+  JACL_KEEP(keep, 2);
+  keep[0] = jacl_vec_empty();
   for (uint64_t i = 0; i < n; i++) {
     keep[1] = jv_get(f, off + i * JV_HEAD);
     keep[0] = jacl_vec_push(keep[0], keep[1]);
   }
-  return keep[0];
+  JACL_KEEP_RETURN(keep, keep[0]);
 }
 
 /* The value whose head is at `at` in the verified frame `f`. */
@@ -234,13 +235,14 @@ static JaclVal jv_get(const uint8_t *f, uint64_t at) {
     case jv_Value_Vec: return jv_get_vec(f, at + 8);
     case jv_Value_Map: {
       uint64_t off = jv_le(u, 4), n = jv_le(u + 4, 4);
-      JaclVal keep[3] = {jacl_map_empty(), JACL_NIL, JACL_NIL};
+      JACL_KEEP(keep, 3);
+      keep[0] = jacl_map_empty();
       for (uint64_t i = 0; i < n; i++) {
         keep[1] = jv_get(f, off + i * JV_ENTRY);
         keep[2] = jv_get(f, off + i * JV_ENTRY + JV_HEAD);
         keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
       }
-      return keep[0];
+      JACL_KEEP_RETURN(keep, keep[0]);
     }
     case jv_Value_Error: {
       /* The payload rides in a one-element list (value.usc); any other length is not an error

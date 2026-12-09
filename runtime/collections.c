@@ -40,11 +40,17 @@ static void  jvec_aux_free(void *c, void *p) { (void)c; (void)p; }
 /* Public vector API — noinline so vectors are opaque runtime values (live on the
  * stack across a collection, visible to gc.roots), per the runtime-opacity rule. */
 __attribute__((noinline)) JaclVal jacl_vec_empty(void) {
-  return jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_empty());
+  JACL_ROOTS_0();
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_empty());
+  JACL_ROOTS_0_END();
+  return res;
 }
 __attribute__((noinline)) JaclVal jacl_vec_push(JaclVal vec, JaclVal elem) {
+  JACL_ROOTS_2(vec, elem);
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
-  return jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_push_back(r, elem));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_push_back(r, elem));
+  JACL_ROOTS_END();
+  return res;
 }
 __attribute__((noinline)) JaclVal jacl_vec_get(JaclVal vec, uint32_t idx) {
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
@@ -105,8 +111,11 @@ __attribute__((noinline)) JaclVal jacl_map_set(JaclVal m, JaclVal key, JaclVal v
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_is_error(key)) return key;
   if (jaclrt_is_error(val)) return val;
+  JACL_ROOTS_3(m, key, val);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
-  return jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val));
+  JACL_ROOTS_END();
+  return res;
 }
 __attribute__((noinline)) int jacl_map_has(JaclVal m, JaclVal key) {
   return jmap_has((jmap_node*)jaclrt_as_ptr(m), key);
@@ -121,23 +130,33 @@ __attribute__((noinline)) JaclVal jacl_map_get(JaclVal m, JaclVal key) {
 __attribute__((noinline)) JaclVal jacl_map_remove(JaclVal m, JaclVal key) {
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_is_error(key)) return key;
+  JACL_ROOTS_2(m, key);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
-  return jaclrt_from_ptr(JACL_TAG_MAP, jmap_unset(r, key));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_unset(r, key));
+  JACL_ROOTS_END();
+  return res;
 }
 /* Persistent element update: a new vector with v[idx] = elem (nil-vec/OOB -> error). */
 __attribute__((noinline)) JaclVal jacl_vec_set(JaclVal vec, uint32_t idx, JaclVal elem) {
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
   uint32_t n = jvec_count(r);
   if (idx < n) {                                   /* in-bounds persistent update */
+    JACL_ROOTS_2(vec, elem);
     jvec_root *out = jvec_set(r, idx, elem);
-    if (!out) return jaclrt_error();
-    return jaclrt_from_ptr(JACL_TAG_VECTOR, out);
+    JaclVal res = out ? jaclrt_from_ptr(JACL_TAG_VECTOR, out) : jaclrt_error();
+    JACL_ROOTS_END();
+    return res;
   }
   if (idx - n > (1u << 20)) return jaclrt_error();  /* absurd grow */
   /* lenient: setting past the end grows the vector with nil gaps, then places elem. */
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)vec; rf.slots[1] = (int64_t)elem;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   JaclVal v = vec;
-  for (uint32_t i = n; i < idx; i++) v = jacl_vec_push(v, JACL_NIL);
-  return jacl_vec_push(v, elem);
+  for (uint32_t i = n; i < idx; i++) { v = jacl_vec_push(v, JACL_NIL); rf.slots[0] = (int64_t)v; }
+  v = jacl_vec_push(v, elem);
+  jacl_root_leave(&rf.hdr);
+  return v;
 }
 /* Persistent concatenation of two vectors (dynamic or typed). Anything else is an error, not a
  * root cell to read: `[vec-concat …]` and a spread `..$xs` hand this whatever the program has. */
@@ -146,8 +165,11 @@ __attribute__((noinline)) JaclVal jacl_vec_concat(JaclVal a, JaclVal b) {
   if (jaclrt_is_error(b)) return b;
   uint32_t ta = jaclrt_type_index(a), tb = jaclrt_type_index(b);
   if ((ta != 0x06 && ta != 0x1B) || (tb != 0x06 && tb != 0x1B)) return jaclrt_error();
+  JACL_ROOTS_2(a, b);
   jvec_root *ra = (jvec_root*)jaclrt_as_ptr(a), *rb = (jvec_root*)jaclrt_as_ptr(b);
-  return jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_concat(ra, rb));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_concat(ra, rb));
+  JACL_ROOTS_END();
+  return res;
 }
 /* Copy up to `cap` (key, value) entries into ks/vs; returns the number written.
  * Structural equality, rendering, and map-keys/vals build on this. */
@@ -184,12 +206,15 @@ static JaclVal arr_data_new(int32_t cap) {
   return jaclrt_from_ptr(JACL_TAG_VECTOR, d);   /* tag irrelevant; traced via header */
 }
 __attribute__((noinline)) JaclVal jacl_arr_new(void) {
+  JACL_ROOTS_0();
   JaclObj *h = (JaclObj *)jacl_alloc(JOBJ_NODE, 3 * 8u);
   JaclVal *p = (JaclVal *)jacl_obj_payload(h);
   p[0] = jaclrt_i32(0);
   p[1] = jaclrt_i32(JACL_ARR_MIN_CAP);
   p[2] = arr_data_new(JACL_ARR_MIN_CAP);
-  return jaclrt_from_ptr(JACL_TAG_ARR, h);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_ARR, h);
+  JACL_ROOTS_0_END();
+  return res;
 }
 static JaclVal *arr_hdr(JaclVal a) {
   if (jaclrt_type_index(a) != 0x1A) return 0;
@@ -210,14 +235,16 @@ __attribute__((noinline)) JaclVal jacl_arr_push(JaclVal a, JaclVal v) {
   if (!h) return jaclrt_error();
   int32_t n = jaclrt_as_i32(h[0]), cap = jaclrt_as_i32(h[1]);
   if (n == cap) {                                  /* grow: copy into a doubled data cell */
+    JACL_ROOTS_2(a, v);
     int32_t ncap = cap * 2;
     JaclVal nd = arr_data_new(ncap);
+    h = arr_hdr(a);                                /* re-read: alloc may have collected */
     JaclVal *src = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2]));
     JaclVal *dst = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(nd));
     for (int32_t k = 0; k < n; k++) dst[k] = src[k];
-    h = arr_hdr(a);                                /* re-read: alloc may have collected */
     h[2] = nd;
     h[1] = jaclrt_i32(ncap);
+    JACL_ROOTS_END();
   }
   ((JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2])))[n] = v;
   h[0] = jaclrt_i32(n + 1);
@@ -232,12 +259,18 @@ __attribute__((noinline)) JaclVal jacl_arr_copy(JaclVal a) {
   JaclVal *h = arr_hdr(a);
   if (!h) return a;
   uint32_t n = (uint32_t)jaclrt_as_i32(h[0]);
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)a; rf.slots[1] = 0;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   JaclVal out = jacl_arr_new();
+  rf.slots[1] = (int64_t)out;
   for (uint32_t i = 0; i < n; i++) {
     JaclVal e = jacl_arr_get(a, i);
     if (jaclrt_type_index(e) == 0x1A) e = jacl_arr_copy(e);   /* nested buffer: deep copy */
     out = jacl_arr_push(out, e);
+    rf.slots[1] = (int64_t)out;
   }
+  jacl_root_leave(&rf.hdr);
   return out;
 }
 __attribute__((noinline)) JaclVal jacl_arr_pop(JaclVal a) {
@@ -275,9 +308,13 @@ JaclVal jacl_arr_set_at(JaclVal a, JaclVal idx, JaclVal v) {
   if (i - jaclrt_as_i32(arr_hdr(a)[0]) > (1 << 20)) return jaclrt_error();  /* absurd grow */
   /* lenient: setting past the end grows the array with nil gaps (re-read the header
    * after each push — growth may reallocate the data cell / trigger a collection). */
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)a; rf.slots[1] = (int64_t)v;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   while (jaclrt_as_i32(arr_hdr(a)[0]) <= i) jacl_arr_push(a, JACL_NIL);
   JaclVal *h = arr_hdr(a);
   ((JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2])))[i] = v;
+  jacl_root_leave(&rf.hdr);
   return v;
 }
 /* Like jacl_arr_set_at but back-fills an OOB grow with 0 rather than nil — the typed
@@ -288,9 +325,13 @@ JaclVal jacl_arr_set_at_zero(JaclVal a, JaclVal idx, JaclVal v) {
   int32_t i = jaclrt_as_i32(idx);
   if (i < 0) return jaclrt_error();
   if (i - jaclrt_as_i32(arr_hdr(a)[0]) > (1 << 20)) return jaclrt_error();
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
+  rf.slots[0] = (int64_t)a; rf.slots[1] = (int64_t)v;
+  jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   while (jaclrt_as_i32(arr_hdr(a)[0]) <= i) jacl_arr_push(a, jaclrt_i32(0));
   JaclVal *h = arr_hdr(a);
   ((JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2])))[i] = v;
+  jacl_root_leave(&rf.hdr);
   return v;
 }
 /* Element access across index-able collections (for-each's accessor). */

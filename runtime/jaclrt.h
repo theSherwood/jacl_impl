@@ -169,12 +169,68 @@ typedef struct JaclObj {
   uint16_t _rsv;
 } JaclObj;
 
+/* In-window shadow root stack (jacl_impl#304, retiring temen gc.roots).
+ * Layout (16-byte header + count*8 slots, shared with codegen/irbuilder.c):
+ *   offset 0 : JaclRootFrame *prev
+ *   offset 8 : uint64_t       count
+ *   offset 16: int64_t        slots[count] */
+typedef struct JaclRootFrame {
+  struct JaclRootFrame *prev;
+  uint64_t              count;
+} JaclRootFrame;
+
+void           jacl_root_enter(JaclRootFrame *frame);
+void           jacl_root_leave(JaclRootFrame *frame);
+JaclRootFrame *jacl_root_swap(JaclRootFrame *next);
+void           jacl_gc_mark_root_chain(JaclRootFrame *head);
+void           jacl_fiber_mark_roots(void);
+uint32_t       jacl_pin_scope_enter(void);
+void           jacl_pin_scope_leave(uint32_t saved_sp);
+
+#define JACL_ROOTS_0() \
+  uint32_t _jpin_sp = jacl_pin_scope_enter()
+#define JACL_ROOTS_0_END() \
+  jacl_pin_scope_leave(_jpin_sp)
+#define JACL_ROOTS_1(a) \
+  struct { JaclRootFrame hdr; volatile int64_t slots[1]; } _jrf; \
+  _jrf.slots[0] = (int64_t)(a); \
+  jacl_root_enter(&_jrf.hdr); _jrf.hdr.count = 1; \
+  uint32_t _jpin_sp = jacl_pin_scope_enter()
+#define JACL_ROOTS_2(a, b) \
+  struct { JaclRootFrame hdr; volatile int64_t slots[2]; } _jrf; \
+  _jrf.slots[0] = (int64_t)(a); _jrf.slots[1] = (int64_t)(b); \
+  jacl_root_enter(&_jrf.hdr); _jrf.hdr.count = 2; \
+  uint32_t _jpin_sp = jacl_pin_scope_enter()
+#define JACL_ROOTS_3(a, b, c) \
+  struct { JaclRootFrame hdr; volatile int64_t slots[3]; } _jrf; \
+  _jrf.slots[0] = (int64_t)(a); _jrf.slots[1] = (int64_t)(b); _jrf.slots[2] = (int64_t)(c); \
+  jacl_root_enter(&_jrf.hdr); _jrf.hdr.count = 3; \
+  uint32_t _jpin_sp = jacl_pin_scope_enter()
+#define JACL_ROOTS_4(a, b, c, d) \
+  struct { JaclRootFrame hdr; volatile int64_t slots[4]; } _jrf; \
+  _jrf.slots[0] = (int64_t)(a); _jrf.slots[1] = (int64_t)(b); \
+  _jrf.slots[2] = (int64_t)(c); _jrf.slots[3] = (int64_t)(d); \
+  jacl_root_enter(&_jrf.hdr); _jrf.hdr.count = 4; \
+  uint32_t _jpin_sp = jacl_pin_scope_enter()
+#define JACL_ROOTS_END() \
+  do { jacl_pin_scope_leave(_jpin_sp); jacl_root_leave(&_jrf.hdr); } while (0)
+#define JACL_KEEP(name, n) \
+  struct { JaclRootFrame hdr; JaclVal slots[n]; } _jkeep_##name; \
+  jacl_root_enter(&_jkeep_##name.hdr); \
+  for (uint32_t _jki = 0; _jki < (uint32_t)(n); _jki++) _jkeep_##name.slots[_jki] = JACL_NIL; \
+  _jkeep_##name.hdr.count = (uint64_t)(n); \
+  JaclVal *name = _jkeep_##name.slots
+#define JACL_KEEP_END(name) \
+  jacl_root_leave(&_jkeep_##name.hdr)
+#define JACL_KEEP_RETURN(name, val) \
+  do { JaclVal _jkr = (val); jacl_root_leave(&_jkeep_##name.hdr); return _jkr; } while (0)
+
 void   jacl_heap_init(void);                              /* reset the heap */
 void*  jacl_alloc(uint32_t obj_type, uint32_t payload);   /* -> object cell (header+payload), zeroed payload */
 long   jacl_gc_collect(void);                             /* mark-sweep; returns #cells reclaimed */
 long   jacl_gc_collect_noting(uint8_t *seen, uint32_t n); /* a collection of its own; seen[slot] = 1 for each kept JOBJ_FUNC's slot < n */
 long   jacl_live_count(void);                             /* #live (non-free) cells */
-long   jacl_heap_lo(void);                                /* window-offset bounds, for gc.roots */
+long   jacl_heap_lo(void);                                /* window-offset bounds */
 long   jacl_heap_hi(void);
 void   jacl_gc_mark(JaclVal v);                           /* mark a heap value as reachable (for runtime roots) */
 void   jacl_gc_mark_word(long w);                         /* conservatively mark a tagged-or-raw heap word */

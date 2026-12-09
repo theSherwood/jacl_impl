@@ -6,7 +6,7 @@
 //! else in the tree exercises it — so this gate pins it. It currently passes while JACL still
 //! emits single-result calls: `codegen/irbuilder.c`'s `irb_call` clamps `nresults` to
 //! `callee->nresults == 1 ? 1 : 0`, which is the actual blocker for the slice.
-use temen_interp::Value;
+use temen_kernel::ContextExit;
 
 const SRC: &str = r#"
 func 0 (i64, i64) -> (i64, i64) {
@@ -34,14 +34,18 @@ fn vm_accepts_multi_result_functions() {
     if let Err(e) = temen_verify::verify_module(&m) {
         panic!("VERIFY REFUSED multi-result: {e:?}");
     }
-    let mut fuel = 1_000_000u64;
-    let interp = temen_interp::run(&m, 1, &[Value::I64(3), Value::I64(4)], &mut fuel)
-        .expect("interp run");
-    assert_eq!(interp[0], Value::I64(49), "interp: (3+4)*7");
+    let interp = temen_runtime::run_module(&m, 1, &[3, 4], temen_runtime::RunConfig::default())
+        .expect("bytecode run");
+    match interp.exit {
+        ContextExit::Returned(s) => assert_eq!(s[0], 49, "bytecode: (3+4)*7"),
+        other => panic!("bytecode did not return: {other:?}"),
+    }
 
-    match temen_jit::compile_and_run(&m, 1, &[3i64, 4i64]) {
-        Ok(temen_jit::JitOutcome::Returned(s)) => assert_eq!(s[0], 49, "jit: (3+4)*7"),
-        Ok(other) => panic!("JIT did not return: {other:?}"),
+    match temen_runtime::run_cranelift(&m, 1, &[3, 4], temen_runtime::RunConfig::default()) {
+        Ok(out) => match out.exit {
+            ContextExit::Returned(s) => assert_eq!(s[0], 49, "jit: (3+4)*7"),
+            other => panic!("JIT did not return: {other:?}"),
+        },
         Err(e) => panic!("JIT REFUSED multi-result: {e:?}"),
     }
 }

@@ -92,7 +92,8 @@ static JaclVal fb_alloc_nd(int32_t code, int32_t nd, const int32_t *dims) {
   int es = fb_esize(code);
   long total = 1;
   for (int k = 0; k < nd; k++) total *= (dims[k] < 0 ? 0 : dims[k]);
-  /* Header first (kept as a live local while the blob alloc may collect), like jacl_arr_new. */
+  /* Header first, kept pinned while the blob alloc may collect. */
+  JACL_ROOTS_0();
   JaclObj *hdr = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)((4 + nd) * 8));
   JaclVal *h = (JaclVal *)jacl_obj_payload(hdr);
   h[0] = jaclrt_i32(code);
@@ -103,7 +104,9 @@ static JaclVal fb_alloc_nd(int32_t code, int32_t nd, const int32_t *dims) {
   JaclObj *data = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)(total * es));   /* zeroed */
   h = (JaclVal *)jacl_obj_payload(hdr);                                       /* re-read */
   h[2] = jaclrt_from_ptr(JACL_TAG_FBUF, data);
-  return jaclrt_from_ptr(JACL_TAG_FBUF, hdr);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_FBUF, hdr);
+  JACL_ROOTS_0_END();
+  return res;
 }
 /* A fresh header over `b`'s blob at base + i*stride, one dimension shallower (`$m->i`). */
 static JaclVal fb_subview(JaclVal b, int32_t i) {
@@ -115,6 +118,7 @@ static JaclVal fb_subview(JaclVal b, int32_t i) {
   long stride = 1;
   for (int k = 1; k < nd; k++) stride *= idims[k];
   int32_t nd2 = nd - 1;
+  JACL_ROOTS_1(blob);
   JaclObj *s = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)((4 + nd2) * 8));   /* may collect */
   JaclVal *sh = (JaclVal *)jacl_obj_payload(s);
   sh[0] = jaclrt_i32(code);
@@ -122,7 +126,9 @@ static JaclVal fb_subview(JaclVal b, int32_t i) {
   sh[2] = blob;                                        /* shared — sub-views alias */
   sh[3] = jaclrt_i32(nd2);
   for (int k = 0; k < nd2; k++) sh[4 + k] = jaclrt_i32(idims[k + 1]);
-  return jaclrt_from_ptr(JACL_TAG_FBUF, s);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_FBUF, s);
+  JACL_ROOTS_END();
+  return res;
 }
 
 /* Scalar convenience constructor: a flat 1-D buffer of `count` `code`-typed elements. */
@@ -190,6 +196,7 @@ JaclVal jacl_fbuf_addr(JaclVal b, JaclVal idx) {
   int32_t i = jaclrt_is_i32(idx) ? jaclrt_as_i32(idx) : 0;
   int code = fb_code(b);
   long addr = jacl_fb_pti((char *)fb_data(b) + (long)i * fb_esize(code));
+  JACL_ROOTS_0();
   JaclObj *p = (JaclObj *)jacl_alloc(JOBJ_NODE, 2 * 8);
   JaclVal *pp = (JaclVal *)jacl_obj_payload(p);
   /* The raw address, as an *internal* header slot rather than a program-visible number: it is
@@ -199,7 +206,9 @@ JaclVal jacl_fbuf_addr(JaclVal b, JaclVal idx) {
    * what an address means in `dyn` position never arises here. */
   pp[0] = jacl_int_result(addr);
   pp[1] = jaclrt_i32(code);
-  return jaclrt_from_ptr(JACL_TAG_FPTR, p);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_FPTR, p);
+  JACL_ROOTS_0_END();
+  return res;
 }
 /* ptr-deref / ptr-offset for a flat pointer (0x1F). Called from jacl_ptr_deref/offset. A flat
  * pointer is its own 2-slot object { addr(u64), elem-code } — unrelated to the FBUF header. */
@@ -232,11 +241,14 @@ JaclVal jacl_fptr_offset(JaclVal p, JaclVal n) {
   long addr = (long)jacl_int_val(pp[0]);
   int code = jaclrt_as_i32(pp[1]);
   long naddr = addr + (long)jaclrt_as_i32(n) * fb_esize(code);
+  JACL_ROOTS_0();
   JaclObj *q = (JaclObj *)jacl_alloc(JOBJ_NODE, 2 * 8);
   JaclVal *qq = (JaclVal *)jacl_obj_payload(q);
   qq[0] = jacl_int_result(naddr);          /* an internal header slot; see fb_ptr_at above */
   qq[1] = jaclrt_i32(code);
-  return jaclrt_from_ptr(JACL_TAG_FPTR, q);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_FPTR, q);
+  JACL_ROOTS_0_END();
+  return res;
 }
 /* The raw linear-memory address of a flat pointer or buffer — the value an extern receives
  * when a [Buf N T] / [Ptr T] decays at a C-ABI call boundary. */

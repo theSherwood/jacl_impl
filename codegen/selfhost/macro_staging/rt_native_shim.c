@@ -12,9 +12,9 @@ int  __vm_atomic_cas32(void *p, int e, int d) { int *q = p; int o = *q; if (o ==
 int  __vm_notify(void *p, int n) { (void)p; (void)n; return 0; }
 int  __vm_wait32(void *p, int e, long t) { (void)p; (void)e; (void)t; return 1; }
 long __vm_fiber_suspend(long v) { (void)v; return 0; }
-long __vm_gc_roots(long lo, long hi, long m, void *b, long c) { (void)lo;(void)hi;(void)m;(void)b;(void)c; return 0; }
 /* Inert stubs — caps/fibers/threads the codec never invokes (pulled in by the unity). */
 int  __vm_cap_resolve(const char *name, long len) { (void)name; (void)len; return -1; }
+long __vm_read(int h, void *buf, long n) { (void)h; (void)buf; (void)n; return 0; }
 long __vm_host_call(int h, int op, long a, long b, long c, long d) { (void)h;(void)op;(void)a;(void)b;(void)c;(void)d; return -1; }
 int  __vm_thread_spawn(long (*fn)(long), void *stack, long arg) { (void)fn;(void)stack;(void)arg; return -1; }
 long __vm_thread_join(int h, long *status) { (void)h; *status = 0; return 0; }

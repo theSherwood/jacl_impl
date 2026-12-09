@@ -14,15 +14,18 @@
 #define SI_ITERS 80
 
 static long sched_task(long arg) {
+  JACL_KEEP(keep, 1);
   JaclObj *keeper = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));
+  keep[0] = (JaclVal)(uintptr_t)keeper;
   long stamp = arg * 1000 + 7;
   *(long *)jacl_obj_payload(keeper) = stamp;
   for (long i = 0; i < SI_ITERS; i++) {
     JaclObj *g = (JaclObj *)jacl_alloc(JOBJ_BLOB, (uint32_t)sizeof(long));   /* garbage */
     if (g) *(long *)jacl_obj_payload(g) = i;
     if ((i % 20) == 0) jacl_gc_collect();
-    if (*(long *)jacl_obj_payload(keeper) != stamp) return -1;   /* keeper must survive */
+    if (*(long *)jacl_obj_payload(keeper) != stamp) { JACL_KEEP_END(keep); return -1; }   /* keeper must survive */
   }
+  JACL_KEEP_END(keep);
   return arg * arg;
 }
 
