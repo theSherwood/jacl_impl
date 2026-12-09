@@ -362,8 +362,18 @@ pub fn link_image(
 /// runtime once, link many programs against it), which also links in unir's C ABI. The runtime's
 /// capability imports (`write`, …) stay in the linked module's manifest, and the host binds them
 /// at `instantiate_with_imports` time.
+fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Translated {
+    temen_llvm::Translated {
+        module: t.module.clone(),
+        entry_sp: t.entry_sp,
+        exports: t.exports.clone(),
+        data_symbols: t.data_symbols.clone(),
+    }
+}
+
 pub fn translate_runtime() -> temen_llvm::Translated {
-    translate_runtime_with(&[])
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| translate_runtime_with(&[])))
 }
 
 /// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: the build
@@ -393,9 +403,12 @@ fn translate_unir_c(src: &str, defines: &[&str]) -> temen_llvm::Translated {
 /// `read`/`write` cross the boundary (the recognized Stream caps). See
 /// `docs/TEMEN_MACRO_STAGING_PLAN.md` "final link".
 pub fn translate_runtime_staging() -> temen_llvm::Translated {
-    let unity = format!("{RUNTIME_DIR}/../codegen/selfhost/macro_staging/jaclrt_staging.c");
-    let bc = compile_driver(&unity);
-    temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate staging runtime")
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| {
+        let unity = format!("{RUNTIME_DIR}/../codegen/selfhost/macro_staging/jaclrt_staging.c");
+        let bc = compile_driver(&unity);
+        temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate staging runtime")
+    }))
 }
 
 /// Translate the test-only native `extern` catalog (`extern_catalog.c`) as its own
@@ -405,8 +418,11 @@ pub fn translate_runtime_staging() -> temen_llvm::Translated {
 /// linear-memory addresses and dereferences them with C semantics — the fidelity
 /// point of the flat-buffer decay path (see docs/TEMEN_BUFFERS.md).
 pub fn translate_catalog() -> temen_llvm::Translated {
-    let bc = compile_driver(&format!("{}/extern_catalog.c", env!("CARGO_MANIFEST_DIR")));
-    temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate extern catalog")
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| {
+        let bc = compile_driver(&format!("{}/extern_catalog.c", env!("CARGO_MANIFEST_DIR")));
+        temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate extern catalog")
+    }))
 }
 
 /// Translate the runtime with a custom `JACL_HEAP_BYTES` (a small heap makes the
