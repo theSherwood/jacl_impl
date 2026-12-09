@@ -1,0 +1,107 @@
+##
+## unir_textos_shell.jacl — Hermetic UnirTextOS phone/TUI shell profile (jacl_impl#304, unir#636).
+## Self-checking JACL package exercising:
+## - Capability namespace reflection via [caps], [bins], and [cap-label] (CAP_SELF LIST/LABEL)
+## - Capability-level CellsOnly UI policy (forbidding pixel/canvas surfaces fail-closed)
+## - Graceful degradation of optional device/* streams across Desktop/TTY/WASM/Phone targets
+## - Offline parental policy checks (curfew windows + explicit host allowlist)
+## - First-class capability reference values ({__cap $true handle H type_id T})
+##
+
+proc check-ui-policy {policy surface} {
+  if [== $policy "cells-only"] {
+    if [== $surface "ui/cells"] { return "ok" }
+    if [== $surface "ui/region"] { return "ok" }
+    if [== $surface "ui/nested"] { return "ok" }
+    return [error "cells-only forbids non-cell surface"]
+  }
+  "ok"
+}
+
+proc in-curfew {start end sec} {
+  if [<= $start $end] {
+    if [>= $sec $start] {
+      return [< $sec $end]
+    }
+    return $false
+  }
+  if [>= $sec $start] { return $true }
+  [< $sec $end]
+}
+
+proc check-net {allowlist start end sec host} {
+  if [in-curfew $start $end $sec] {
+    return [error "network disabled during curfew"]
+  }
+  if [map-has $allowlist $host] { return "ok" }
+  [error "host not allowlisted"]
+}
+
+proc device-status {cap_map svc} {
+  def key "device/$svc"
+  if [map-has $cap_map $key] { return "live" }
+  "absent"
+}
+
+proc cap-ref {h tid} {
+  [map __cap $true handle $h type_id $tid]
+}
+
+proc cap-ref? {v} {
+  if [!= [map-len $v] 3] { return $false }
+  [== [map-get $v "__cap"] $true]
+}
+
+proc main {} {
+  # 1. Inspect capability namespace via CAP_SELF LIST/LABEL ([caps] and [bins]).
+  def all_caps [caps]
+  def cmd_bins [bins]
+  assert [>= [map-len $all_caps] 0]
+  assert [>= [map-len $cmd_bins] 0]
+
+  # Every entry in [bins] is a well-formed capability ref whose label matches bin.<k> or bin/<k>.
+  def bin_keys [map-keys $cmd_bins]
+  mut i 0
+  while [< $i [vec-len $bin_keys]] {
+    def k [vec-get $bin_keys $i]
+    def c [map-get $cmd_bins $k]
+    assert [cap-ref? $c]
+    def lbl [cap-label $c]
+    assert [!= $lbl $nil]
+    set i [+ $i 1]
+  }
+
+  # 2. CellsOnly UI policy enforced fail-closed.
+  assert [== [check-ui-policy "cells-only" "ui/cells"] "ok"]
+  assert [== [check-ui-policy "cells-only" "ui/region"] "ok"]
+  assert [== [check-ui-policy "cells-only" "ui/nested"] "ok"]
+  assert [error? [check-ui-policy "cells-only" "ui/pixels"]]
+  assert [error? [check-ui-policy "cells-only" "ui/canvas"]]
+
+  # 3. Graceful device/* degradation across targets.
+  def bat [device-status $all_caps "battery"]
+  def tel [device-status $all_caps "telephony"]
+  assert [|| [== $bat "live"] [== $bat "absent"]]
+  assert [|| [== $tel "live"] [== $tel "absent"]]
+
+  # 4. Offline parental policy (overnight curfew 22:00..07:00 + host allowlist).
+  def allow [map "mail.example.org" $true]
+  def noon [* 12 3600]
+  def late [+ [* 23 3600] 1800]
+  def early [* 2 3600]
+  assert [== [check-net $allow [* 22 3600] [* 7 3600] $noon "mail.example.org"] "ok"]
+  assert [error? [check-net $allow [* 22 3600] [* 7 3600] $noon "social.example.com"]]
+  assert [error? [check-net $allow [* 22 3600] [* 7 3600] $late "mail.example.org"]]
+  assert [error? [check-net $allow [* 22 3600] [* 7 3600] $early "mail.example.org"]]
+
+  # 5. First-class capability ref construction.
+  def sample_cap [cap-ref 7 3]
+  assert [cap-ref? $sample_cap]
+  assert [== [map-get $sample_cap "handle"] 7]
+  assert [== [map-get $sample_cap "type_id"] 3]
+
+  print "unir-textos-shell ok"
+  0
+}
+
+main

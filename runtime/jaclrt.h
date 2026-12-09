@@ -406,6 +406,10 @@ JaclVal jacl_service_event(JaclVal s, JaclVal wait); /* [service-event S WAIT]: 
 JaclVal jacl_service_send(JaclVal s, JaclVal msg);  /* [service-send S [map NAME V]]: V on entry NAME */
 /* The transcript (transcript_unir.c): a shell's blocks, written by unir's writer. */
 JaclVal jacl_service_schema(JaclVal s, JaclVal name); /* [service-schema S NAME]: S's entry NAME alone, as a schema */
+/* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304). */
+JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
+JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */
+JaclVal jacl_cap_label(JaclVal cap);                  /* [cap-label C]: registered label of capability C, or nil */
 JaclVal jacl_home(JaclVal name, JaclVal n);       /* [home NAME N]: a replica's home, the session granted as NAME */
 JaclVal jacl_home_limits(JaclVal h);              /* [home-limits H]: [vec REQUESTS WINDOW REPLIES] */
 JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF LEN]: a held sync's frame sent */

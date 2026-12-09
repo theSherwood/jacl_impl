@@ -31,9 +31,12 @@
 #define JACL_STAGE_FUEL (1ull << 40)
 /* How much of a failed stage's stderr its error value carries: the end of it. */
 #define JACL_STAGE_ERR_TAIL 512u
-/* How long a pipeline's reader waits on its output before it pumps the stages' stderr and looks
- * at its job's requests again (pipe_read): nothing yet waits on several edges at once. */
-#define JACL_STAGE_POLL_NS 1000000
+/* Adaptive wait bounds when a pipeline's output ring has no frame ready yet (#270, #304):
+ * fast-path reads non-blockingly (0 ns), then parks on the ring futex (waking immediately on
+ * any frame) with bounded slices so cancel/suspend and stderr draining stay responsive without
+ * a fixed 1 ms polling loop. */
+#define JACL_STAGE_WAIT_MIN_NS 250000L
+#define JACL_STAGE_WAIT_MAX_NS 16000000L
 /* A stage's spawn payload, its arguments and environment as one value (docs/CTX_ENV.md): at most
  * the args area (unir.h, unir_spawn). */
 #define JACL_STAGE_ARGS 16208u
@@ -452,6 +455,8 @@ static void pipe_finish(JaclPipe *p) {
   if (p->outc) unir_consumer_free(p->outc);
   p->outc = 0;
   p->done = 1;
+  /* Wake any fiber parked on the vat's single Post notification (#270). */
+  vat_stir();
 }
 
 /* A finished pipeline's failure (pipefail: the first stage that failed, as its own error value,
@@ -488,6 +493,7 @@ static void pipe_cancel(JaclPipe *p) {
 
 static int64_t pipe_read(JaclChan *c, JaclVal *err) {
   JaclPipe *p = pipe_of(c);
+  long wait_ns = 0;
   for (;;) {
     /* Job control for the task reading this pipeline acts on its edges (decision 50). Suspend
      * withholds credit, so the stages stall by backpressure, and holds the task; resume grants
@@ -500,12 +506,17 @@ static int64_t pipe_read(JaclChan *c, JaclVal *err) {
       unir_consumer_suspend(p->outc);
       jacl_ctl_point();
       unir_consumer_resume(p->outc);
+      wait_ns = 0;
       continue;
     }
-    int64_t s = p->done ? UNIR_EENDED : chan_unir_next(c, p->outc, JACL_STAGE_POLL_NS);
+    int64_t s = p->done ? UNIR_EENDED : chan_unir_next(c, p->outc, wait_ns);
     if (!p->done) pipe_pump(p, 0);
     if (s >= 0) return s;
-    if (s == UNIR_ESTALLED) continue;
+    if (s == UNIR_ESTALLED) {
+      wait_ns = wait_ns == 0 ? JACL_STAGE_WAIT_MIN_NS
+              : wait_ns < JACL_STAGE_WAIT_MAX_NS ? wait_ns * 2 : JACL_STAGE_WAIT_MAX_NS;
+      continue;
+    }
     if (!p->done) {
       uint32_t e = s == UNIR_EENDED ? unir_consumer_ended(p->outc) : 3 | (9u << 2);
       if ((e & 3) == 3) p->cause = (int32_t)((e >> 2) & 0xF);
@@ -551,7 +562,13 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     if (nl >= JACL_STAGE_NAME) return pipe_err("program name too long: ", name, JACL_NIL);
     jacl_str_bytes(name, nb + 4, JACL_STAGE_NAME);
     if (vat) vat_take();
+    nb[3] = '.';
     module[i] = vat ? unir_endowed(vat, nb, 4 + nl) : UNIR_ENOCAP;
+    if (vat && module[i] < 0) {
+      nb[3] = '/';
+      module[i] = unir_endowed(vat, nb, 4 + nl);
+      nb[3] = '.';
+    }
     if (vat) vat_give();
     if (module[i] < 0) {
       if (n == 1) return jacl_exec_capture(argv);

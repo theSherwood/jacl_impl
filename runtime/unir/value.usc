@@ -7,6 +7,7 @@
 // since a sum cannot hold itself inline.
 
 struct Entry { key: Value, value: Value }
+struct CapRef { handle: u32, type_id: u32 }
 
 sum Value: u8 {
   Nil,
@@ -22,6 +23,7 @@ sum Value: u8 {
   Vec(list<Value>),
   Map(list<Entry>),
   Error(list<Value>),
+  Cap(CapRef),
 }
 
 connection Values { values: Value }

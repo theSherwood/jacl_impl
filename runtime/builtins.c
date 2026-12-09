@@ -1731,3 +1731,75 @@ JaclVal jacl_to_string(JaclVal v) {
   repr_val(&rb, v, 1);
   return jacl_str_new(buf, rb.n);
 }
+
+/* ----- Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) ----- */
+extern int __vm_cap_list(void *buf, long cap);
+extern int __vm_cap_label(int handle, char *buf, long cap);
+
+static JaclVal jacl_caps_collect(int bins_only) {
+  uint8_t buf[8192];
+  int total = __vm_cap_list(buf, (long)sizeof buf);
+  if (total <= 0) return jacl_map_empty();
+  uint32_t limit = (uint32_t)total;
+  if (limit > (uint32_t)sizeof buf) limit = (uint32_t)sizeof buf;
+
+  JACL_KEEP(keep, 4);
+  keep[0] = jacl_map_empty();
+  uint32_t off = 0;
+  while (off + 12u <= limit) {
+    int32_t handle = 0;
+    uint32_t type_id = 0, name_len = 0;
+    memcpy(&handle, buf + off, 4);
+    memcpy(&type_id, buf + off + 4, 4);
+    memcpy(&name_len, buf + off + 8, 4);
+    off += 12u;
+    if (name_len > limit - off) break;
+    const char *name = (const char *)(buf + off);
+    off += name_len;
+
+    const char *key = name;
+    uint32_t klen = name_len;
+    if (bins_only) {
+      if (name_len <= 4u) continue;
+      if (!(name[0] == 'b' && name[1] == 'i' && name[2] == 'n' && (name[3] == '.' || name[3] == '/')))
+        continue;
+      key = name + 4;
+      klen = name_len - 4u;
+    }
+
+    keep[1] = jacl_map_empty();
+    keep[2] = jacl_str_new("__cap", 5);
+    keep[1] = jacl_map_set(keep[1], keep[2], JACL_TRUE);
+    keep[2] = jacl_str_new("handle", 6);
+    keep[3] = jacl_int_result((int64_t)handle);
+    keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+    keep[2] = jacl_str_new("type_id", 7);
+    keep[3] = jacl_int_result((int64_t)type_id);
+    keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+
+    keep[2] = jacl_str_new(key, klen);
+    keep[0] = jacl_map_set(keep[0], keep[2], keep[1]);
+  }
+  JACL_KEEP_RETURN(keep, keep[0]);
+}
+
+JaclVal jacl_caps(void) { return jacl_caps_collect(0); }
+JaclVal jacl_bins(void) { return jacl_caps_collect(1); }
+
+JaclVal jacl_cap_label(JaclVal cap) {
+  int32_t handle = -1;
+  if (jaclrt_is_i32(cap)) {
+    handle = jaclrt_as_i32(cap);
+  } else if (jaclrt_type_index(cap) == 0x07 && !jaclrt_is_error(cap)) {
+    JaclVal hv = jacl_map_get(cap, jacl_str_new("handle", 6));
+    if (jaclrt_is_i32(hv)) handle = jaclrt_as_i32(hv);
+    else if (jaclrt_type_index(hv) == 0x0E) handle = (int32_t)jacl_wide_bits(hv);
+  }
+  if (handle < 0) return JACL_NIL;
+  char buf[256];
+  int n = __vm_cap_label((int)handle, buf, (long)sizeof buf);
+  if (n <= 0) return JACL_NIL;
+  if ((uint32_t)n > (uint32_t)sizeof buf) n = (int)sizeof buf;
+  return jacl_str_new(buf, (uint32_t)n);
+}
+

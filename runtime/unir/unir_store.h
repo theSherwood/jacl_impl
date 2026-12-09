@@ -42,6 +42,8 @@ void unir_host_free(void *ptr, uint64_t size, uint64_t align);
 #define UNIR_EMALFORMED (-11)   /* not a canonical message of that type */
 #define UNIR_EMISMATCH (-12)    /* a value that does not fit the type it is sent as */
 #define UNIR_ELOST (-13)        /* a job's region was lost with its compositor: it was killed */
+#define UNIR_ENOMEM (-14)       /* caller-owned arena has insufficient remaining capacity */
+#define UNIR_ECONFLICT (-15)    /* optimistic transaction conflict; staged edits preserved */
 
 /* Catalog entries: what a frame is. Requests are entry 0; a sync takes the rest from its home
  * (`unir_sync_took`), and `unir_store_owed` gives changes and fed parts. */
@@ -364,6 +366,101 @@ int64_t unir_schema_verify(const unir_schema *s, uint32_t entry, const uint8_t *
 int64_t unir_schema_encode(const unir_schema *s, uint32_t entry, const void *head,
                            uint64_t head_len, const unir_piece *pieces, uint64_t n,
                            uint8_t *out, uint64_t cap);
+
+/* ---- Strided batch & caller-owned output arena C99 ABI (#634) ----
+ * Every batch call takes one zero-defaulted parameter struct (`{0}` in C99), supports byte strides
+ * per argument (`0` broadcasts a single scalar across all `tasks` for zero-repack AoS/SoA), and
+ * writes variable-length outputs (row bytes, Arrow-style u32 offset tapes, validity bitmaps) into
+ * the caller's `unir_arena_t`, returning UNIR_ENOMEM without mutating `arena->len` on overflow. */
+typedef struct unir_arena_t {
+  uint8_t *base;
+  uint64_t cap;
+  uint64_t len;
+} unir_arena_t;
+
+typedef struct unir_batch_read_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  uint64_t tasks;
+  const char *const *refs;
+  uint64_t refs_stride;
+  const uint32_t *pins;
+  uint64_t pins_stride;
+  const uint8_t *const *keys;
+  uint64_t keys_stride;
+  const uint32_t *key_lens;
+  uint64_t key_lens_stride;
+  uint32_t **out_offsets;
+  uint8_t **out_found;
+  uint8_t **out_values;
+  uint64_t *out_values_len;
+} unir_batch_read_t;
+
+typedef struct unir_batch_write_t {
+  unir_store *store;
+  const char *ref_name;
+  const uint8_t *schema_id;
+  uint32_t row_width;
+  uint32_t pin;
+  uint64_t tasks;
+  const uint8_t *const *rows;
+  uint64_t rows_stride;
+  const uint32_t *row_lens;
+  uint64_t row_lens_stride;
+  uint8_t watch_none;
+  uint8_t ack_durable;
+  uint64_t *out_version_source;
+  uint64_t *out_version_counter;
+} unir_batch_write_t;
+
+typedef struct unir_batch_scan_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  uint32_t pin;
+  const uint8_t *start_key;
+  uint32_t start_key_len;
+  uint32_t count;
+  uint32_t *out_count;
+  uint8_t *out_more;
+  uint32_t **out_offsets;
+  uint8_t **out_values;
+  uint8_t **out_next_key;
+  uint32_t *out_next_key_len;
+} unir_batch_scan_t;
+
+typedef struct unir_batch_sample_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  uint32_t pin;
+  uint32_t k;
+  uint64_t seed;
+  uint32_t *out_count;
+  uint64_t **out_indices;
+  uint32_t **out_offsets;
+  uint8_t **out_values;
+} unir_batch_sample_t;
+
+typedef struct unir_batch_gather_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  uint32_t pin;
+  uint64_t start;
+  uint32_t count;
+  uint32_t col_offset;
+  uint32_t col_width;
+  uint32_t *out_count;
+  uint8_t **out_values;
+  uint64_t **out_validity;
+} unir_batch_gather_t;
+
+int32_t unir_batch_read(const unir_batch_read_t *req);
+int32_t unir_batch_write(const unir_batch_write_t *req);
+int32_t unir_batch_scan(const unir_batch_scan_t *req);
+int32_t unir_batch_sample(const unir_batch_sample_t *req);
+int32_t unir_batch_gather(const unir_batch_gather_t *req);
 
 #ifdef __cplusplus
 }
