@@ -2882,7 +2882,10 @@ fn an_edit_means_the_line_its_user_saw() {
         // Machine 1 shows "new a b c" on the way, so it waits for machine 0's final view.
         vec![Await("3  c"), Line(":i 1 new"), Hold("--\n1  new\n2  a\n3  b\n"), Line(":q")],
     ];
-    let backend = temen_run::Backend::Bytecode;
+    // `Key::Hold` intentionally blocks the editor's `stdin_source` thread so the editor holds its
+    // view while the store and link vats replicate on their own threads; cooperative single-threaded
+    // `Backend::Bytecode` would stall the whole machine during a blocking `stdin_source`.
+    let backend = temen_run::Backend::Jit;
     let (outs, shown) = ed_session(backend, None, scripts);
     for out in &outs {
         check_machine(backend, out);

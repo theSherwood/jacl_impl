@@ -455,10 +455,10 @@ static void out_arglist(Out *o, const IrVal *args, int n) {
 static void out_typelist(Out *o, const IrType *ts, int n) {
   for (int i = 0; i < n; i++) out_fmt(o, "%s%s", i ? ", " : "", type_name(ts[i]));
 }
-/* ` offset=N align=N` (each omitted when zero) — matches temen-text's memarg. */
+/* ` offset=N` (omitted when zero) — matches temen-text's memarg. */
 static void out_memarg(Out *o, uint64_t offset, uint8_t align) {
+  (void)align;
   if (offset != 0) out_fmt(o, " offset=%llu", (unsigned long long)offset);
-  if (align != 0) out_fmt(o, " align=%u", (unsigned)align);
 }
 
 static void out_inst(Out *o, const Inst *in) {

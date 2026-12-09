@@ -176,6 +176,11 @@ impl Keys {
     }
 }
 
+fn code_cache() -> temen_run::JitCodeCache {
+    static CACHE: std::sync::OnceLock<temen_run::JitCodeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(temen_run::JitCodeCache::default).clone()
+}
+
 /// Two machines' keys, made by the store unit `vat` in its `pair` mode on `backend`: fresh keys,
 /// each machine delegating its store to the other until one of them rotates its key.
 pub fn pair(vat: &temen_ir::Module, backend: Backend) -> Result<[Keys; 2], String> {
@@ -183,6 +188,7 @@ pub fn pair(vat: &temen_ir::Module, backend: Backend) -> Result<[Keys; 2], Strin
     let config = RunConfig {
         memory_size_log2: vat.memory.map(|m| m.size_log2 + 8),
         stdin: b"pair".to_vec(),
+        jit_code: Some(code_cache()),
         ..Default::default()
     };
     let caps = vec![("entropy", entropy())];
@@ -295,6 +301,7 @@ pub fn run(
     let mut config = RunConfig {
         memory_size_log2: Some(vat_log2),
         stdin: format!("peer {} {log2}", link.role).into_bytes(),
+        jit_code: Some(code_cache()),
         ..Default::default()
     };
     setup(&mut config);
