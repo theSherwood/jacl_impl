@@ -140,9 +140,35 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
       jv_put_le(e, at, jv_Value_Vec, 1);
       jv_list(e, v, jacl_vec_count(v), u, depth + 2);
       return;
-    case 0x07: {                                                        /* map */
-      jv_put_le(e, at, jv_Value_Map, 1);
+    case 0x07: {                                                        /* map (or capability ref) */
       uint32_t n = jaclrt_as_ptr(v) ? jacl_map_count(v) : 0;
+      if (n == 3) {
+        JaclVal is_cap = jacl_map_get(v, jacl_str_new("__cap", 5));
+        if (jaclrt_is_bool(is_cap) && jaclrt_as_bool(is_cap)) {
+          JaclVal hv = jacl_map_get(v, jacl_str_new("handle", 6));
+          JaclVal tv = jacl_map_get(v, jacl_str_new("type_id", 7));
+          uint32_t h = 0, tid = 0;
+          int ok_h = jaclrt_is_i32(hv) && jaclrt_as_i32(hv) >= 0;
+          if (ok_h) h = (uint32_t)jaclrt_as_i32(hv);
+          else if (jaclrt_type_index(hv) == 0x0E) {
+            int64_t x = jacl_wide_bits(hv);
+            if (x >= 0 && x <= 0xFFFFFFFFll) { h = (uint32_t)x; ok_h = 1; }
+          }
+          int ok_t = jaclrt_is_i32(tv) && jaclrt_as_i32(tv) >= 0;
+          if (ok_t) tid = (uint32_t)jaclrt_as_i32(tv);
+          else if (jaclrt_type_index(tv) == 0x0E) {
+            int64_t x = jacl_wide_bits(tv);
+            if (x >= 0 && x <= 0xFFFFFFFFll) { tid = (uint32_t)x; ok_t = 1; }
+          }
+          if (ok_h && ok_t) {
+            jv_put_le(e, at, jv_Value_Cap, 1);
+            jv_put_le(e, u, h, 4);
+            jv_put_le(e, u + 4, tid, 4);
+            return;
+          }
+        }
+      }
+      jv_put_le(e, at, jv_Value_Map, 1);
       uint64_t off = jv_segment(e, u, (uint64_t)n * JV_ENTRY, n);
       if (!n) return;
       jmap_iter it = jmap_iter_init((jmap_node *)jaclrt_as_ptr(v));
@@ -249,6 +275,21 @@ static JaclVal jv_get(const uint8_t *f, uint64_t at) {
        * JACL wrote, and reads as one saying so. */
       if (jv_le(u + 4, 4) != 1) return jv_err("value: an error must carry one payload", JACL_NIL);
       return jacl_error_new(jv_get(f, jv_le(u, 4)));
+    }
+    case jv_Value_Cap: {
+      uint32_t h = (uint32_t)jv_le(u, 4);
+      uint32_t tid = (uint32_t)jv_le(u + 4, 4);
+      JACL_KEEP(keep, 3);
+      keep[0] = jacl_map_empty();
+      keep[1] = jacl_str_new("__cap", 5);
+      keep[0] = jacl_map_set(keep[0], keep[1], JACL_TRUE);
+      keep[1] = jacl_str_new("handle", 6);
+      keep[2] = jacl_int_result((int64_t)h);
+      keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
+      keep[1] = jacl_str_new("type_id", 7);
+      keep[2] = jacl_int_result((int64_t)tid);
+      keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
+      JACL_KEEP_RETURN(keep, keep[0]);
     }
   }
   return jv_err("value: unknown variant", JACL_NIL);   /* unreachable once verified */

@@ -38,6 +38,9 @@ pub mod pane;
 /// The JACL shell's REPL: the runtime with the compiler linked in (jacl_impl#204).
 pub mod repl;
 
+/// Stage 4 compile-once PIC shared library cache (`jacl_impl#304`, `temen#3192`).
+pub mod pic;
+
 const RUNTIME_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
 /// Wraps a synchronous host capability closure as a native [`HostCap`].

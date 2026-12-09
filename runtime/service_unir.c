@@ -20,7 +20,7 @@
  * A session is one request at a time from one fiber. Services a program leaves open close when
  * it exits (jacl_services_close, from jacl_stage_finish and the root's exit). */
 
-#define JACL_SERVICES 8u
+#define JACL_SERVICES 64u
 #define JACL_SERVICE_FRAMES 8u      /* the service's edges' geometry: unir's store vat's */
 #define JACL_SERVICE_SLOT 4096u
 

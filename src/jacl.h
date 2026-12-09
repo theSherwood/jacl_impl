@@ -760,6 +760,9 @@ typedef enum {
   /* A full-screen job's region, and the shell's job that draws its own (jacl_impl#295) */
   HEAD_REGION, HEAD_REGION_PRESENT, HEAD_REGION_NEXT, HEAD_REGION_CLOSE, HEAD_FULL_SCREEN,
 
+  /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) */
+  HEAD_CAPS, HEAD_BINS, HEAD_CAP_LABEL,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 

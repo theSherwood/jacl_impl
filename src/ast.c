@@ -183,6 +183,9 @@ typedef enum {
   /* A full-screen job's region, and the shell's job that draws its own (jacl_impl#295) */
   HEAD_REGION, HEAD_REGION_PRESENT, HEAD_REGION_NEXT, HEAD_REGION_CLOSE, HEAD_FULL_SCREEN,
 
+  /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) */
+  HEAD_CAPS, HEAD_BINS, HEAD_CAP_LABEL,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -246,6 +249,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "args", 4) == 0) return HEAD_ARGS;
       if (memcmp(s, "emit", 4) == 0) return HEAD_EMIT;
       if (memcmp(s, "home", 4) == 0) return HEAD_HOME;
+      if (memcmp(s, "caps", 4) == 0) return HEAD_CAPS;
+      if (memcmp(s, "bins", 4) == 0) return HEAD_BINS;
       return HEAD_NONE;
     case 5:
       if (memcmp(s, "while", 5) == 0) return HEAD_WHILE;
@@ -345,6 +350,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "read-line", 9) == 0) return HEAD_READ_LINE;
       if (memcmp(s, "file-info", 9) == 0) return HEAD_FILE_INFO;
       if (memcmp(s, "home-next", 9) == 0) return HEAD_HOME_NEXT;
+      if (memcmp(s, "cap-label", 9) == 0) return HEAD_CAP_LABEL;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
