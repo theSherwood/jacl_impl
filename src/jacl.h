@@ -763,6 +763,9 @@ typedef enum {
   /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) */
   HEAD_CAPS, HEAD_BINS, HEAD_CAP_LABEL,
 
+  /* Host-embedded JACL engine builtins (runtime/embedcap.c; jacl_impl#309) */
+  HEAD_EMBED_REQ, HEAD_EMBED_REPLY, HEAD_HOST_CALL,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 

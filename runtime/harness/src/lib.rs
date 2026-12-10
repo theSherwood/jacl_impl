@@ -41,6 +41,9 @@ pub mod repl;
 /// Stage 4 compile-once PIC shared library cache (`jacl_impl#304`, `temen#3192`).
 pub mod pic;
 
+/// Host-embedded JACL engine API (`include/jacl_embed.h`, `jacl_impl#309`).
+pub mod embed;
+
 const RUNTIME_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
 /// Wraps a synchronous host capability closure as a native [`HostCap`].
@@ -371,6 +374,8 @@ pub fn program_uses_unir(program: &temen_ir::Module) -> bool {
         "jacl_unir_",
         "jacl_exec",
         "jacl_stage_",
+        "jacl_embed_",
+        "jacl_host_call",
         "unir_",
     ];
     program.imports.iter().any(|imp| {

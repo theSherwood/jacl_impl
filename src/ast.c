@@ -186,6 +186,9 @@ typedef enum {
   /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) */
   HEAD_CAPS, HEAD_BINS, HEAD_CAP_LABEL,
 
+  /* Host-embedded JACL engine builtins (runtime/embedcap.c; jacl_impl#309) */
+  HEAD_EMBED_REQ, HEAD_EMBED_REPLY, HEAD_HOST_CALL,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -351,6 +354,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "file-info", 9) == 0) return HEAD_FILE_INFO;
       if (memcmp(s, "home-next", 9) == 0) return HEAD_HOME_NEXT;
       if (memcmp(s, "cap-label", 9) == 0) return HEAD_CAP_LABEL;
+      if (memcmp(s, "embed-req", 9) == 0) return HEAD_EMBED_REQ;
+      if (memcmp(s, "host-call", 9) == 0) return HEAD_HOST_CALL;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -378,6 +383,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "home-limits", 11) == 0) return HEAD_HOME_LIMITS;
       if (memcmp(s, "region-next", 11) == 0) return HEAD_REGION_NEXT;
       if (memcmp(s, "full-screen", 11) == 0) return HEAD_FULL_SCREEN;
+      if (memcmp(s, "embed-reply", 11) == 0) return HEAD_EMBED_REPLY;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
