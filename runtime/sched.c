@@ -444,6 +444,7 @@ static int resume_job(JaclObj *j, long *out) {
  * fiber, or park on an awaited job. Split out of worker_loop so the blocked-fiber re-poll sweep
  * shares the exact same handling. Wakes the pool if it produced newly-ready work. */
 static void finish_job_outcome(JaclObj *job, int oc, long out) {
+  JACL_ROOTS_1(out);
   slock();
   if (oc == 2) {
     /* a concurrent claim already owns this job's fiber — nothing to do here */
@@ -476,6 +477,7 @@ static void finish_job_outcome(JaclObj *job, int oc, long out) {
     }
   }
   sunlock();
+  JACL_ROOTS_END();
   pool_wake();                                   /* newly-ready jobs / shutdown */
 }
 
@@ -547,6 +549,7 @@ static void worker_loop(int is_main) {
     JaclObj *job = rq_pop(self);
     int taken = 0;
     while (job && job_ctl_take(job)) { taken = 1; job = rq_pop(self); }
+    jacl_running_job[self] = job;                 /* root before unlock (closes pop→resume window) */
     sunlock();
     if (taken) pool_wake();                       /* a cancelled job's waiters are ready */
     if (!job) {
@@ -569,7 +572,6 @@ static void worker_loop(int is_main) {
       idle_wait(-1, ev);
       continue;
     }
-    jacl_running_job[self] = job;                 /* root it before resume (closes the pop→resume window) */
     long out;
     int oc = resume_job(job, &out);               /* 0=returned, 1=await, 2=skip, 3=VM-wait-parked */
     if (oc == 3) {                                /* sleep etc.: defer to the blocked-fiber list */
@@ -747,10 +749,14 @@ JaclVal jacl_sched_run_main(JaclVal fnref) {
 
 /* ---- spawn / await (multi-threaded, on the pool) ---- */
 JaclVal jacl_spawn(JaclVal closure) {
+  JACL_KEEP(keep, 2);
+  keep[0] = closure;
   pool_ensure();                                   /* first concurrent construct starts the pool */
   JaclObj *j = make_job((long)(uintptr_t)(uint64_t)jacl_closure_fn(closure), (long)closure, 0, next_owner());
+  JaclVal fut = jaclrt_from_ptr(JACL_TAG_STREAM, j);
+  keep[1] = fut;
   slock(); rq_push(j); sunlock(); pool_wake();
-  return jaclrt_from_ptr(JACL_TAG_STREAM, j);
+  JACL_KEEP_RETURN(keep, fut);
 }
 
 JaclVal jacl_await(JaclVal future) {
@@ -838,18 +844,24 @@ void jacl_task_end(JaclVal v) {
   int self = jacl_sched_self();
   if (!__vm_atomic_load32(&jacl_gc_in_task[self]) || !jacl_running_job[self]) return;
   JaclObj *j = jacl_running_job[self];
+  JACL_ROOTS_1(v);
   slock();
   job_set(j, 28, (long)v);
   __vm_atomic_store32(&jp(j)[24], __vm_atomic_load32(&jp(j)[24]) | JACL_CTL_CANCEL | JOB_ENDS);
   sunlock();
+  JACL_ROOTS_END();
   (void)__vm_fiber_suspend(JACL_SCHED_CTL);
 }
 
 /* Sets request `bit` on a live job, and acts at once where the job is not running. Returns
  * whether it was delivered: false for a finished job, the program's own, or a non-Future. */
 static JaclVal job_request(JaclVal fut, int bit) {
+  JACL_ROOTS_1(fut);
   JaclObj *j = job_of(fut);
-  if (!j) return jaclrt_set_error(jacl_str_new("not a future", 12));
+  if (!j) {
+    JACL_ROOTS_END();
+    return jaclrt_set_error(jacl_str_new("not a future", 12));
+  }
   if (bit == JACL_CTL_CANCEL && jaclrt_is_nil(jacl_cancelled_err))
     jacl_cancelled_err = jacl_error_new(jacl_str_new("cancelled", 9));   /* before the lock: allocates */
   slock();
@@ -888,6 +900,7 @@ static JaclVal job_request(JaclVal fut, int bit) {
 #endif
     stdin_bell_ring();
   }
+  JACL_ROOTS_END();
   pool_wake();
   return jaclrt_bool(live);
 }
