@@ -17,3 +17,4 @@
 #include "interpcap.c"
 #include "io.c"
 #include "chan.c"     /* after flatbuf.c: builds [Buf n u8] results */
+#include "embedcap.c" /* after chan.c: shares value.c canonical value.usc codec (#309) */

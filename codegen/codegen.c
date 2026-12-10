@@ -5877,6 +5877,9 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_DONE_Q,     "jacl_done",       1},
       {HEAD_CLOCK,      "jacl_clock",      0},
       {HEAD_ENTROPY,    "jacl_entropy",    0},
+      {HEAD_EMBED_REQ,  "jacl_embed_req",  0},
+      {HEAD_EMBED_REPLY,"jacl_embed_reply",1},
+      {HEAD_HOST_CALL,  "jacl_host_call",  2},
     };
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&
