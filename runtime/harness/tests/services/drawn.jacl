@@ -16,10 +16,10 @@ proc ask {s, req, kind} {
 }
 
 proc main {} {
-  ## The region and the store session share the job's notification, `region.n` (decision #374.3).
-  def r [region "region" "region.n"]
+  ## The region and the store session share the job's notification, `n` (unir decisions #374.3, #505.2).
+  def r [region "region" "n"]
   assert [not [error? $r]]
-  def s [service "store" "region.n"]
+  def s [service "store" "n"]
   assert [not [error? $s]]
   ## A job is no stage: its arguments are the bytes `full-screen` was given, one string (#303).
   def a [args]

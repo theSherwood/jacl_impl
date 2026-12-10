@@ -297,10 +297,9 @@ pub fn run(
 ) -> String {
     let inst = temen_run::instantiate(images.vat.clone()).expect("instantiate the store vat");
     let vat_log2 = images.vat.memory.map(|m| m.size_log2).expect("a window") + 8;
-    let log2 = images.editor_log2;
     let mut config = RunConfig {
         memory_size_log2: Some(vat_log2),
-        stdin: format!("peer {} {log2}", link.role).into_bytes(),
+        stdin: format!("peer {}", link.role).into_bytes(),
         jit_code: Some(code_cache()),
         ..Default::default()
     };

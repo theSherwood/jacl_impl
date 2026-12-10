@@ -72,12 +72,11 @@ int64_t unir_entropy_fill(int64_t entropy, void *buf, uint64_t len);
 int64_t unir_region_create(unir_vat *vat, uint64_t len);
 
 /* Spawns a child running `module` (a module capability whose export 0 is a child entry) in
- * a window of its own, 2^size_log2 bytes (the module's declared memory, paid from the vat's
- * Budget). It starts with `args` (at most 16,208 bytes; see unir_vat_args), exactly
- * `grants`, and `fuel`. Returns the child's capability. */
-int64_t unir_spawn(unir_vat *vat, int64_t module, uint32_t size_log2, const uint8_t *args,
-                   uint64_t args_len, const unir_grant *grants, uint32_t grants_n,
-                   uint64_t fuel);
+ * its declared window (paid from the vat's Budget, decision #505.1). It starts with `args` (at
+ * most 16,208 bytes; see unir_vat_args), exactly `grants`, and `fuel`. Returns the child's
+ * capability. */
+int64_t unir_spawn(unir_vat *vat, int64_t module, const uint8_t *args, uint64_t args_len,
+                   const unir_grant *grants, uint32_t grants_n, uint64_t fuel);
 
 /* Waits for a child and returns its status; a negative status reads as an error code. A child
  * that ran out of fuel, trapped or was killed joins as UNIR_ESUBSTRATE. */
@@ -159,6 +158,9 @@ void unir_agreement_free(unir_agreement *a);
 unir_agreement *unir_consumer_adopt(unir_consumer *c, int64_t timeout_ns, int64_t *status);
 /* A copy of the schema `a` reads messages as (the writer's, once adopted); unir_schema_free it. */
 unir_schema *unir_agreement_schema(const unir_agreement *a);
+/* Marks `a` as wired from an ancestor of this vat, permitting capability fields in messages
+ * received on it (decision 99; #417). Returns 0, or -1 if `a` is NULL. */
+int64_t unir_agreement_from_ancestor(unir_agreement *a);
 
 /* Notifications (unir spec §16, decision 56; issue #208). unir_notification_open: the
  * notification the vat was endowed with under `name`, mapped, for the vat's life; NULL if there is
@@ -256,15 +258,14 @@ int64_t unir_transcript_flush(unir_vat *vat, unir_transcript *t);
 void unir_transcript_close(unir_vat *vat, unir_transcript *t);
 
 /* A shell's session beside its transcript (issue #172; decisions 105, 106). Each spawns the image
- * granted as `module` (from unir_endowed), with a window of 2^size_log2 bytes (its declared
- * memory), `args`, and `fuel` and `memory`; an edge to it has `capacity` slots of `slot_size`
- * bytes. unir_handler_open: a handler for a file, granted the file's edge as `file` and passed
- * the surface the session set aside for handlers (`handler.show`, `handler.draw`,
- * `handler.post`) with `stdout`, and sent `text` (UTF-8) as the file; returns the handler, or an
- * error. */
-int64_t unir_handler_open(unir_vat *vat, int64_t module, uint32_t size_log2, const uint8_t *args,
-                          uint64_t args_len, const uint8_t *text, uint64_t text_len,
-                          uint32_t capacity, uint32_t slot_size, uint64_t fuel, uint64_t memory);
+ * granted as `module` (from unir_endowed), in its declared window (decision #505.1), with `args`,
+ * and `fuel` and `memory`; an edge to it has `capacity` slots of `slot_size` bytes.
+ * unir_handler_open: a handler for a file, granted the file's edge as `file` and passed the
+ * surface the session set aside for handlers (`handler.show`, `handler.draw`, `handler.post`)
+ * with `stdout`, and sent `text` (UTF-8) as the file; returns the handler, or an error. */
+int64_t unir_handler_open(unir_vat *vat, int64_t module, const uint8_t *args, uint64_t args_len,
+                          const uint8_t *text, uint64_t text_len, uint32_t capacity,
+                          uint32_t slot_size, uint64_t fuel, uint64_t memory);
 /* The connections a renderer knows: references (`link.usc`; a block of them is drawn
  * underlined) and a full-screen job's screen (`screen.usc`; latest-wins, so the block is live).
  * Free with unir_schema_free. */
@@ -278,13 +279,13 @@ unir_schema *unir_schema_grid(void);
  *
  * unir_job_open asks for job `id`'s region, waiting up to `timeout_ns` for the answer
  * (UNIR_EREFUSED: an id already open, or a peer that does not run; UNIR_ESTALLED: no answer),
- * then spawns the image granted as `module`, with a window of 2^size_log2 bytes, `args`, `fuel`
- * and `memory`, granted the region as `region` (what unir_drawer_open opens: `region.lines`,
- * `region.input`, `region.post`, and its notification `region.n`), the edge it reports its last
- * screen on (`region.screen`, `region.wake`), and `grants` besides; the shell keeps none of the
- * region. The compositor shows the region over its surface while the job draws, and sends it
- * the keys typed. The legacy adapter is such a job, granted the program's terminal (`pty`, and
- * `pty.bell`, issue #259) and `stdout`.
+ * then spawns the image granted as `module`, in its declared window (decision #505.1), with
+ * `args`, `fuel` and `memory`, granted the region as `region` (what unir_drawer_open opens:
+ * `region.lines`, `region.input`, `region.post`, and the job's notification `n`, decision
+ * #505.2), the edge it reports its last screen on (`region.screen`, `region.wake`), and `grants`
+ * besides; the shell keeps none of the region. The compositor shows the region over its surface
+ * while the job draws, and sends it the keys typed. The legacy adapter is such a job, granted
+ * the program's terminal (`pty`, and `pty.bell`, issue #259) and `stdout`.
  *
  * unir_job_next takes what came, waiting up to `timeout_ns` (negative: as long as it takes) when
  * nothing did: the length of the screen the job reported, kept for unir_job_screen (a message of
@@ -318,10 +319,9 @@ typedef struct unir_job_session {
 unir_jobs *unir_jobs_open(unir_vat *vat, const char *name, uint64_t name_len, int64_t *status);
 void unir_jobs_close(unir_vat *vat, unir_jobs *jobs);
 unir_job *unir_job_open(unir_vat *vat, unir_jobs *jobs, uint32_t id, int64_t module,
-                        uint32_t size_log2, const uint8_t *args, uint64_t args_len,
-                        const unir_grant *grants, uint64_t grants_n,
-                        const unir_job_session *sessions, uint64_t sessions_n, uint64_t fuel,
-                        uint64_t memory, int64_t timeout_ns, int64_t *status);
+                        const uint8_t *args, uint64_t args_len, const unir_grant *grants,
+                        uint64_t grants_n, const unir_job_session *sessions, uint64_t sessions_n,
+                        uint64_t fuel, uint64_t memory, int64_t timeout_ns, int64_t *status);
 int64_t unir_job_rescope(unir_vat *vat, unir_jobs *desk, unir_job *job, const uint8_t *scope,
                          uint64_t scope_len);
 int64_t unir_scope_store_directory(const char *prefix, uint64_t len, uint8_t *out, uint64_t cap);

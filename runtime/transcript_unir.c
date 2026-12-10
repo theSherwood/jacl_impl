@@ -714,7 +714,7 @@ JaclVal jacl_handler_open(JaclVal image, JaclVal args, JaclVal text, JaclVal fue
   unir_vat *vat = granted(image, &module);
   if (!vat) JACL_KEEP_RETURN(keep, chan_err("handler-open: no image granted by that name"));
   /* It holds the vat until the file is sent: the handler reads it as it starts. */
-  int64_t h = unir_handler_open(vat, module, 0, b, al, b + al + 1, tl, JACL_SERVICE_FRAMES,
+  int64_t h = unir_handler_open(vat, module, b, al, b + al + 1, tl, JACL_SERVICE_FRAMES,
                                 JACL_SERVICE_SLOT, (uint64_t)f, (uint64_t)m);
   vat_give();
   if (h < 0) JACL_KEEP_RETURN(keep, chan_err("handler-open: the handler did not start"));
@@ -820,9 +820,9 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
     }
   }
   /* It holds the vat until the activator has answered and the job is spawned. */
-  unir_job *job = jobs ? unir_job_open(vat, jobs, id, module, 0, (const uint8_t *)ab,
-                                       (uint64_t)al, g, gn, session, sn, (uint64_t)f,
-                                       (uint64_t)m, JACL_JOB_ANSWER_NS, &st)
+  unir_job *job = jobs ? unir_job_open(vat, jobs, id, module, (const uint8_t *)ab, (uint64_t)al, g,
+                                       gn, session, sn, (uint64_t)f, (uint64_t)m,
+                                       JACL_JOB_ANSWER_NS, &st)
                        : 0;
   vat_give();
   if (!jobs) JACL_KEEP_RETURN(keep, end_err(what, "no jobs session granted as `jobs`"));
