@@ -21,9 +21,9 @@
  * or, if it returned none (it trapped), an error naming it. */
 
 /* A JACL image's declared memory, log2, which a detached child's window must equal. The
- * runtime's statics set it (heap, the map area, fiber stacks); jacl_impl#161 shrinks it. The
+ * runtime's statics set it; jacl_impl#161 shrank it from 26 (64 MiB) to 23 (8 MiB). The
  * harness asserts every stage image it builds declares it. */
-#define JACL_STAGE_LOG2 26u
+#define JACL_STAGE_LOG2 23u
 #define JACL_STAGE_FRAMES 16u
 #define JACL_STAGES_MAX 16
 /* Each stage's fuel, sub-allocated from this vat's (unir spec §12.4): about 10^12 steps, which a

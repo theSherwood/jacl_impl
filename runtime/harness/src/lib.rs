@@ -322,8 +322,65 @@ pub fn staged_driver(profile_dir: &std::path::Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
+/// Standard capability imports required by the JACL runtime (`write`, `read`, `exit`, `stdin`,
+/// and `AddressSpace` ops for dynamic heap/stack growth and Unir channels).
+pub fn default_imports() -> temen_run::Imports {
+    temen_run::Imports::new()
+        .provide("write", temen_run::HostCap::stdout())
+        .provide("read", temen_run::HostCap::stdin())
+        .provide("exit", temen_run::HostCap::exit())
+        .provide("stdin", temen_run::HostCap::stdin())
+        .provide("vm_map", temen_run::HostCap::memory(0))
+        .provide("vm_unmap", temen_run::HostCap::memory(1))
+        .provide("vm_page_size", temen_run::HostCap::memory(3))
+        .provide("vm_region_create", temen_run::HostCap::memory(4))
+}
+
+/// Prune unreachable functions (stubbing dead bodies while preserving `FuncIdx`s and moving
+/// demoted export names into `DebugInfo::func_names` for backtraces) and drop unused manifest
+/// imports (`jacl_impl#250`). Returns `(stubbed_funcs, pruned_imports)`.
+pub fn prune_linked_image(
+    module: &mut temen_ir::Module,
+    keep_exports: &[&str],
+) -> Result<(usize, usize), String> {
+    let kept = temen_ir::keep_entries(module, keep_exports)
+        .map_err(|e| format!("prune unreachable funcs: {e:?}"))?;
+    let pruned = temen_ir::prune_unused_imports(module);
+    Ok((kept.stubbed, pruned.pruned))
+}
+
+/// True if `program`'s imports reference any Unir-backed runtime builtin (channels, pipelines,
+/// services, jobs, transcripts, stage stdio/args). Programs that do not use Unir (and are not
+/// spawned as detached Unir child stages) link against [`translate_runtime_core`] — omitting
+/// `unir_cabi.temeno`'s 2,600+ Rust functions so reachability pruning leaves only the tiny subset
+/// the program actually calls (`jacl_impl#250`).
+pub fn program_uses_unir(program: &temen_ir::Module) -> bool {
+    const PREFIXES: &[&str] = &[
+        "jacl_channel",
+        "jacl_chan_",
+        "jacl_pipe",
+        "jacl_service",
+        "jacl_job",
+        "jacl_transcript",
+        "jacl_emit",
+        "jacl_stdin",
+        "jacl_stdout",
+        "jacl_stderr",
+        "jacl_args",
+        "jacl_collect",
+        "jacl_unir_",
+        "jacl_exec",
+        "jacl_stage_",
+        "unir_",
+    ];
+    program.imports.iter().any(|imp| {
+        PREFIXES.iter().any(|p| imp.name.starts_with(p))
+    })
+}
+
 /// `program` linked with the runtime `rt` and given its entry: a child's a vat spawns (`child`), or
-/// a root's; and its window's size, log2.
+/// a root's; and its window's size, log2. Prunes unreachable runtime functions before returning
+/// (`jacl_impl#250`).
 pub fn link_image(
     program: temen_ir::Module,
     rt: temen_llvm::Translated,
@@ -345,17 +402,28 @@ pub fn link_image(
     let entry = linked
         .resolve_export("__jacl_entry")
         .ok_or("no entry after link")?;
-    let image = if child {
-        temen_ir::synth_manifest_child_start(linked, entry, false)
+    let mut image = if child {
+        temen_ir::synth_manifest_child_start(linked, entry, true)
     } else {
-        temen_ir::synth_manifest_start(linked, entry, false)
+        temen_ir::synth_manifest_start(linked, entry, true)
     }
     .map_err(|e| format!("entry: {e}"))?;
+    let _ = prune_linked_image(&mut image, &[])?;
     let log2 = image
         .memory
         .map(|m| m.size_log2)
         .ok_or("the program has no window")?;
     Ok((image, log2))
+}
+
+/// Choose the minimal runtime unit for `program`: full Unir-enabled [`translate_runtime`] when
+/// `child` is true or [`program_uses_unir`] holds, else [`translate_runtime_core`].
+pub fn runtime_for_program(program: &temen_ir::Module, child: bool) -> temen_llvm::Translated {
+    if child || program_uses_unir(program) {
+        translate_runtime()
+    } else {
+        translate_runtime_core()
+    }
 }
 
 /// Translate the runtime **unity TU** (`runtime/jaclrt.c`, no test driver) on its
@@ -377,6 +445,30 @@ fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Translated {
 pub fn translate_runtime() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
     clone_translated(CACHE.get_or_init(|| translate_runtime_with(&[])))
+}
+
+/// Translate the pure-core JACL runtime (`runtime/jaclrt.c` **without** `-DJACL_UNIR`) as a link
+/// unit (`jacl_impl#250`). Used for programs that do not use Unir edges/services/pipelines so
+/// `unir_cabi.temeno` is not pulled into the linked image.
+pub fn translate_runtime_core() -> temen_llvm::Translated {
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| {
+        let tag = format!("core_{}_{:?}", std::process::id(), std::thread::current().id());
+        let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let ll = std::env::temp_dir().join(format!("jaclrt_{tag}.ll"));
+        let status = Command::new("clang")
+            .args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
+            .args(["--target=x86_64-unknown-linux-gnu"])
+            .arg("-I").arg(RUNTIME_DIR)
+            .arg(format!("{RUNTIME_DIR}/jaclrt.c"))
+            .arg("-o").arg(&ll)
+            .status()
+            .expect("spawn clang (is clang installed?)");
+        assert!(status.success(), "clang failed to compile core jaclrt.c");
+        let t = translate_unit(&ll);
+        let _ = std::fs::remove_file(&ll);
+        t
+    }))
 }
 
 /// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: the build
@@ -436,8 +528,11 @@ pub fn translate_runtime_heap(heap_bytes: u32) -> temen_llvm::Translated {
     temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate runtime (small heap)")
 }
 
-fn test_run_config() -> temen_runtime::RunConfig {
+fn test_run_config(allow_vm_growth: bool) -> temen_runtime::RunConfig {
     let mut cfg = temen_runtime::RunConfig::default();
+    if allow_vm_growth {
+        cfg.reserved_size_log2 = Some(temen_ir::default_reserved_log2());
+    }
     temen_runtime::StdPowerbox::new(Vec::new()).configure_run(&mut cfg);
     cfg
 }
@@ -456,7 +551,7 @@ pub fn run_test(driver: &str, n: i32) -> i32 {
     let results = module.funcs[0].results.clone();
     let slots = vec![t.entry_sp as i64, n as i64];
 
-    let interp = temen_runtime::run_module(&module, 0, &slots, test_run_config())
+    let interp = temen_runtime::run_module(&module, 0, &slots, test_run_config(true))
         .expect("bytecode run");
     let iv = match interp.exit {
         ContextExit::Returned(s) => match results[0] {
@@ -466,7 +561,7 @@ pub fn run_test(driver: &str, n: i32) -> i32 {
         other => panic!("bytecode did not return: {other:?}"),
     };
 
-    let jit = temen_runtime::run_cranelift(&module, 0, &slots, test_run_config())
+    let jit = temen_runtime::run_cranelift(&module, 0, &slots, test_run_config(true))
         .expect("jit run");
     let jv = match jit.exit {
         ContextExit::Returned(s) => match results[0] {
@@ -495,12 +590,12 @@ pub fn run_test_outcome(driver: &str, n: i32) -> (String, String) {
         ContextExit::Exited(c) => format!("Exited({c})"),
     };
     let interp = fmt(
-        temen_runtime::run_module(&module, 0, &slots, test_run_config())
+        temen_runtime::run_module(&module, 0, &slots, test_run_config(false))
             .expect("bytecode compile")
             .exit,
     );
     let jit = fmt(
-        temen_runtime::run_cranelift(&module, 0, &slots, test_run_config())
+        temen_runtime::run_cranelift(&module, 0, &slots, test_run_config(false))
             .expect("jit compile")
             .exit,
     );

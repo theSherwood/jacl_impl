@@ -15,12 +15,7 @@ use temen_run::{Backend, HostCap, Outcome, RunConfig, Value};
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn jacl_imports() -> temen_run::Imports {
-    temen_run::Imports::new()
-        .provide("write", HostCap::stdout())
-        .provide("read", HostCap::stdin())
-        .provide("exit", HostCap::exit())
-        .provide("stdin", HostCap::stdin())
-        .provide("vm_region_create", HostCap::memory(4))
+    jacl_runtime_harness::default_imports()
 }
 
 fn run_jacl_with_caps(path: &Path, caps: &[(&str, HostCap)]) -> (i64, String) {
@@ -171,7 +166,8 @@ fn value_usc_cap_ref_crosses_vat_boundary_over_bin_slash() {
     // capability ref across the vat boundary twice (parent -> child -> parent via jv_Value_Cap).
     let stage_path = Path::new(REPO_ROOT).join("runtime/harness/tests/pipelines/value.jacl");
     let (stage_img, log2) = child_image(&stage_path).expect("build value child image");
-    assert_eq!(log2, 26);
+    // #161: dynamic GC heap + lazy stacks + out-of-BSS unir_map shrink the window from 64 MiB (26) to <= 8 MiB (23).
+    assert!(log2 <= 23, "expected shrunk window <= 8 MiB (log2 <= 23), got 2^{log2}");
 
     let parent_src = r#"
 proc main {} {
@@ -200,6 +196,102 @@ main
     let _ = std::fs::remove_file(&parent_path);
     assert_eq!(ret & 0xFFFFFFFF, 0, "expected 0, got 0x{:016x}", ret as u64);
     assert_eq!(out.trim(), "cap-cross-vat ok");
+}
+
+#[test]
+fn stage4_pic_libtemen_alloc_and_libjaclrt_compile_once_and_share_code() {
+    use temen_kernel::{BudgetId, Limits};
+    use temen_runtime::{
+        exit_values, run_linked, GrantKind, InitialGrant, RunConfig as RtRunConfig, RunMode,
+    };
+
+    let alloc_guest_ir = r#"
+memory 20
+type 0 func (i64, i64) -> (i64)
+type 1 func (i64, i64) -> ()
+import 0 func "malloc" 0
+import 1 func "free" 1
+export 0 func "main" 0
+
+func () -> (i64) {
+block 0 () {
+  vd = i32.const 0
+  vsp = i64.const 524288
+  vsz = i64.const 256
+  vp = call.sym 0 vd (vsp, vsz)
+  vval = i64.const 4242
+  i64.store vp vval
+  vgot = i64.load vp
+  call.sym 1 vd (vsp, vp)
+  return vgot
+}
+}
+"#;
+    let guest_unit =
+        link_unit_from_module(temen_text::parse_module(alloc_guest_ir).expect("parse alloc guest"));
+
+    for engine in [PicEngine::Cranelift, PicEngine::Bytecode] {
+        let mut cache = PicLibraryCache::new();
+        let a1 = cache.get_or_compile_alloc(engine).expect("compile libtemen_alloc");
+        let a2 = cache.get_or_compile_alloc(engine).expect("cache hit libtemen_alloc");
+        assert!(a1.shares_code(&a2), "{engine:?}: libtemen_alloc must share code");
+
+        let j1 = cache.get_or_compile_jaclrt(engine).expect("compile libjaclrt");
+        let j2 = cache.get_or_compile_jaclrt(engine).expect("cache hit libjaclrt");
+        assert!(j1.shares_code(&j2), "{engine:?}: libjaclrt must share code");
+        assert_eq!(cache.compile_count(), 2, "{engine:?}: each PIC lib compiles once");
+
+        let linked = cache
+            .link_with_alloc(engine, "alloc_guest", &guest_unit, &[], Some("main"))
+            .expect("link guest with libtemen_alloc");
+        let cfg = RtRunConfig {
+            mode: RunMode::Cooperative,
+            limits: Limits::default(),
+            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+            initial_grants: vec![
+                InitialGrant {
+                    name: "memory".to_string(),
+                    kind: GrantKind::AddressSpace {
+                        base: 0,
+                        size: 1u64 << 30,
+                    },
+                },
+                InitialGrant {
+                    name: "budget".to_string(),
+                    kind: GrantKind::Budget(BudgetId::ROOT),
+                },
+            ],
+            ..RtRunConfig::default()
+        };
+        let out = run_linked(&linked, &[], cfg);
+        assert_eq!(exit_values(&out.exit), Some(&[4242][..]), "{engine:?}: {:?}", out.exit);
+    }
+}
+
+#[test]
+fn reachability_pruning_stubs_most_runtime_functions_for_minimal_program() {
+    let fib_path = Path::new(REPO_ROOT).join("test/jacl/bench_scaled/fib.jacl");
+    let program = emit_program(&fib_path).expect("emit fib.jacl");
+    let rt = jacl_runtime_harness::runtime_for_program(&program, false);
+    let total_rt = rt.module.funcs.len();
+    let (image, log2) = link_image(program, rt, false).expect("link fib.jacl");
+    // Count functions whose body was stubbed to a single unreachable trap block.
+    let stubbed = image
+        .funcs
+        .iter()
+        .filter(|f| {
+            f.blocks.len() == 1
+                && f.blocks[0].insts.is_empty()
+                && matches!(f.blocks[0].term, temen_ir::Terminator::Unreachable)
+        })
+        .count();
+    let live = image.funcs.len() - stubbed;
+    assert!(
+        stubbed > total_rt / 2,
+        "expected >50% of {total_rt} runtime functions stubbed for fib.jacl, got {stubbed} stubbed ({live} live)"
+    );
+    assert!(live < 120, "expected <120 live functions for fib.jacl, got {live}");
+    assert!(log2 <= 22, "minimal core program window must be <= 4 MiB (2^22), got 2^{log2}");
 }
 
 #[test]

@@ -97,7 +97,10 @@ fn run_case_with(
     cfg: &temen_run::RunConfig,
     backend: Option<temen_run::Backend>,
 ) -> Result<(i64, Vec<u8>), String> {
-    run_case_on(translate_runtime(), case, cfg, backend)
+    let program =
+        decode_emitted(&emit(case)).unwrap_or_else(|e| panic!("decode {case}: {e}"));
+    let rt = jacl_runtime_harness::runtime_for_program(&program, false);
+    run_program_on(rt, case, program, cfg, backend)
 }
 
 /// [`run_case_with`], `case` linked with the runtime `rt` (one built for a test, say).
@@ -109,6 +112,16 @@ fn run_case_on(
 ) -> Result<(i64, Vec<u8>), String> {
     let program =
         decode_emitted(&emit(case)).unwrap_or_else(|e| panic!("decode {case}: {e}"));
+    run_program_on(rt, case, program, cfg, backend)
+}
+
+fn run_program_on(
+    rt: temen_llvm::Translated,
+    case: &str,
+    program: temen_ir::Module,
+    cfg: &temen_run::RunConfig,
+    backend: Option<temen_run::Backend>,
+) -> Result<(i64, Vec<u8>), String> {
 
     // Retain the runtime's manifest capability imports (`write`, …) through the link
     // (post-IMPORTS.md-phase-4): `link` keeps an import no unit exports, and the
@@ -128,17 +141,12 @@ fn run_case_on(
         .unwrap_or_else(|| panic!("{case}: entry export missing after link"));
 
     // Wrap the program entry in the paramless powerbox `_start` (temen lays out the writable
-    // stash + memory), then bind the powerbox capability names. `run_diff` grants them to both
-    // backends identically and enforces interp == jit.
-    let pb = temen_ir::synth_manifest_start(linked, entry, false)
+    // stash + memory), prune unreachable runtime functions (#250), then bind capability imports.
+    let mut pb = temen_ir::synth_manifest_start(linked, entry, true)
         .unwrap_or_else(|e| panic!("synth_manifest_start {case}: {e}"));
-    let imports = temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("read", temen_run::HostCap::stdin())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(4));
+    let _ = jacl_runtime_harness::prune_linked_image(&mut pb, &[])
+        .unwrap_or_else(|e| panic!("prune {case}: {e}"));
+    let imports = jacl_runtime_harness::default_imports();
     let inst = temen_run::instantiate_with_imports(pb, imports)
         .unwrap_or_else(|e| panic!("instantiate {case}: {e}"));
     let run = match backend {
@@ -1214,13 +1222,7 @@ fn link_program(path: &str, program: temen_ir::Module, with: Vec<LinkUnit>) -> (
 
 /// The capabilities a JACL program's manifest imports, as every harness grants them.
 fn jacl_imports() -> temen_run::Imports {
-    temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("read", temen_run::HostCap::stdin())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(4))
+    jacl_runtime_harness::default_imports()
 }
 
 /// Emit an arbitrary `.jacl` *file* and run it through the same link → powerbox → interp==jit
@@ -1232,8 +1234,10 @@ fn run_jacl_file(path: &str) -> (i64, Vec<u8>) {
 /// [`run_jacl_file`], with `stdin` as the host's stdin.
 fn run_jacl_file_with_stdin(path: &str, stdin: &[u8]) -> (i64, Vec<u8>) {
     let (linked, entry) = emit_and_link_file(path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false)
+    let mut pb = temen_ir::synth_manifest_start(linked, entry, true)
         .unwrap_or_else(|e| panic!("synth_manifest_start {path}: {e}"));
+    let _ = jacl_runtime_harness::prune_linked_image(&mut pb, &[])
+        .unwrap_or_else(|e| panic!("prune {path}: {e}"));
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports())
         .unwrap_or_else(|e| panic!("instantiate {path}: {e}"));
     let config = temen_run::RunConfig { stdin: stdin.to_vec(), ..Default::default() };
@@ -1652,7 +1656,7 @@ fn read_line_waits_on_the_stdin_bell() {
     use jacl_runtime_harness::bell;
     use std::sync::Arc;
     let (linked, entry) = emit_and_link_file(READ_LINE_JACL);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let bell: Arc<bell::Bell> = Arc::default();
@@ -1692,7 +1696,7 @@ fn a_cancel_ends_a_tasks_wait_at_once() {
     use jacl_runtime_harness::bell;
     use std::sync::Arc;
     let (linked, entry) = emit_and_link_file(CANCEL_WAITS_JACL);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let pb = pb.clone();
         let (done, finished) = std::sync::mpsc::channel();
@@ -1779,7 +1783,7 @@ fn shell_out_runs_when_exec_is_granted() {
     let want: String =
         src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
     let (linked, entry) = emit_and_link_file(path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let caps = [("exec", temen_run::exec::host_exec(&["echo"]))];
@@ -1802,7 +1806,7 @@ fn a_bracketed_shell_command_is_a_value() {
         .expect("write fixture");
     let (linked, entry) = emit_and_link_file(path.to_str().unwrap());
     let _ = std::fs::remove_file(&path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let caps = [("exec", temen_run::exec::host_exec(&["echo"]))];
     let run = inst
@@ -1831,7 +1835,7 @@ fn a_shell_argument_is_one_word() {
     .expect("write fixture");
     let (linked, entry) = emit_and_link_file(path.to_str().unwrap());
     let _ = std::fs::remove_file(&path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let caps = [("exec", temen_run::exec::host_exec(&["echo"]))];
     let run = inst
@@ -2015,7 +2019,7 @@ fn expect_error_outcome(path: &Path, want: &str, rt: &temen_llvm::Translated) ->
     ])
     .map_err(|e| format!("link: {e:?}"))?;
     let entry = linked.resolve_export("__prog_entry").ok_or("no entry after link")?;
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).map_err(|e| e.to_string())?;
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).map_err(|e| e.to_string())?;
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).map_err(|e| e.to_string())?;
     let mut config = temen_run::RunConfig::default();
     config.limits.fuel = Some(4_000_000_000);
@@ -2073,7 +2077,7 @@ fn clock_reads_the_granted_clock() {
     let want: String =
         src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
     let (linked, entry) = emit_and_link_file(path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let clock = || {
         let next = std::sync::atomic::AtomicI64::new(1 << 40);
@@ -2103,7 +2107,7 @@ fn entropy_reads_the_granted_entropy() {
     let want: String =
         src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
     let (linked, entry) = emit_and_link_file(path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let entropy = || {
         let next = std::sync::atomic::AtomicI64::new(0x0123_4567_89ab_cdef);
@@ -2132,7 +2136,7 @@ fn file_info_tells_a_files_size_and_kind() {
     let want: String =
         src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
     let (linked, entry) = emit_and_link_file(path);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     let dir = std::env::temp_dir().join(format!("jacl_file_info_{}", std::process::id()));
     std::fs::create_dir_all(dir.join("tmp")).expect("a scratch directory");
@@ -2164,7 +2168,7 @@ fn an_extern_crosses_the_c_abi_in_its_declared_widths() {
     let cat = jacl_runtime_harness::translate_catalog();
     let catalog = LinkUnit { module: cat.module, exports: cat.exports, ..Default::default() };
     let (linked, entry) = link_program(path, emit_file(path), vec![catalog]);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     // `Backend::Bytecode` falls back to the tree-walker for a module outside its subset.
     assert!(
         temen_bytecode::compile_module(&pb).is_ok(),
@@ -2372,18 +2376,18 @@ fn pipelines_run_on_temen() {
         .map(|name| {
             let path = format!("{STAGES_DIR}/{name}.jacl");
             let (linked, entry) = emit_and_link_file(&path);
-            let image = temen_ir::synth_manifest_child_start(linked, entry, false)
+            let image = temen_ir::synth_manifest_child_start(linked, entry, true)
                 .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
             assert_eq!(
                 image.memory.map(|m| m.size_log2),
-                Some(26),
+                Some(23),
                 "a stage's window must be pipe_unir.c's JACL_STAGE_LOG2"
             );
             (name.to_string(), image)
         })
         .collect();
     let (linked, entry) = emit_and_link_file(PIPELINES_JACL);
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     // `Backend::Bytecode` falls back to the tree-walker for a module outside its subset; these
     // must not, or the bytecode run below would silently be a second tree-walk.
     for m in std::iter::once(&pb).chain(stages.iter().map(|(_, m)| m)) {
@@ -2470,7 +2474,7 @@ const FILES_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/fi
 /// count.
 fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backend, [Vec<String>; 2])) {
     let (linked, entry) = link_program(path, emit_file(path), with);
-    let client = temen_ir::synth_manifest_child_start(linked, entry, false)
+    let client = temen_ir::synth_manifest_child_start(linked, entry, true)
         .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
     let log2 = client.memory.map(|m| m.size_log2).expect("a window");
     let (vat, helper) = jacl_runtime_harness::node::store_images();
@@ -2617,7 +2621,7 @@ fn an_application_serves_the_units_heap() {
     ];
     let linked = link(&units).unwrap_or_else(|e| panic!("link {APP_HEAP_JACL}: {e:?}"));
     let entry = linked.resolve_export("__prog_entry").expect("the program's entry");
-    let pb = temen_ir::synth_manifest_start(linked, entry, false).expect("synth_manifest_start");
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst
@@ -2646,8 +2650,10 @@ fn child_image(path: &str, prelude: &str) -> (temen_ir::Module, u8) {
     std::fs::write(&tmp, format!("{prelude}{source}")).expect("write the program");
     let (linked, entry) = emit_and_link_file(tmp.to_str().expect("a UTF-8 path"));
     let _ = std::fs::remove_file(&tmp);
-    let image = temen_ir::synth_manifest_child_start(linked, entry, false)
+    let mut image = temen_ir::synth_manifest_child_start(linked, entry, true)
         .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
+    let _ = jacl_runtime_harness::prune_linked_image(&mut image, &[])
+        .unwrap_or_else(|e| panic!("prune {path}: {e}"));
     let log2 = image.memory.map(|m| m.size_log2).expect("a window");
     (image, log2)
 }

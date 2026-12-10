@@ -120,7 +120,7 @@ fn run_case(driver: &PathBuf, rt: &temen_llvm::Translated, cat: &temen_llvm::Tra
         Some(e) => e,
         None => return Stage::LinkFail,
     };
-    let module = match temen_ir::synth_manifest_start(linked, entry, false) {
+    let module = match temen_ir::synth_manifest_start(linked, entry, true) {
         Ok(m) => m,
         Err(_) => return Stage::LinkFail,
     };

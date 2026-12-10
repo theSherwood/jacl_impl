@@ -39,7 +39,7 @@ extern long __vm_jit_release(long code);
 /* The in-guest staging glue (jaclrt_staging_guest.c, linked into this .temen) — shared with macros. */
 extern size_t synrt_build_symtab(unsigned char *out, size_t cap);
 extern unsigned long synrt_macro_dstack_base(void);
-extern unsigned char synrt_window_log2(void);
+extern unsigned char synrt_resolve_window_log2(void);
 
 /* Real (non-inline) jaclrt string accessors (string.c) — safe to call. */
 extern uint32_t jacl_str_len(JaclVal s);
@@ -87,7 +87,7 @@ static JaclVal jacl_interpret_on_temen_guest(JaclVal src) {
                                     /*in_guest=*/concurrent ? 2 : 1, err, sizeof err);
   arena_destroy(&arena);
   if (!m) return INTERP_ERR;
-  irb_set_memory(m, synrt_window_log2());   /* satisfy the Jit memory-match precondition (§3d) */
+  irb_set_memory(m, synrt_resolve_window_log2());   /* satisfy the Jit memory-match precondition (§3d) */
   size_t mlen = 0;
   uint8_t *mbytes = irb_to_encoded(m, &mlen);
   irb_module_free(m);

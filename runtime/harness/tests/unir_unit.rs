@@ -4,7 +4,7 @@
 use jacl_runtime_harness::{link, translate_c_unit, translate_runtime};
 use temen_ir::LinkUnit;
 use temen_kernel::Value;
-use temen_run::{Backend, HostCap, Imports, Outcome, RunConfig};
+use temen_run::{Backend, Outcome, RunConfig};
 
 #[test]
 fn a_call_through_the_units_function_pointers_runs_on_every_engine() {
@@ -19,19 +19,15 @@ fn a_call_through_the_units_function_pointers_runs_on_every_engine() {
     ])
     .expect("link the test with the runtime and unir's C ABI");
     let entry = linked.resolve_export("unir_sync_print_test").expect("the test's entry");
-    let image = temen_ir::synth_manifest_start(linked, entry, false).expect("entry");
+    let mut image = temen_ir::synth_manifest_start(linked, entry, true).expect("entry");
+    let _ = jacl_runtime_harness::prune_linked_image(&mut image, &[]).expect("prune");
     temen_verify::verify_module(&image).expect("verify");
     assert!(
         temen_bytecode::compile_module(&image).is_ok(),
         "the image is outside the bytecode engine's subset"
     );
     // The runtime's manifest, as every harness grants it.
-    let imports = Imports::new()
-        .provide("write", HostCap::stdout())
-        .provide("read", HostCap::stdin())
-        .provide("exit", HostCap::exit())
-        .provide("stdin", HostCap::stdin())
-        .provide("vm_region_create", HostCap::memory(4));
+    let imports = jacl_runtime_harness::default_imports();
     let inst = temen_run::instantiate_with_imports(image, imports).expect("instantiate");
     for backend in [Backend::Bytecode, Backend::Jit] {
         let run = inst

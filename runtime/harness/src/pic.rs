@@ -58,6 +58,12 @@ pub fn link_unit_from_module(module: Module) -> LinkUnit {
     }
 }
 
+/// Canonical Stage 4 PIC library name for Temen's shared guest allocator (`temen#3271`).
+pub const LIB_TEMEN_ALLOC: &str = "libtemen_alloc";
+
+/// Canonical Stage 4 PIC library name for the JACL runtime (`jacl_impl#250`).
+pub const LIB_JACLRT: &str = "libjaclrt";
+
 /// Host-side compile-once cache of Stage 4 PIC [`CompiledLibrary`] artifacts keyed by name.
 #[derive(Default)]
 pub struct PicLibraryCache {
@@ -100,6 +106,25 @@ impl PicLibraryCache {
         Ok(compiled)
     }
 
+    /// Compiles Temen's embedded Stage 4 PIC allocator (`libtemen_alloc`, `temen#3271`) once per
+    /// engine and returns the cached shared [`CompiledLibrary`].
+    pub fn get_or_compile_alloc(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
+        let unit = temen_runtime::alloc_library_unit();
+        self.get_or_compile(engine, LIB_TEMEN_ALLOC, unit)
+    }
+
+    /// Compiles the translated JACL runtime (`libjaclrt`) once per engine into a domain-independent
+    /// Stage 4 PIC [`CompiledLibrary`] shared across guest domains (`jacl_impl#250`).
+    pub fn get_or_compile_jaclrt(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
+        let rt = crate::translate_runtime();
+        let unit = LinkUnit {
+            module: rt.module,
+            exports: rt.exports,
+            data_exports: Vec::new(),
+        };
+        self.get_or_compile(engine, LIB_JACLRT, &unit)
+    }
+
     /// Dynamically links `program` against cached `libs` (closed: all imports must resolve).
     pub fn link_closed(
         &mut self,
@@ -130,5 +155,22 @@ impl PicLibraryCache {
         all.push(app_lib);
         all.extend(libs.iter().cloned());
         Ok(link_libraries(&all, entry)?)
+    }
+
+    /// Dynamically links `program` against the cached `libtemen_alloc` plus `extra_libs`, leaving
+    /// host-manifest capability imports (`vm_map`, `vm_unmap`, `vm_page_size`, …) open.
+    pub fn link_with_alloc(
+        &mut self,
+        engine: PicEngine,
+        program_name: &str,
+        program: &LinkUnit,
+        extra_libs: &[CompiledLibrary],
+        entry: Option<&str>,
+    ) -> Result<LinkedProgram, PicError> {
+        let alloc = self.get_or_compile_alloc(engine)?;
+        let mut libs = Vec::with_capacity(1 + extra_libs.len());
+        libs.push(alloc);
+        libs.extend(extra_libs.iter().cloned());
+        self.link(engine, program_name, program, &libs, entry)
     }
 }

@@ -107,10 +107,13 @@ extern long jacl_batch_arg[JACL_BATCH_MAX];
 extern long jacl_batch_result[JACL_BATCH_MAX];
 extern long jacl_batch_n;
 
-/* ---- fiber data-stack pool ---- */
-#define JACL_TASK_STACKS 64
-#define JACL_TASK_STACK_BYTES (1u << 16)
-static char  jacl_task_stack[JACL_TASK_STACKS][JACL_TASK_STACK_BYTES] __attribute__((aligned(16)));
+/* ---- fiber data-stack pool (jacl_impl#161: lazy __vm_map slots + small static fallback) ---- */
+#define JACL_TASK_STACKS        64
+#define JACL_TASK_STATIC_STACKS 4
+#define JACL_TASK_STACK_BYTES   (1u << 16)
+static char  jacl_task_stack_static[JACL_TASK_STATIC_STACKS][JACL_TASK_STACK_BYTES] __attribute__((aligned(16)));
+static char *jacl_task_stack_base;
+static uint8_t jacl_task_stack_mapped[JACL_TASK_STACKS];
 static int   jacl_task_stack_free[JACL_TASK_STACKS];
 static int   jacl_task_stack_nfree = -1;   /* -1 = uninitialized */
 
@@ -153,17 +156,29 @@ static JaclRootFrame *jacl_batch_roots[JACL_SCHED_MAX_WORKERS];
 /* stack pool (called under slock) */
 static void *grab_task_stack(void) {
   if (jacl_task_stack_nfree < 0) {
-    for (int i = 0; i < JACL_TASK_STACKS; i++) jacl_task_stack_free[i] = i;
-    jacl_task_stack_nfree = JACL_TASK_STACKS;
+    int cap = jacl_dyn_enabled ? JACL_TASK_STACKS : JACL_TASK_STATIC_STACKS;
+    jacl_task_stack_base = jacl_dyn_enabled
+      ? (char *)(uintptr_t)jacl_dyn_va_for(JACL_DYN_TASK_OFF)
+      : (char *)jacl_task_stack_static;
+    /* Push in reverse so low indices (0, 1, ...) are popped first, keeping wasm32 memory compact. */
+    for (int i = 0; i < cap; i++) jacl_task_stack_free[i] = cap - 1 - i;
+    jacl_task_stack_nfree = cap;
   }
   if (jacl_task_stack_nfree == 0) return 0;
   int idx = jacl_task_stack_free[--jacl_task_stack_nfree];
+  if (jacl_dyn_enabled && !jacl_task_stack_mapped[idx]) {
+    if (!jacl_dyn_map_slot(JACL_DYN_TASK_OFF + (uint64_t)idx * JACL_TASK_STACK_BYTES, JACL_TASK_STACK_BYTES)) {
+      jacl_task_stack_free[jacl_task_stack_nfree++] = idx;
+      return 0;
+    }
+    jacl_task_stack_mapped[idx] = 1;
+  }
   jacl_task_roots[idx] = 0;
-  return jacl_task_stack[idx];
+  return jacl_task_stack_base + (uint64_t)idx * JACL_TASK_STACK_BYTES;
 }
 static void release_task_stack(void *stk) {
-  if (!stk) return;
-  long idx = ((char *)stk - (char *)jacl_task_stack) / JACL_TASK_STACK_BYTES;
+  if (!stk || !jacl_task_stack_base) return;
+  long idx = ((char *)stk - jacl_task_stack_base) / JACL_TASK_STACK_BYTES;
   if (idx >= 0 && idx < JACL_TASK_STACKS) {
     jacl_task_roots[idx] = 0;
     jacl_task_stack_free[jacl_task_stack_nfree++] = (int)idx;
@@ -232,11 +247,22 @@ static int32_t  jacl_pool_shutdown;
 static int32_t  jacl_pool_started;
 static int32_t  jacl_owner_rr;       /* round-robin owner assignment */
 static int      jacl_pool_handles[JACL_SCHED_MAX_WORKERS];
-/* The pool workers' own vCPU data stacks — see `jacl_batch_vcpu_stack` below for why every
- * `thread.spawn` needs one (jacl #141). Sized for the largest pool a run may ask for; only the
- * `jacl_pool_workers - 1` that `pool_ensure` spawns are ever touched, and the window is paged
- * lazily, so the rest cost address space, not memory. */
-static char     jacl_pool_vcpu_stack[JACL_SCHED_MAX_WORKERS][JACL_SCHED_STACK] __attribute__((aligned(16)));
+/* Lazy per-worker vCPU / batch data stacks (jacl_impl#161): slots 0..15 serve pool & batch vCPUs,
+ * slots 16..31 serve batch worker fibers. Each 64 KiB slot is mapped on first use via __vm_map
+ * into JACL_DYN_VCPU_OFF; falls back to a tiny 2-slot static array when vm_map is unavailable. */
+#define JACL_VCPU_SLOTS        (2 * JACL_SCHED_MAX_WORKERS)
+#define JACL_VCPU_STATIC_SLOTS 2
+static char  jacl_vcpu_stack_static[JACL_VCPU_STATIC_SLOTS][JACL_SCHED_STACK] __attribute__((aligned(16)));
+static void *jacl_vcpu_stack_ptr[JACL_VCPU_SLOTS];
+static void *get_vcpu_stack(int slot) {
+  if (slot < 0 || slot >= JACL_VCPU_SLOTS) return 0;
+  if (!jacl_vcpu_stack_ptr[slot]) {
+    void *p = jacl_dyn_map_slot(JACL_DYN_VCPU_OFF + (uint64_t)slot * JACL_SCHED_STACK, JACL_SCHED_STACK);
+    if (!p && slot < JACL_VCPU_STATIC_SLOTS) p = jacl_vcpu_stack_static[slot];
+    jacl_vcpu_stack_ptr[slot] = p;
+  }
+  return jacl_vcpu_stack_ptr[slot];
+}
 static int      jacl_pool_nthreads;
 static JaclObj *jacl_root_job;
 /* Per-worker list of VM-wait-parked fibers (jobs whose fiber reported JACL_FIBER_PARKED, e.g. a
@@ -383,7 +409,9 @@ static int resume_job(JaclObj *j, long *out) {
    * and restore the worker-ambient ctx on the way out, so ctx stays task-isolated. */
   JaclVal saved_ctx = jacl_ctx_cur;
   jacl_ctx_cur = (JaclVal)job_get(j, 22);
-  long sidx = ((char *)(uintptr_t)job_get(j, 16) - (char *)jacl_task_stack) / JACL_TASK_STACK_BYTES;
+  long sidx = jacl_task_stack_base
+    ? ((char *)(uintptr_t)job_get(j, 16) - jacl_task_stack_base) / JACL_TASK_STACK_BYTES
+    : -1;
   int d = 0; long v = 0;
   for (;;) {
     jacl_gc_worker_park_if_requested();         /* never resume into an in-progress collection */
@@ -664,7 +692,7 @@ static void pool_ensure(void) {
   if (__vm_atomic_cas32(&jacl_pool_started, 0, 1) != 0) return;
   jacl_pool_nthreads = jacl_pool_workers - 1;
   for (int k = 0; k < jacl_pool_nthreads; k++)
-    jacl_pool_handles[k] = __vm_thread_spawn(worker_thread, jacl_pool_vcpu_stack[k], k + 1);
+    jacl_pool_handles[k] = __vm_thread_spawn(worker_thread, get_vcpu_stack(k), k + 1);
 }
 
 /* Root the scheduler's WINDOW state during a collection: the per-worker ready queues, each
@@ -933,13 +961,6 @@ long       jacl_batch_arg[JACL_BATCH_MAX];
 long       jacl_batch_result[JACL_BATCH_MAX];
 long       jacl_batch_n;
 static long jacl_batch_next;
-static char jacl_batch_worker_stack[JACL_SCHED_MAX_WORKERS][JACL_SCHED_STACK] __attribute__((aligned(16)));
-/* The batch workers' own **vCPU data stacks** — distinct from the fiber stacks above (jacl #141).
- * `thread.spawn` takes the new vCPU's data-stack base and reserves nothing for it: only the *root*
- * gets a stack carved out of the window (`entry_sp`, TEMEN_IR ThreadSpawn — "every vCPU owns its own
- * in-window data stack, exactly like a fiber"). These used to be spawned with `(void *)0`, so the
- * worker's stack was based at address 0 and the first frame it needed faulted. */
-static char jacl_batch_vcpu_stack[JACL_SCHED_MAX_WORKERS][JACL_SCHED_STACK] __attribute__((aligned(16)));
 
 static long jacl_batch_worker(long arg) {
   (void)arg;
@@ -950,7 +971,7 @@ static long jacl_batch_worker(long arg) {
     jacl_gc_worker_park_if_requested();
     long i = __vm_atomic_add(&jacl_batch_next, 1);
     if (i >= jacl_batch_n) break;
-    long task = __vm_fiber_new(jacl_batch_fn[i], jacl_batch_worker_stack[w]);
+    long task = __vm_fiber_new(jacl_batch_fn[i], get_vcpu_stack(JACL_SCHED_MAX_WORKERS + w));
     long prime = jacl_batch_arg[i];
     int done = 0;
     long v = 0;
@@ -978,10 +999,15 @@ void jacl_sched_run_batch(JaclTaskFn *fn, long *arg, long *result, long n, int n
   for (long i = 0; i < n; i++) { jacl_batch_fn[i] = fn[i]; jacl_batch_arg[i] = arg[i]; jacl_batch_result[i] = 0; }
   jacl_batch_next = 0;
   jacl_batch_n = n;
+  /* Pre-map all worker vCPU & fiber stacks before spawning threads so workers never race on get_vcpu_stack. */
+  for (int k = 0; k <= nworkers && k < JACL_SCHED_MAX_WORKERS; k++) {
+    (void)get_vcpu_stack(k);
+    (void)get_vcpu_stack(JACL_SCHED_MAX_WORKERS + k);
+  }
   jacl_gc_worker_unregister();
   int h[JACL_SCHED_MAX_WORKERS];
   for (int k = 0; k < nworkers; k++)
-    h[k] = __vm_thread_spawn(jacl_batch_worker, jacl_batch_vcpu_stack[k], 0);
+    h[k] = __vm_thread_spawn(jacl_batch_worker, get_vcpu_stack(k), 0);
   long status;
   for (int k = 0; k < nworkers; k++) __vm_thread_join(h[k], &status);
   jacl_gc_worker_register();

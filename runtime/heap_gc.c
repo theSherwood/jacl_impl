@@ -47,42 +47,97 @@ int  __vm_wait32(void *p, int expected, long timeout_ns);     /* 0 woken / 1 mis
 int  __vm_notify(void *p, int count);                         /* number woken */
 long __vm_vcpu_tls_get(void);
 long __vm_fiber_suspend(long value);                          /* suspend the running task fiber */
+long __vm_map(long off, long len, int prot);                  /* AddressSpace op 0 (map anon pages) */
 
-#ifndef JACL_HEAP_BYTES
-#define JACL_HEAP_BYTES   (16u << 20)   /* 16 MiB backing region (override for tests) */
-#endif
 #define JACL_GRANULE      16u
 #define JACL_MAX_CLASS    1024u         /* cells <= this get an exact-size free list */
 #define JACL_NCLASS       (JACL_MAX_CLASS / JACL_GRANULE)   /* 64 classes */
 
 #define JACL_REGION_BYTES (1u << 16)    /* 64 KiB per-worker allocation region */
 #define JACL_MAX_WORKERS  64            /* vCPU ids 0 .. JACL_MAX_WORKERS-1 */
-#define JACL_NREGIONS     (JACL_HEAP_BYTES / JACL_REGION_BYTES)
 #define JACL_REGION_NONE  0xFFFFFFFFu   /* "shared pool exhausted" sentinel base */
 
-static uint8_t  jacl_heap_mem[JACL_HEAP_BYTES] __attribute__((aligned(16)));
+#ifdef JACL_HEAP_BYTES
+/* Explicit fixed-size build (e.g. translate_runtime_heap GC-pressure tests): keep the exact
+ * static array size and disable dynamic growth so pressure triggers deterministically. */
+#define JACL_HEAP_FIXED        1
+#define JACL_HEAP_STATIC_BYTES JACL_HEAP_BYTES
+#define JACL_HEAP_MAX_BYTES    JACL_HEAP_BYTES
+#else
+/* Default build (jacl_impl#161): a tiny 1 MiB static fallback slab + a vm_map-grown contiguous
+ * heap (2 MiB initial, growing geometrically on demand up to 256 MiB or host Budget.mem). */
+#define JACL_HEAP_FIXED        0
+#define JACL_HEAP_STATIC_BYTES (1u << 20)
+#define JACL_HEAP_INIT_BYTES   (2u << 20)
+#define JACL_HEAP_MAX_BYTES    (256u << 20)
+#endif
+#define JACL_NREGIONS     (JACL_HEAP_MAX_BYTES / JACL_REGION_BYTES)
+
+/* Dynamic VA layout above `window_end + 16 MiB` (leaving 16 MiB of sbrk/C/Nim heap headroom so
+ * co-linked apps like examples/app never collide with JACL's dynamic memory). Ordered compactly
+ * so wasm32's growable BytecodeMem stays small; unir_map sits above the heap (native/Unir only). */
+#define JACL_DYN_SBRK_HEADROOM  (16ul << 20)
+#define JACL_DYN_TASK_OFF       (0ul << 20)    /* 64 * 64 KiB = 4 MiB VA (mapped lazily per slot) */
+#define JACL_DYN_GEN_OFF        (4ul << 20)    /* 32 * 64 KiB = 2 MiB VA (mapped lazily per slot) */
+#define JACL_DYN_VCPU_OFF       (6ul << 20)    /* 32 * 64 KiB = 2 MiB VA (pool + batch stacks) */
+#define JACL_DYN_STARTMAP_OFF   (8ul << 20)    /* 2 MiB VA (covers 256 MiB heap, mapped lazily) */
+#define JACL_DYN_HEAP_OFF       (10ul << 20)   /* 256 MiB VA (2 MiB initial, grows geometrically) */
+#define JACL_DYN_UNIR_POOL_OFF  (266ul << 20)  /* 16 MiB VA for unir_host_alloc (lazy 1 MiB slabs) */
+#define JACL_DYN_UNIR_MAP_OFF   (284ul << 20)  /* 16 MiB VA for unir SharedRegion mappings */
+
+static uint8_t  jacl_heap_static[JACL_HEAP_STATIC_BYTES] __attribute__((aligned(16)));
 /* object-start bitmap: 1 bit per granule. A region spans a whole number of bitmap
  * bytes (64 KiB / 16 / 8 = 512), so distinct workers never share a bitmap byte. */
-static uint8_t  jacl_startmap[JACL_HEAP_BYTES / JACL_GRANULE / 8];
+static uint8_t  jacl_startmap_static[JACL_HEAP_STATIC_BYTES / JACL_GRANULE / 8];
+static uint8_t *jacl_heap_base;
+static uint8_t *jacl_startmap_base;
+static int32_t  jacl_heap_cap;          /* currently committed heap capacity in bytes */
+static uint32_t jacl_startmap_mapped;   /* currently committed startmap bytes */
+static uint64_t jacl_dyn_base;          /* chosen dynamic VA base (0 if unavailable) */
+static int32_t  jacl_dyn_enabled;       /* 1 iff vm_map succeeded for dynamic heap & stacks */
+static int32_t  jacl_heap_grow_lock;
 
-/* shared region pool: a monotonic byte cursor bumped atomically, plus the owning
- * worker of each handed-out region (so the sweep returns a cell to its owner).
+/* shared region pool: a monotonic byte cursor bumped via CAS (never overshoots jacl_heap_cap),
+ * plus the owning worker of each handed-out region (so the sweep returns a cell to its owner).
  *
  * `jacl_region_free[r]` is 1 for a region below the cursor that a sweep found with no live
- * cell and handed back (jacl #159). Without it a swept cell could only ever be reused by its
- * own size class: a heap full of dead 16-byte boxes then had no room for one 32-byte string,
- * and the collection that should have made room reported nothing to reclaim. Region 0 is never
- * handed back (offset 0 is the null sentinel, and a large cell must never start there). */
-static long     jacl_region_bump;
+ * cell and handed back (jacl #159). Region 0 is never handed back (offset 0 is the null sentinel). */
+static int32_t  jacl_region_bump;
 static uint8_t  jacl_region_owner[JACL_NREGIONS];
 static int32_t  jacl_region_free[JACL_NREGIONS];
 
-/* The claimed high-water mark. A failed claim still bumps the cursor (the atomic add happens
- * before the bounds check), so after exhaustion the cursor runs past the heap; everything that
- * walks the bitmap must stop at the heap's end. */
 static uint32_t jacl_region_hwm(void) {
-  long b = __vm_atomic_add((void*)&jacl_region_bump, 0);
-  return b > (long)JACL_HEAP_BYTES ? JACL_HEAP_BYTES : (uint32_t)b;
+  uint32_t b = (uint32_t)__vm_atomic_load32(&jacl_region_bump);
+  uint32_t cap = (uint32_t)__vm_atomic_load32(&jacl_heap_cap);
+  return b > cap ? cap : b;
+}
+
+static uint64_t jacl_dyn_choose_base(void) {
+#ifdef JACL_NATIVE_SHIM
+  return 0;
+#else
+  /* POWERBOX_HEAP_BRK (16384 + 32) is seeded to `1 << size_log2` by synth_manifest_start(..., true). */
+  long brk = *(volatile long *)(uintptr_t)(16384u + 32u);
+  if (brk > 0) {
+    uint64_t b = ((uint64_t)brk + 0xFFFFul) & ~0xFFFFul;
+    return b + JACL_DYN_SBRK_HEADROOM;
+  }
+  /* Bare driver (run_test without _start): start at 32 MiB, well above static BSS. */
+  return 32ul << 20;
+#endif
+}
+
+/* Shared helpers for sched.c, fiber.c, and chan_unir.c (unity-included). */
+static uint64_t jacl_dyn_va_for(uint64_t off) {
+  uint64_t base = jacl_dyn_base ? jacl_dyn_base : jacl_dyn_choose_base();
+  return base ? base + off : 0;
+}
+
+static void *jacl_dyn_map_slot(uint64_t off, uint32_t len) {
+  if (!jacl_dyn_enabled || !jacl_dyn_base) return 0;
+  uint64_t addr = jacl_dyn_base + off;
+  if (__vm_map((long)addr, (long)len, 3) != 0) return 0;
+  return (void *)(uintptr_t)addr;
 }
 
 /* per-worker (per-vCPU) heap: a current bump region + exact-size free lists. Only the
@@ -133,8 +188,8 @@ static inline uint32_t* free_next_slot(JaclObj* o) { return (uint32_t*)((uint8_t
 
 static inline uint32_t round_granule(uint32_t n) { return (n + (JACL_GRANULE - 1)) & ~(JACL_GRANULE - 1); }
 
-static inline void startbit_set(uint32_t off)   { uint32_t g = off / JACL_GRANULE; jacl_startmap[g >> 3] |=  (uint8_t)(1u << (g & 7)); }
-static inline int  startbit_test(uint32_t off)  { uint32_t g = off / JACL_GRANULE; return (jacl_startmap[g >> 3] >> (g & 7)) & 1; }
+static inline void startbit_set(uint32_t off)   { uint32_t g = off / JACL_GRANULE; jacl_startmap_base[g >> 3] |=  (uint8_t)(1u << (g & 7)); }
+static inline int  startbit_test(uint32_t off)  { uint32_t g = off / JACL_GRANULE; return (jacl_startmap_base[g >> 3] >> (g & 7)) & 1; }
 
 /* ---- in-window shadow root stack & C allocation pin stack (jacl_impl#304) ----
  * Replaces retired temen `gc.roots`: each worker holds the head of its currently-running
@@ -197,7 +252,40 @@ void jacl_heap_init(void) {
    * jacl_sched_self), so set it rather than trust the engine's seed: a §14 child domain's root
    * vCPU is not seeded 0 by every engine (the tree-walker numbers vCPUs across domains). */
   __vm_vcpu_tls_set(0);
-  jacl_region_bump = 0;
+#if !JACL_HEAP_FIXED
+  if (jacl_dyn_enabled && jacl_heap_base) {
+    memset(jacl_startmap_base, 0, jacl_startmap_mapped);
+  } else {
+    uint64_t base = jacl_dyn_choose_base();
+    uint32_t sm_init = 65536u;
+    if (base &&
+        __vm_map((long)(base + JACL_DYN_STARTMAP_OFF), (long)sm_init, 3) == 0 &&
+        __vm_map((long)(base + JACL_DYN_HEAP_OFF), (long)JACL_HEAP_INIT_BYTES, 3) == 0) {
+      jacl_dyn_base = base;
+      jacl_dyn_enabled = 1;
+      jacl_startmap_base = (uint8_t *)(uintptr_t)(base + JACL_DYN_STARTMAP_OFF);
+      jacl_startmap_mapped = sm_init;
+      jacl_heap_base = (uint8_t *)(uintptr_t)(base + JACL_DYN_HEAP_OFF);
+      __vm_atomic_store32(&jacl_heap_cap, (int32_t)JACL_HEAP_INIT_BYTES);
+    } else {
+      jacl_dyn_enabled = 0;
+      jacl_heap_base = jacl_heap_static;
+      jacl_startmap_base = jacl_startmap_static;
+      jacl_startmap_mapped = (uint32_t)sizeof(jacl_startmap_static);
+      __vm_atomic_store32(&jacl_heap_cap, (int32_t)JACL_HEAP_STATIC_BYTES);
+      memset(jacl_startmap_static, 0, sizeof(jacl_startmap_static));
+    }
+  }
+#else
+  jacl_dyn_enabled = 0;
+  jacl_heap_base = jacl_heap_static;
+  jacl_startmap_base = jacl_startmap_static;
+  jacl_startmap_mapped = (uint32_t)sizeof(jacl_startmap_static);
+  __vm_atomic_store32(&jacl_heap_cap, (int32_t)JACL_HEAP_STATIC_BYTES);
+  memset(jacl_startmap_static, 0, sizeof(jacl_startmap_static));
+#endif
+  __vm_atomic_store32(&jacl_region_bump, 0);
+  __vm_atomic_store32(&jacl_heap_grow_lock, 0);
   for (int w = 0; w < JACL_MAX_WORKERS; w++) {
     jacl_worker[w].bump = 0;
     jacl_worker[w].limit = 0;
@@ -206,7 +294,6 @@ void jacl_heap_init(void) {
     jacl_pin_sp[w] = 0;
     jacl_pin_depth[w] = 0;
   }
-  memset(jacl_startmap, 0, sizeof(jacl_startmap));
   memset(jacl_region_owner, 0, sizeof(jacl_region_owner));
   memset(jacl_region_free, 0, sizeof(jacl_region_free));
   /* quiesce state: the main thread is worker 0 and joins the quiesce set */
@@ -220,13 +307,71 @@ void jacl_heap_init(void) {
 /* temen-llvm rejects a *constant* ptrtoint of a global address; route the cast
    through a noinline helper so it is a runtime instruction (Phase-0 finding). */
 __attribute__((noinline)) static long jacl_pti(void *p) { return (long)p; }
-long jacl_heap_lo(void) { return jacl_pti(&jacl_heap_mem[0]); }
-long jacl_heap_hi(void) { return jacl_pti(&jacl_heap_mem[JACL_HEAP_BYTES]); }
+long jacl_heap_lo(void) {
+  if (!jacl_heap_base) jacl_heap_init();
+  return jacl_pti(jacl_heap_base);
+}
+long jacl_heap_hi(void) {
+  if (!jacl_heap_base) jacl_heap_init();
+  return jacl_pti(jacl_heap_base + (uint32_t)__vm_atomic_load32(&jacl_heap_cap));
+}
+
+/* Grow the dynamic vm_map heap by at least `min_bytes` (geometrically up to 16 MiB chunks,
+ * shrinking the step if host Budget.mem rejects a large chunk). Returns 1 if capacity grew. */
+static int jacl_heap_grow(uint32_t min_bytes, uint32_t seen_cap) {
+#if JACL_HEAP_FIXED
+  (void)min_bytes; (void)seen_cap;
+  return 0;
+#else
+  if (!jacl_dyn_enabled) return 0;
+  while (__vm_atomic_cas32(&jacl_heap_grow_lock, 0, 1) != 0) {}
+  uint32_t cur = (uint32_t)__vm_atomic_load32(&jacl_heap_cap);
+  if (cur > seen_cap) {
+    __vm_atomic_store32(&jacl_heap_grow_lock, 0);
+    return 1;
+  }
+  uint32_t need = (min_bytes + (JACL_REGION_BYTES - 1)) & ~(JACL_REGION_BYTES - 1);
+  if (need < JACL_REGION_BYTES) need = JACL_REGION_BYTES;
+  if (cur >= JACL_HEAP_MAX_BYTES || need > JACL_HEAP_MAX_BYTES - cur) {
+    __vm_atomic_store32(&jacl_heap_grow_lock, 0);
+    return 0;
+  }
+  uint32_t avail = JACL_HEAP_MAX_BYTES - cur;
+  uint32_t delta = cur < (16u << 20) ? cur : (16u << 20);
+  if (delta < need) delta = need;
+  if (delta > avail) delta = avail;
+  int ok = 0;
+  while (delta >= need) {
+    uint32_t next_cap = cur + delta;
+    uint32_t sm_need = ((next_cap / JACL_GRANULE / 8u) + 0xFFFFu) & ~0xFFFFu;
+    int sm_ok = 1;
+    if (sm_need > jacl_startmap_mapped) {
+      uint32_t sm_add = sm_need - jacl_startmap_mapped;
+      if (__vm_map((long)(jacl_dyn_base + JACL_DYN_STARTMAP_OFF + jacl_startmap_mapped),
+                   (long)sm_add, 3) == 0) {
+        jacl_startmap_mapped = sm_need;
+      } else {
+        sm_ok = 0;
+      }
+    }
+    if (sm_ok && __vm_map((long)(jacl_dyn_base + JACL_DYN_HEAP_OFF + cur), (long)delta, 3) == 0) {
+      __vm_atomic_store32(&jacl_heap_cap, (int32_t)next_cap);
+      ok = 1;
+      break;
+    }
+    if (delta == need) break;
+    uint32_t half = (delta / 2u) & ~(JACL_REGION_BYTES - 1);
+    delta = half >= need ? half : need;
+  }
+  __vm_atomic_store32(&jacl_heap_grow_lock, 0);
+  return ok;
+#endif
+}
 
 /* Claim `bytes` (rounded up to whole regions) from the shared pool: a run of regions a
- * sweep handed back, else fresh ones from a single atomic bump — the only cross-worker
- * synchronization on the allocation path. Marks each claimed region as owned by `w` and
- * returns the base offset, or JACL_REGION_NONE when the pool is exhausted. */
+ * sweep handed back, else fresh ones from a single CAS bump (never overshoots jacl_heap_cap).
+ * Marks each claimed region as owned by `w` and returns the base offset, or JACL_REGION_NONE
+ * when the currently committed pool is exhausted. */
 static uint32_t jacl_grab_regions(int w, uint32_t bytes) {
   uint32_t need = round_granule(bytes);
   need = (need + (JACL_REGION_BYTES - 1)) & ~(JACL_REGION_BYTES - 1);
@@ -245,14 +390,17 @@ static uint32_t jacl_grab_regions(int w, uint32_t bytes) {
     for (uint32_t i = 0; i < got; i++) __vm_atomic_store32(&jacl_region_free[r + i], 1);
     r += got;
   }
-  /* 2. fresh regions past the cursor */
-  long base = __vm_atomic_add((void*)&jacl_region_bump, (long)need);
-  if (base < 0 || base + (long)need > (long)(JACL_NREGIONS * JACL_REGION_BYTES))
-    return JACL_REGION_NONE;
-  uint32_t b = (uint32_t)base;
-  for (uint32_t off = b; off < b + need; off += JACL_REGION_BYTES)
-    jacl_region_owner[off / JACL_REGION_BYTES] = (uint8_t)w;
-  return b;
+  /* 2. fresh regions past the cursor (CAS so a failed claim never skips regions before growth) */
+  for (;;) {
+    uint32_t cap = (uint32_t)__vm_atomic_load32(&jacl_heap_cap);
+    uint32_t cur = (uint32_t)__vm_atomic_load32(&jacl_region_bump);
+    if (cur > cap || need > cap - cur) return JACL_REGION_NONE;
+    if (__vm_atomic_cas32(&jacl_region_bump, (int32_t)cur, (int32_t)(cur + need)) == (int32_t)cur) {
+      for (uint32_t off = cur; off < cur + need; off += JACL_REGION_BYTES)
+        jacl_region_owner[off / JACL_REGION_BYTES] = (uint8_t)w;
+      return cur;
+    }
+  }
 }
 
 /* noinline is load-bearing for conservative GC: if the allocator is inlined into
@@ -279,7 +427,7 @@ static uint32_t jacl_alloc_off(uint32_t cell) {
   /* 1. exact-size free list — reuse a swept cell (single-owner, no lock) */
   if (cls <= JACL_NCLASS && wh->freelist[cls]) {
     uint32_t off = wh->freelist[cls];
-    JaclObj* fo = (JaclObj*)&jacl_heap_mem[off];
+    JaclObj* fo = (JaclObj*)&jacl_heap_base[off];
     wh->freelist[cls] = *free_next_slot(fo);
     return off;
   }
@@ -293,13 +441,21 @@ static uint32_t jacl_alloc_off(uint32_t cell) {
   if (cell > JACL_REGION_BYTES) {
     uint32_t base = jacl_grab_regions(w, cell);
     if (base == JACL_REGION_NONE) return 0;
-    /* base==0 is unreachable here: small allocations always claim region 0 first, and
-     * region 0 is never handed back. */
+    if (base == 0) {
+      /* Region 0 reserves offset 0 as the null sentinel; never place a large cell at offset 0. */
+      base = jacl_grab_regions(w, cell);
+      if (base == JACL_REGION_NONE) return 0;
+    }
     return base;
   }
   /* 4. refill: claim a fresh region from the shared pool, then bump */
   uint32_t base = jacl_grab_regions(w, JACL_REGION_BYTES);
   if (base == JACL_REGION_NONE) return 0;
+  if (base == 0 && JACL_GRANULE + cell > JACL_REGION_BYTES) {
+    /* Region 0 only has (JACL_REGION_BYTES - JACL_GRANULE) usable bytes; take a full region. */
+    base = jacl_grab_regions(w, JACL_REGION_BYTES);
+    if (base == JACL_REGION_NONE) return 0;
+  }
   wh->limit = base + JACL_REGION_BYTES;
   wh->bump  = (base == 0) ? JACL_GRANULE : base;   /* reserve offset 0 as the null sentinel */
   uint32_t off = wh->bump;
@@ -399,22 +555,27 @@ __attribute__((noinline, noreturn)) static void jacl_heap_exhausted(void) { __bu
 
 __attribute__((noinline))
 void* jacl_alloc(uint32_t obj_type, uint32_t payload) {
+  if (!jacl_heap_base) jacl_heap_init();
   uint32_t cell = round_granule((uint32_t)sizeof(JaclObj) + payload);
   jacl_gc_safepoint();                                 /* yield if another worker is collecting */
   uint32_t off = jacl_alloc_off(cell);
   for (int tries = 0; !off && tries < 64; tries++) {
-    /* Out of room: a stop-the-world, conservative, non-moving collection. We become the
-     * collector (quiescing every other worker — each suspends its task and parks its
-     * vCPU) or yield while another worker collects; gc.roots then scans all suspended
-     * fibers + us, so every live root is found without precise stack maps. */
+    /* Out of room: first run a stop-the-world collection; if that leaves no fit, grow the
+     * vm_map-backed heap (jacl_impl#161) and retry before trapping in jacl_heap_exhausted. */
+    uint32_t seen_cap = (uint32_t)__vm_atomic_load32(&jacl_heap_cap);
     long r = jacl_gc_collect();
     off = jacl_alloc_off(cell);
     if (off) break;
-    if (r == 0) break;                                 /* we collected, reclaimed nothing → OOM */
+    if (jacl_heap_grow(cell, seen_cap)) {
+      off = jacl_alloc_off(cell);
+      if (off) break;
+      continue;
+    }
+    if (r == 0) break;                                 /* collected, reclaimed nothing, cannot grow → OOM */
     /* r < 0: another worker collected; retry. r > 0: reclaimed but no fit yet; retry/bound. */
   }
   if (!off) jacl_heap_exhausted();
-  JaclObj* o = (JaclObj*)&jacl_heap_mem[off];
+  JaclObj* o = (JaclObj*)&jacl_heap_base[off];
   o->size = cell;
   o->obj_type = (uint8_t)obj_type;
   o->mark = 0;
@@ -433,13 +594,13 @@ long jacl_live_count(void) {
   uint32_t hi = jacl_region_hwm();                   /* high-water of claimed regions */
   uint32_t nbytes = (hi / JACL_GRANULE + 7) / 8;
   for (uint32_t byte = 0; byte < nbytes; byte++) {
-    uint8_t bits = jacl_startmap[byte];
+    uint8_t bits = jacl_startmap_base[byte];
     if (!bits) continue;
     for (uint32_t b = 0; b < 8; b++) {
       if (!(bits & (1u << b))) continue;
       uint32_t off = (byte * 8 + b) * JACL_GRANULE;
       if (off >= hi) break;
-      JaclObj* o = (JaclObj*)&jacl_heap_mem[off];
+      JaclObj* o = (JaclObj*)&jacl_heap_base[off];
       if (o->obj_type != JOBJ_FREE) n++;
     }
   }
@@ -475,7 +636,7 @@ static void mark_push_word(long word) {
   }
   uint32_t soff = g * JACL_GRANULE;
   if (!startbit_test(soff)) return;
-  JaclObj* o = (JaclObj*)&jacl_heap_mem[soff];
+  JaclObj* o = (JaclObj*)&jacl_heap_base[soff];
   if (off >= soff + o->size) return;               /* candidate lies past this object */
   if (o->obj_type == JOBJ_FREE || o->mark) return;
   o->mark = 1;
@@ -499,7 +660,7 @@ void jacl_gc_mark_word(long w) {
 }
 
 static inline void mark_trace(uint32_t off) {
-  JaclObj* o = (JaclObj*)&jacl_heap_mem[off];
+  JaclObj* o = (JaclObj*)&jacl_heap_base[off];
   if (o->obj_type != JOBJ_NODE && o->obj_type != JOBJ_FUNC) return;   /* BLOBs have no outgoing pointers */
   /* conservative trace: scan payload words for candidate object-starts */
   uint8_t* p = (uint8_t*)jacl_obj_payload(o);
@@ -527,11 +688,11 @@ __attribute__((noinline)) static void mark_rescan(void) {
     mark_overflow = 0;
     uint32_t hi = jacl_region_hwm();
     for (uint32_t byte = 0; byte < (hi / JACL_GRANULE + 7) / 8; byte++) {
-      uint8_t bits = jacl_startmap[byte];
+      uint8_t bits = jacl_startmap_base[byte];
       for (uint32_t b = 0; bits && b < 8; b++) {
         if (!(bits & (1u << b))) continue;
         uint32_t off = (byte * 8 + b) * JACL_GRANULE;
-        if (!((JaclObj*)&jacl_heap_mem[off])->mark) continue;
+        if (!((JaclObj*)&jacl_heap_base[off])->mark) continue;
         mark_trace(off);
         while (mark_sp) mark_trace(mark_stack[--mark_sp]);
       }
@@ -548,7 +709,7 @@ static void mark_drain(void) {
 /* Hand regions [r, r+k) back to the pool (world stopped): clear their start bits, and retire
  * any worker's bump region among them — that worker refills on its next allocation. */
 static void jacl_release_regions(uint32_t r, uint32_t k) {
-  memset(&jacl_startmap[r * (JACL_REGION_BYTES / JACL_GRANULE / 8)], 0,
+  memset(&jacl_startmap_base[r * (JACL_REGION_BYTES / JACL_GRANULE / 8)], 0,
          k * (JACL_REGION_BYTES / JACL_GRANULE / 8));
   for (int w = 0; w < JACL_MAX_WORKERS; w++) {
     uint32_t lim = jacl_worker[w].limit;
@@ -574,13 +735,13 @@ static long jacl_gc_collect_stw(void) {
   uint32_t nbytes = (hi / JACL_GRANULE + 7) / 8;
   /* 1. clear marks (walk the start bitmap) */
   for (uint32_t byte = 0; byte < nbytes; byte++) {
-    uint8_t bits = jacl_startmap[byte];
+    uint8_t bits = jacl_startmap_base[byte];
     if (!bits) continue;
     for (uint32_t b = 0; b < 8; b++) {
       if (!(bits & (1u << b))) continue;
       uint32_t off = (byte * 8 + b) * JACL_GRANULE;
       if (off >= hi) break;
-      ((JaclObj*)&jacl_heap_mem[off])->mark = 0;
+      ((JaclObj*)&jacl_heap_base[off])->mark = 0;
     }
   }
   /* 2. Walk every worker's active in-window shadow-root chain and C allocation pin stack
@@ -611,7 +772,7 @@ static long jacl_gc_collect_stw(void) {
   for (uint32_t r = 0; r < hi / JACL_REGION_BYTES; ) {
     uint32_t base = r * JACL_REGION_BYTES;
     if (jacl_region_free[r]) { r++; continue; }
-    JaclObj* head = (JaclObj*)&jacl_heap_mem[base];
+    JaclObj* head = (JaclObj*)&jacl_heap_base[base];
     if (startbit_test(base) && head->size > JACL_REGION_BYTES) {   /* a large cell's own run */
       uint32_t span = (head->size + JACL_REGION_BYTES - 1) / JACL_REGION_BYTES;
       if (!head->mark) { swept++; released += span; jacl_release_regions(r, span); }
@@ -621,11 +782,11 @@ static long jacl_gc_collect_stw(void) {
     uint32_t live = 0;
     for (int pass = 0; pass < 2; pass++) {   /* 0: free the dead, count the live; 1: free lists */
       for (uint32_t byte = base / JACL_GRANULE / 8; byte < base / JACL_GRANULE / 8 + rbytes; byte++) {
-        uint8_t bits = jacl_startmap[byte];
+        uint8_t bits = jacl_startmap_base[byte];
         for (uint32_t b = 0; bits && b < 8; b++) {
           if (!(bits & (1u << b))) continue;
           uint32_t off = (byte * 8 + b) * JACL_GRANULE;
-          JaclObj* o = (JaclObj*)&jacl_heap_mem[off];
+          JaclObj* o = (JaclObj*)&jacl_heap_base[off];
           if (pass == 0) {
             if (o->obj_type == JOBJ_FREE) continue;
             if (!o->mark) { o->obj_type = JOBJ_FREE; swept++; continue; }

@@ -141,7 +141,7 @@ fn cmd_run(args: &[String]) -> ! {
 
     // Link against the translated runtime + extern catalog; powerbox; instantiate.
     eprintln!("jacl-temen: translating runtime…");
-    let rt = jacl_runtime_harness::translate_runtime();
+    let rt = jacl_runtime_harness::runtime_for_program(&program, false);
     let cat = jacl_runtime_harness::translate_catalog();
     // Retain the runtime's manifest capability imports through link (post-IMPORTS.md-phase-4;
     // docs/TEMEN_IMPORT_MIGRATION_ASK.md), wrap the program entry (its func 0) in the paramless
@@ -159,15 +159,11 @@ fn cmd_run(args: &[String]) -> ! {
     let entry = linked
         .resolve_export("__jacl_entry")
         .unwrap_or_else(|| die("entry export missing after link"));
-    let module = temen_ir::synth_manifest_start(linked, entry, false)
+    let mut module = temen_ir::synth_manifest_start(linked, entry, true)
         .unwrap_or_else(|e| die(&format!("powerbox: {e}")));
-    let imports = temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("read", temen_run::HostCap::stdin())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(4));
+    let _ = jacl_runtime_harness::prune_linked_image(&mut module, &[])
+        .unwrap_or_else(|e| die(&e));
+    let imports = jacl_runtime_harness::default_imports();
     let inst = temen_run::instantiate_with_imports(module, imports)
         .unwrap_or_else(|e| die(&format!("instantiate: {e}")));
 

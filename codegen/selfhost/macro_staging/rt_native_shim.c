@@ -1,6 +1,7 @@
 /* Native single-threaded stubs for the TEMEN __vm_* intrinsics, so the runtime's
  * value/string/collection subset (and the syn_rt codec) can be unit-tested off-TEMEN.
  * Atomics become plain ops (single-threaded); wait/notify/suspend/gc_roots are inert. */
+#define JACL_NATIVE_SHIM 1
 #include <stdint.h>
 long __vm_vcpu_tls_get(void) { return 0; }
 void __vm_vcpu_tls_set(long v) { (void)v; }
@@ -12,6 +13,7 @@ int  __vm_atomic_cas32(void *p, int e, int d) { int *q = p; int o = *q; if (o ==
 int  __vm_notify(void *p, int n) { (void)p; (void)n; return 0; }
 int  __vm_wait32(void *p, int e, long t) { (void)p; (void)e; (void)t; return 1; }
 long __vm_fiber_suspend(long v) { (void)v; return 0; }
+long __vm_map(long off, long len, int prot) { (void)off; (void)len; (void)prot; return -1; }
 /* Inert stubs — caps/fibers/threads the codec never invokes (pulled in by the unity). */
 int  __vm_cap_resolve(const char *name, long len) { (void)name; (void)len; return -1; }
 int  __vm_cap_list(void *buf, long cap) { (void)buf; (void)cap; return 0; }

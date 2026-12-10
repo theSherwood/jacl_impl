@@ -109,7 +109,7 @@ fn main() {
         let _ = temen_ir::stub_unreachable_funcs(&mut linked, &[entry]);
         let _ = temen_ir::prune_unused_imports(&mut linked);
     }
-    let module = temen_ir::synth_manifest_start(linked, entry, false).expect("powerbox");
+    let module = temen_ir::synth_manifest_start(linked, entry, true).expect("powerbox");
 
     let bytes = temen_encode::encode_module(&module);
     std::fs::write(&out_path, &bytes).expect("write .temen");

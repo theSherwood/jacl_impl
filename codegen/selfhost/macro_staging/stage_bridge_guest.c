@@ -35,6 +35,39 @@ extern unsigned char *synrt_take_result(size_t *len);
 extern size_t synrt_build_symtab(unsigned char *out, size_t cap);
 extern unsigned long synrt_macro_dstack_base(void);
 extern unsigned char synrt_window_log2(void);
+extern void synrt_set_window_log2(unsigned char n);
+
+/* Resolve the parent domain's window size_log2 (cached via `synrt_set_window_log2`). The §22 Jit
+ * capability compiles only a unit declaring this domain's exact memory size, which can shrink or
+ * grow with the runtime's static footprint or host RunConfig; probing once with a minimal empty
+ * unit keeps macro staging and `[interpret ...]` independent of any hardcoded default. */
+unsigned char synrt_resolve_window_log2(void) {
+  unsigned char cached = synrt_window_log2();
+  if (cached) return cached;
+  unsigned char none[1] = {0};
+  for (uint8_t l = 16; l <= 40; l++) {
+    IrModule *probe = irb_module_new();
+    IrType p[] = {IRB_I64, IRB_I64};
+    IrType r[] = {IRB_I64};
+    IrFunc *f = irb_func_new(probe, p, 2, r, 1);
+    IrBlock b = irb_block(f, p, 2);
+    IrVal z = irb_const_i64(f, b, 0);
+    irb_return(f, b, &z, 1);
+    irb_set_memory(probe, l);
+    size_t len = 0;
+    uint8_t *bytes = irb_to_encoded(probe, &len);
+    irb_module_free(probe);
+    if (!bytes) break;
+    long code = __vm_jit_compile_linked(bytes, (long)len, none, 1);
+    free(bytes);
+    if (code >= 0) {
+      __vm_jit_release(code);
+      synrt_set_window_log2(l);
+      return l;
+    }
+  }
+  return 25;
+}
 
 /* The shell's table of its runtime's functions, when a macro stages on that runtime, live
  * (jacl_install_temen_stage_hook_live); NULL on the compiler card, whose staging runtime each run
@@ -58,7 +91,7 @@ static const char *jacl_stage_macro_on_temen_guest(MacroEntry *entry, AstNode *c
                                          errbuf, sizeof errbuf);
   if (!m) return errbuf[0] ? errbuf : "staged codegen failed";
   /* Declare the parent window so the object clears the Jit memory-match precondition (§3d). */
-  irb_set_memory(m, synrt_window_log2());
+  irb_set_memory(m, synrt_resolve_window_log2());
   int leaf = irb_module_is_leaf(m);
   size_t mlen = 0;
   uint8_t *mbytes = irb_to_encoded(m, &mlen);

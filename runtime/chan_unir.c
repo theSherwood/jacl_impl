@@ -12,11 +12,10 @@
 #define JACL_UNIR_SLOT 1024u
 
 /* Where this vat maps edge regions: page-aligned window space that holds nothing else, which
- * the unir binding requires. Each channel maps its region twice (one 64 KiB page each at the
- * default capacity), so 8 MiB holds about 60 channels; the binding never unmaps
- * (docs/UNIR_CHANNELS.md, Later). */
-#define JACL_UNIR_MAP_BYTES (8u << 20)
-static uint8_t jacl_unir_map[JACL_UNIR_MAP_BYTES] __attribute__((aligned(65536)));
+ * the unir binding requires. Placed in reserved VA space above the dynamic GC heap
+ * (`JACL_DYN_UNIR_MAP_OFF` in heap_gc.c) so it costs zero static BSS and zero anonymous pages:
+ * `SharedRegion` mappings alias pages directly into this range on demand (jacl_impl#161). */
+#define JACL_UNIR_MAP_BYTES (16u << 20)
 
 static void unir_lock(int32_t *l) {
   while (__vm_atomic_cas32(l, 0, 1) != 0) {}
@@ -35,10 +34,17 @@ static void unir_unlock(int32_t *l) { __vm_atomic_store32(l, 0); }
  * functions are left out, and the runtime's own allocations through them go to the application's.
  * A program links the unit once, so one of its units defines the heap. */
 #ifndef JACL_UNIR_APP_HEAP
-#define JACL_UNIR_POOL_BYTES (4u << 20)
+#ifndef JACL_UNIR_POOL_BYTES
+#define JACL_UNIR_POOL_BYTES (512u << 10)
+#endif
+#define JACL_UNIR_POOL_MAX_BYTES (16u << 20)
+#define JACL_UNIR_POOL_SLAB      (1u << 20)
 #define JACL_UNIR_CLASSES 15
-static uint8_t jacl_unir_pool[JACL_UNIR_POOL_BYTES] __attribute__((aligned(16)));
+static uint8_t  jacl_unir_pool_static[JACL_UNIR_POOL_BYTES] __attribute__((aligned(16)));
+static uint8_t *jacl_unir_pool_base;
+static uint32_t jacl_unir_pool_cap;
 static uint32_t jacl_unir_pool_used;
+static int      jacl_unir_pool_dyn;
 static void *jacl_unir_free[JACL_UNIR_CLASSES];
 static int32_t jacl_unir_pool_lock;   /* the pool's free lists and bump pointer */
 
@@ -48,16 +54,38 @@ static int unir_class(uint64_t size) {
   return -1;
 }
 
+static int unir_pool_ensure(uint32_t need) {
+  if (!jacl_unir_pool_base) {
+    void *p = jacl_dyn_map_slot(JACL_DYN_UNIR_POOL_OFF, JACL_UNIR_POOL_SLAB);
+    if (p) {
+      jacl_unir_pool_base = (uint8_t *)p;
+      jacl_unir_pool_cap = JACL_UNIR_POOL_SLAB;
+      jacl_unir_pool_dyn = 1;
+    } else {
+      jacl_unir_pool_base = jacl_unir_pool_static;
+      jacl_unir_pool_cap = JACL_UNIR_POOL_BYTES;
+      jacl_unir_pool_dyn = 0;
+    }
+  }
+  while (jacl_unir_pool_used + need > jacl_unir_pool_cap) {
+    if (!jacl_unir_pool_dyn || jacl_unir_pool_cap >= JACL_UNIR_POOL_MAX_BYTES) return 0;
+    if (!jacl_dyn_map_slot(JACL_DYN_UNIR_POOL_OFF + jacl_unir_pool_cap, JACL_UNIR_POOL_SLAB)) return 0;
+    jacl_unir_pool_cap += JACL_UNIR_POOL_SLAB;
+  }
+  return 1;
+}
+
 void *unir_host_alloc(uint64_t size, uint64_t align) {
   int k = unir_class(size);
   if (k < 0 || align > 16) return 0;
+  uint32_t sz = 16u << k;
   unir_lock(&jacl_unir_pool_lock);
   void *p = jacl_unir_free[k];
   if (p) {
     jacl_unir_free[k] = *(void **)p;
-  } else if (jacl_unir_pool_used + (16u << k) <= JACL_UNIR_POOL_BYTES) {
-    p = jacl_unir_pool + jacl_unir_pool_used;
-    jacl_unir_pool_used += 16u << k;
+  } else if (unir_pool_ensure(sz)) {
+    p = jacl_unir_pool_base + jacl_unir_pool_used;
+    jacl_unir_pool_used += sz;
   }
   unir_unlock(&jacl_unir_pool_lock);
   return p;
@@ -187,8 +215,8 @@ static const char *vat_note_open(unir_vat *vat, const char *name, uint32_t len) 
  * Under the vat's lock. */
 static unir_vat *unir_vat_get(void) {
   if (!jacl_unir_vat) {
-    uint64_t base = (uint64_t)jacl_fb_pti(jacl_unir_map);
-    if (base & 0xFFFF) return 0;
+    uint64_t base = jacl_dyn_va_for(JACL_DYN_UNIR_MAP_OFF);
+    if (!base || (base & 0xFFFF)) return 0;
     uint64_t end = base + JACL_UNIR_MAP_BYTES;
     jacl_unir_vat = unir_vat_child(base, end);
     if (!jacl_unir_vat) jacl_unir_vat = unir_vat_root(base, end);

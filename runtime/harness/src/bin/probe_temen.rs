@@ -63,7 +63,7 @@ fn link_program(prog: &PathBuf) -> Module {
     ])
     .expect("link");
     let entry = linked.resolve_export("__jacl_entry").expect("entry export missing after link");
-    temen_ir::synth_manifest_start(linked, entry, false).expect("powerbox")
+    temen_ir::synth_manifest_start(linked, entry, true).expect("powerbox")
 }
 
 /// Is this CapCall a shape the *bytecode* engine declines? (Mirrors

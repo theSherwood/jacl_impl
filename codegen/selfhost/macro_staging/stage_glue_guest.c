@@ -32,10 +32,10 @@ unsigned long synrt_macro_dstack_base(void) { return (unsigned long)(void *)g_ma
 
 /* The compiler guest's window size_log2, which the staged-macro object must declare to satisfy the
  * `Jit` memory-match precondition (temen-run: object.memory.size_log2 must equal the parent window).
- * The on-ramp bakes it into this .temen at translate time; the default matches this build (32 MiB),
- * and a host that knows the instantiated size can override it via `synrt_set_window_log2` (e.g. the
- * emit driver from argv, mirroring peval_jit). See docs/TEMEN_GUEST_JIT_STAGING.md §3d. */
-static unsigned char g_window_log2 = 25;
+ * Left unset (0) by default so `synrt_resolve_window_log2` probes the instantiated window once at
+ * first JIT compile; a caller that already knows the window (e.g. `repl_guest.c`) can set it via
+ * `synrt_set_window_log2`. See docs/TEMEN_GUEST_JIT_STAGING.md §3d. */
+static unsigned char g_window_log2 = 0;
 void synrt_set_window_log2(unsigned char n) { if (n) g_window_log2 = n; }
 unsigned char synrt_window_log2(void) { return g_window_log2; }
 
