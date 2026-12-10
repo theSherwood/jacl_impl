@@ -21,9 +21,10 @@ use std::path::Path;
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let app_heap = args.iter().any(|a| a == "--app-heap");
-    args.retain(|a| a != "--app-heap");
+    let pic = args.iter().any(|a| a == "--pic");
+    args.retain(|a| a != "--app-heap" && a != "--pic");
     let [prog, out] = args.as_slice() else {
-        eprintln!("usage: jacl_units <prog.jacl> <outdir> [--app-heap]");
+        eprintln!("usage: jacl_units <prog.jacl> <outdir> [--app-heap] [--pic]");
         std::process::exit(2)
     };
     let (prog, out) = (Path::new(prog), Path::new(out));
@@ -40,7 +41,15 @@ fn main() {
     } else {
         jacl_runtime_harness::translate_runtime()
     };
-    write(&out.join("jaclrt.temeno"), &temen_encode::encode_unit(&rt.module));
+    let rt_bytes = temen_encode::encode_unit(&rt.module);
+    write(&out.join("jaclrt.temeno"), &rt_bytes);
+    if pic {
+        write(&out.join("libjaclrt.temeno"), &rt_bytes);
+        write(
+            &out.join("libtemen_alloc.temeno"),
+            temen_runtime::LIBTEMEN_ALLOC_BYTES,
+        );
+    }
     let unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../unir/unir_cabi.temeno");
     let bytes = std::fs::read(unit).unwrap_or_else(|e| panic!("{unit}: {e}"));
     write(&out.join("unir_cabi.temeno"), &bytes);

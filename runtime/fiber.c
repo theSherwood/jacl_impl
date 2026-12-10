@@ -17,16 +17,28 @@
 long __vm_fiber_new(long (*f)(long), void *stack);
 long __vm_fiber_resume(long k, long arg, int *done);
 
-#define JACL_GEN_STACKS      32
-#define JACL_GEN_STACK_BYTES (1u << 16)
-static char           jacl_gen_stacks[JACL_GEN_STACKS][JACL_GEN_STACK_BYTES] __attribute__((aligned(16)));
+#define JACL_GEN_STACKS        32
+#define JACL_GEN_STATIC_STACKS 2
+#define JACL_GEN_STACK_BYTES   (1u << 16)
+static char           jacl_gen_stacks_static[JACL_GEN_STATIC_STACKS][JACL_GEN_STACK_BYTES] __attribute__((aligned(16)));
+static void          *jacl_gen_stack_ptr[JACL_GEN_STACKS];
 static JaclRootFrame *jacl_gen_roots[JACL_GEN_STACKS];
 static int            jacl_gen_stack_next;
 
-/* Grab the next fiber data stack from the pool (-1 when exhausted). */
+/* Grab the next fiber data stack from the pool (-1 when exhausted). In dynamic mode each 64 KiB
+ * slot is committed on first use via __vm_map; otherwise falls back to the small static pool. */
 static int jacl_grab_fiber_stack(void) {
   if (jacl_gen_stack_next >= JACL_GEN_STACKS) return -1;
-  int slot = jacl_gen_stack_next++;
+  int slot = jacl_gen_stack_next;
+  if (!jacl_gen_stack_ptr[slot]) {
+    void *p = jacl_dyn_map_slot(JACL_DYN_GEN_OFF + (uint64_t)slot * JACL_GEN_STACK_BYTES, JACL_GEN_STACK_BYTES);
+    if (!p) {
+      if (slot >= JACL_GEN_STATIC_STACKS) return -1;
+      p = jacl_gen_stacks_static[slot];
+    }
+    jacl_gen_stack_ptr[slot] = p;
+  }
+  jacl_gen_stack_next++;
   jacl_gen_roots[slot] = 0;
   return slot;
 }
@@ -44,7 +56,7 @@ void jacl_fiber_mark_roots(void) {
 JaclVal jacl_gen_new(JaclVal fnref, JaclVal arg) {
   int slot = jacl_grab_fiber_stack();
   if (slot < 0) return jaclrt_error();
-  long h = __vm_fiber_new((long (*)(long))(uintptr_t)(uint64_t)fnref, jacl_gen_stacks[slot]);
+  long h = __vm_fiber_new((long (*)(long))(uintptr_t)(uint64_t)fnref, jacl_gen_stack_ptr[slot]);
   JACL_ROOTS_1(arg);
   JaclObj *o = (JaclObj *)jacl_alloc(JOBJ_FUNC, 40);
   int32_t *p = (int32_t *)jacl_obj_payload(o);

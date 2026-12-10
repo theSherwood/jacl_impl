@@ -36,3 +36,11 @@ fn gc_mark_stack_overflow_keeps_everything_reachable() {
     assert_eq!(run_test("test_gc_mark_overflow.c", 0), 175,
         "every leaf behind a fan wider than the mark stack must survive collection intact");
 }
+
+/// jacl #161: when the host grants `AddressSpace` + reserved VA, the GC heap grows past the old
+/// 16 MiB static cap via `__vm_map` (24 MiB live across a full STW collection, interp == JIT).
+#[test]
+fn gc_grows_past_16mib() {
+    assert_eq!(run_test("test_gc_grow.c", 0), 161,
+        "a live heap > 16 MiB must grow dynamically via __vm_map and survive GC intact");
+}

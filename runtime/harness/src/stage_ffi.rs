@@ -108,13 +108,11 @@ fn stage_run(module_bytes: &[u8], stdin_bytes: &[u8]) -> Result<Vec<u8>, String>
     let entry = linked
         .resolve_export("__jacl_entry")
         .ok_or_else(|| "entry export missing after link".to_string())?;
-    let module = temen_ir::synth_manifest_start(linked, entry, false)
+    let mut module = temen_ir::synth_manifest_start(linked, entry, true)
         .map_err(|e| format!("powerbox: {e}"))?;
+    let _ = crate::prune_linked_image(&mut module, &[])?;
 
-    let imports = temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("read", temen_run::HostCap::stdin());
+    let imports = crate::default_imports();
     let inst = temen_run::instantiate_with_imports(module, imports)
         .map_err(|e| format!("instantiate: {e}"))?;
     let run = inst.call_with_stdin(stdin_bytes).map_err(|e| format!("run: {e}"))?;

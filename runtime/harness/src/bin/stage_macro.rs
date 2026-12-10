@@ -75,13 +75,12 @@ fn main() {
     let entry = linked
         .resolve_export("__jacl_entry")
         .unwrap_or_else(|| die("entry export missing after link"));
-    let module = temen_ir::synth_manifest_start(linked, entry, false)
+    let mut module = temen_ir::synth_manifest_start(linked, entry, true)
         .unwrap_or_else(|e| die(&format!("powerbox: {e}")));
+    let _ = jacl_runtime_harness::prune_linked_image(&mut module, &[])
+        .unwrap_or_else(|e| die(&e));
 
-    let imports = temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("read", temen_run::HostCap::stdin());   // synrt_read_arg's read(0) -> seeded stdin
+    let imports = jacl_runtime_harness::default_imports();
     let inst = temen_run::instantiate_with_imports(module, imports)
         .unwrap_or_else(|e| die(&format!("instantiate: {e}")));
 

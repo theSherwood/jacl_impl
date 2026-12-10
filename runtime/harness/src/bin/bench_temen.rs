@@ -54,7 +54,8 @@ fn build_driver() -> PathBuf {
 /// Compile a scenario `.jacl` all the way to an instantiated `Instance` (untimed).
 fn build_instance(
     driver: &Path,
-    rt: &temen_llvm::Translated,
+    rt_unir: &temen_llvm::Translated,
+    rt_core: &temen_llvm::Translated,
     cat: &temen_llvm::Translated,
     scenario: &Path,
 ) -> Result<Instance, String> {
@@ -70,6 +71,11 @@ fn build_instance(
         ));
     }
     let program = jacl_runtime_harness::decode_emitted(&out.stdout)?;
+    let rt = if jacl_runtime_harness::program_uses_unir(&program) {
+        rt_unir
+    } else {
+        rt_core
+    };
 
     let linked = jacl_runtime_harness::link(&[
         LinkUnit {
@@ -92,15 +98,17 @@ fn build_instance(
     let entry = linked
         .resolve_export("__jacl_entry")
         .ok_or_else(|| "entry export missing after link".to_string())?;
-    let module = temen_ir::synth_manifest_start(linked, entry, false)
+    let mut module = temen_ir::synth_manifest_start(linked, entry, true)
         .map_err(|e| format!("powerbox: {e}"))?;
-    let imports = temen_run::Imports::new()
-        .provide("write", temen_run::HostCap::stdout())
-        .provide("read", temen_run::HostCap::stdin())
-        .provide("exit", temen_run::HostCap::exit())
-        .provide("stdin", temen_run::HostCap::stdin())
-        // Channels create Unir edge regions (AddressSpace op 4; docs/UNIR_CHANNELS.md).
-        .provide("vm_region_create", temen_run::HostCap::memory(4));
+    let total_funcs = module.funcs.len();
+    let (stubbed, _pruned_imports) = jacl_runtime_harness::prune_linked_image(&mut module, &[])?;
+    let live_funcs = total_funcs.saturating_sub(stubbed);
+    eprintln!(
+        "  [prune] {}: {live_funcs}/{total_funcs} live funcs ({stubbed} stubbed), window 2^{}",
+        scenario.file_stem().and_then(|s| s.to_str()).unwrap_or("?"),
+        module.memory.map(|m| m.size_log2).unwrap_or(0),
+    );
+    let imports = jacl_runtime_harness::default_imports();
     temen_run::instantiate_with_imports(module, imports).map_err(|e| format!("instantiate: {e}"))
 }
 
@@ -143,11 +151,13 @@ fn main() {
     eprintln!("bench_temen: building codegen driver…");
     let driver = build_driver();
     eprintln!("bench_temen: translating runtime (temen-llvm)…");
-    let rt = jacl_runtime_harness::translate_runtime();
+    let rt_unir = jacl_runtime_harness::translate_runtime();
+    let rt_core = jacl_runtime_harness::translate_runtime_core();
     let cat = jacl_runtime_harness::translate_catalog();
     eprintln!(
-        "bench_temen: runtime translated ({} funcs). iters={iters} warmup={warmup} interp_iters={} interp={}",
-        rt.module.funcs.len(),
+        "bench_temen: runtime translated (core {} funcs, unir {} funcs). iters={iters} warmup={warmup} interp_iters={} interp={}",
+        rt_core.module.funcs.len(),
+        rt_unir.module.funcs.len(),
         interp_iters,
         !no_interp,
     );
@@ -165,7 +175,7 @@ fn main() {
 
     for f in &files {
         let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-        let inst = match build_instance(&driver, &rt, &cat, f) {
+        let inst = match build_instance(&driver, &rt_unir, &rt_core, &cat, f) {
             Ok(i) => i,
             Err(e) => {
                 eprintln!("{:<22} BUILD-FAIL: {}", name, e);
