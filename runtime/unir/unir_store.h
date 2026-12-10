@@ -268,9 +268,12 @@ unir_sync *unir_sync_pull(unir_store *store, const char *name, const char *me,
  * `writer`'s transaction, one at a time and in order, once its puller (UNIR_SYNC_REBASE) has
  * landed the home's version holding the one before; it waits at most `wait` ns for each commit.
  * The home replies once its outcome is durable there, and one sent again gets the outcome it
- * had. A ref the home has no head of it makes this store's head, durably (#442). NULL if a name
- * is not UTF-8. A puller (UNIR_SYNC_REBASE) or a forwarder whose store's own commits share nothing
- * with the home's ref stops: UNIR_SYNC_APART (#552). */
+ * had. `writer` names one monotone sequence of its store's version numbers: a store opened
+ * without a log starts numbering from 0 again and must use a fresh `writer` name on each open,
+ * or the home refuses a mismatched request under a kept seq (#563). A ref the home has no head
+ * of it makes this store's head, durably (#442). NULL if a name is not UTF-8. A puller
+ * (UNIR_SYNC_REBASE) or a forwarder whose store's own commits share nothing with the home's ref
+ * stops: UNIR_SYNC_APART (#552). */
 unir_sync *unir_sync_forward(unir_store *store, const char *name, const char *peer,
                              const char *writer, uint64_t wait, const unir_limits *limits);
 

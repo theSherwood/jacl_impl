@@ -43,7 +43,7 @@ pub fn report(out: &str) -> Option<Vec<i64>> {
 /// whenever stdin may have bytes: the terminal vat waits on it rather than polling stdin.
 pub fn run(
     client: &temen_ir::Module,
-    log2: u8,
+    _log2: u8,
     programs: &[(&str, temen_ir::Module)],
     backend: Backend,
     dir: &Path,
@@ -59,7 +59,7 @@ pub fn run(
         stdin: programs
             .iter()
             .fold(
-                format!("shell 1 {log2} {} {}", size.rows, size.cols),
+                format!("shell 1 {} {}", size.rows, size.cols),
                 |s, (name, _)| format!("{s} {name}"),
             )
             .into_bytes(),

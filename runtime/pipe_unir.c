@@ -20,10 +20,6 @@
  * stage that failed fails the pipeline (pipefail): the value is that stage's own error value,
  * or, if it returned none (it trapped), an error naming it. */
 
-/* A JACL image's declared memory, log2, which a detached child's window must equal. The
- * runtime's statics set it; jacl_impl#161 shrank it from 26 (64 MiB) to 23 (8 MiB). The
- * harness asserts every stage image it builds declares it. */
-#define JACL_STAGE_LOG2 23u
 #define JACL_STAGE_FRAMES 16u
 #define JACL_STAGES_MAX 16
 /* Each stage's fuel, sub-allocated from this vat's (unir spec §12.4): about 10^12 steps, which a
@@ -619,7 +615,7 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     g[ng++] = (unir_grant){"unir.stdout", 11, out[i]};
     g[ng++] = (unir_grant){"unir.stderr", 11, err[i]};
     if (host >= 0) g[ng++] = (unir_grant){"stdout", 6, host};
-    p->child[i] = unir_spawn(vat, module[i], JACL_STAGE_LOG2, (const uint8_t *)fb_data(pay[2 + i]),
+    p->child[i] = unir_spawn(vat, module[i], (const uint8_t *)fb_data(pay[2 + i]),
                              (uint64_t)fb_outer(pay[2 + i]), g, ng, JACL_STAGE_FUEL);
     p->errc[i] = p->child[i] >= 0 ? unir_consumer_open(vat, err[i], JACL_STAGE_FRAMES, JACL_UNIR_SLOT) : 0;
     if (p->child[i] < 0 || !p->errc[i]) break;

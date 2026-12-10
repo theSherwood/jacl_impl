@@ -2378,10 +2378,9 @@ fn pipelines_run_on_temen() {
             let (linked, entry) = emit_and_link_file(&path);
             let image = temen_ir::synth_manifest_child_start(linked, entry, true)
                 .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
-            assert_eq!(
-                image.memory.map(|m| m.size_log2),
-                Some(23),
-                "a stage's window must be pipe_unir.c's JACL_STAGE_LOG2"
+            assert!(
+                matches!(image.memory.map(|m| m.size_log2), Some(22 | 23)),
+                "a stage's window must stay compact (4-8 MiB); unir_spawn sizes from the module"
             );
             (name.to_string(), image)
         })
@@ -2476,7 +2475,6 @@ fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backen
     let (linked, entry) = link_program(path, emit_file(path), with);
     let client = temen_ir::synth_manifest_child_start(linked, entry, true)
         .unwrap_or_else(|e| panic!("synth_manifest_child_start {path}: {e}"));
-    let log2 = client.memory.map(|m| m.size_log2).expect("a window");
     let (vat, helper) = jacl_runtime_harness::node::store_images();
     // The vat's window: its image's and 256 times over (unir e2e/temen/store, ROOT_LOG2).
     let vat_log2 = vat.memory.map(|m| m.size_log2).expect("a window") + 8;
@@ -2495,7 +2493,7 @@ fn serve_twice(path: &str, with: Vec<LinkUnit>, check: impl Fn(temen_run::Backen
             // from (theSherwood/unir#262).
             let config = temen_run::RunConfig {
                 memory_size_log2: Some(vat_log2),
-                stdin: format!("serve 1 {source} {log2}").into_bytes(),
+                stdin: format!("serve 1 {source}").into_bytes(),
                 ..Default::default()
             };
             let fs = temen_run::fs::host_fs(dir.clone());
