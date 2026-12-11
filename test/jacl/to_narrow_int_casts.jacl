@@ -1,0 +1,60 @@
+# expect: -128
+# expect: 127
+# expect: true
+# expect: true
+# expect: 0
+# expect: 255
+# expect: true
+# expect: true
+# expect: -32768
+# expect: 32767
+# expect: true
+# expect: true
+# expect: 0
+# expect: 65535
+# expect: true
+# expect: true
+# expect: 0
+# expect: 1
+# expect: 3000000000
+# expect: 4294967295
+# expect: true
+# expect: true
+# expect: true
+# expect: 3000000001
+#
+# #296: `[to T $v]` must work for every integer width the typer accepts (i8, u8, i16, u16, u32)
+# with the same range check as i32/i64/u64, and a `[to u32 $d]` result must pass cleanly into a
+# statically typed `u32` parameter (including values above INT32_MAX).
+
+print [to i8 [- 0 128]]
+print [to i8 127]
+print [error? [to i8 [- 0 129]]]
+print [error? [to i8 128]]
+
+print [to u8 0]
+print [to u8 255]
+print [error? [to u8 [- 0 1]]]
+print [error? [to u8 256]]
+
+print [to i16 [- 0 32768]]
+print [to i16 32767]
+print [error? [to i16 [- 0 32769]]]
+print [error? [to i16 32768]]
+
+print [to u16 0]
+print [to u16 65535]
+print [error? [to u16 [- 0 1]]]
+print [error? [to u16 65536]]
+
+print [to u32 0]
+print [to u32 1]
+print [to u32 3000000000]
+print [to u32 4294967295]
+print [error? [to u32 [- 0 1]]]
+print [error? [to u32 4294967296]]
+print [error? [to u32 18446744073709551615]]
+
+proc inc_u32 {u32 x} u32 { + $x 1 }
+def d [+ 2999999999 1]
+print [inc_u32 [to u32 $d]]

@@ -434,3 +434,24 @@ fn a_full_screen_job_draws_its_region_and_keeps_its_store() {
         assert!(out.find("drawn by a job").is_some_and(|at| at < done), "{backend:?}: {out:?}");
     });
 }
+
+/// Scripted shell session for #246 (variadic procs defined and called at the REPL) and #284
+/// (new named keys Insert and F5 sent to the shell without crashing `map-has`).
+const VARIADIC_AND_KEYS_SCRIPT: &[(&str, &str, usize)] = &[
+    // Send Insert (\x1b[2~) and F5 (\x1b[15~) at the prompt before typing a variadic proc.
+    ("\x1b[2~\x1b[15~proc f {..xs} { $xs }\r", "$ ", 1),
+    ("f 10 20 30\r", "\x1b[1mproc f", 1),
+    ("proc g {a, ..rest} { + $a [length $rest] }\r", "30", 1),
+    ("g 100 1 2 3\r", "\x1b[1mproc g", 1),
+    ("quit\r", "103", 1),
+];
+
+#[test]
+fn the_shell_defines_and_calls_variadic_procs_and_handles_new_keys() {
+    shell_sessions(vec![], VARIADIC_AND_KEYS_SCRIPT, |backend, out| {
+        assert!(
+            out.contains("103"),
+            "{backend:?}: variadic proc g result missing: {out:?}"
+        );
+    });
+}

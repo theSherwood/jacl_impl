@@ -250,7 +250,7 @@ proc main {} {
   ## Whether the last pass found nothing to do: then this pass's first read waits.
   mut idle $false
   ## The named keys come as their names; the rest as maps (`Char`, `Ctrl`, `Alt`).
-  def named [map "Enter" 1 "Tab" 1 "Backspace" 1 "Delete" 1 "Escape" 1 "Up" 1 "Down" 1 "Right" 1 "Left" 1 "Home" 1 "End" 1 "PageUp" 1 "PageDown" 1]
+  def named [map "Enter" 1 "Tab" 1 "Backspace" 1 "Delete" 1 "Escape" 1 "Up" 1 "Down" 1 "Right" 1 "Left" 1 "Home" 1 "End" 1 "PageUp" 1 "PageDown" 1 "Insert" 1 "F1" 1 "F2" 1 "F3" 1 "F4" 1 "F5" 1 "F6" 1 "F7" 1 "F8" 1 "F9" 1 "F10" 1 "F11" 1 "F12" 1]
   def shell-commands [map "jobs" 1 "fg" 1 "bg" 1 "kill" 1]
   ok [transcript-line $t "\x24 "]
   if [!= $events $nil] { spawn { hear $t $events $synced } }

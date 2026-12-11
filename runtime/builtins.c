@@ -559,6 +559,7 @@ JaclVal jacl_vec_get_at(JaclVal v, JaclVal idx) {
 }
 JaclVal jacl_map_has_v(JaclVal m, JaclVal k) {
   if (jaclrt_is_error(m)) return m;
+  if (jaclrt_is_error(k)) return k;
   return jaclrt_bool(jacl_map_has(m, k) != 0);
 }
 JaclVal jacl_is_error_v(JaclVal v) { return jaclrt_bool(jaclrt_is_error(v)); }
@@ -990,7 +991,12 @@ JaclVal jacl_to_cast(JaclVal v, JaclVal tname) {
 
   int64_t  lo, hi;
   uint32_t tidx;
-  if      (tl == 3 && !memcmp(tn, "i32", 3)) { lo = INT32_MIN; hi = INT32_MAX; tidx = 0x02; }
+  if      (tl == 2 && !memcmp(tn, "i8",  2)) { lo = INT8_MIN;  hi = INT8_MAX;  tidx = 0x02; }
+  else if (tl == 2 && !memcmp(tn, "u8",  2)) { lo = 0;         hi = UINT8_MAX; tidx = 0x02; }
+  else if (tl == 3 && !memcmp(tn, "i16", 3)) { lo = INT16_MIN; hi = INT16_MAX; tidx = 0x02; }
+  else if (tl == 3 && !memcmp(tn, "u16", 3)) { lo = 0;         hi = UINT16_MAX; tidx = 0x02; }
+  else if (tl == 3 && !memcmp(tn, "i32", 3)) { lo = INT32_MIN; hi = INT32_MAX; tidx = 0x02; }
+  else if (tl == 3 && !memcmp(tn, "u32", 3)) { lo = 0;         hi = UINT32_MAX; tidx = 0; }
   else if (tl == 3 && !memcmp(tn, "i64", 3)) { lo = INT64_MIN; hi = INT64_MAX; tidx = 0x0E; }
   else return jaclrt_error();
 
@@ -1006,10 +1012,10 @@ JaclVal jacl_to_cast(JaclVal v, JaclVal tname) {
   } else if (jacl_int_val_checked(v, &x)) {
     if (x < lo || x > hi) return jaclrt_set_error(jaclrt_i32(0));
   } else if (jacl_is_bigint(v)) {
-    /* Neither `i32` nor `i64` can hold a bigint, and canonical form is what makes that a rule
-     * rather than a guess: a value an i64 could hold is never a bigint (#107), so its
-     * magnitude necessarily exceeds i64's, and i32's. A domain error, the same answer an
-     * out-of-range i64 gets.
+    /* Neither `i32` nor `i64` (nor any narrower width) can hold a bigint, and canonical form is
+     * what makes that a rule rather than a guess: a value an i64 could hold is never a bigint
+     * (#107), so its magnitude necessarily exceeds i64's, and every narrower width's. A domain
+     * error, the same answer an out-of-range i64 gets.
      *
      * This used to fall into the `is_anyint` branch above and read the bigint's header as its
      * value (#138): `[to "i64" 18446744073709551615]` answered 8589934593 instead of
@@ -1021,6 +1027,7 @@ JaclVal jacl_to_cast(JaclVal v, JaclVal tname) {
   } else {
     return jaclrt_error();                 /* not a number: not a narrowing question */
   }
+  if (tidx == 0)    return jacl_int_result(x);     /* u32: inline i32 or boxed i64 (#296) */
   if (tidx == 0x02) return jaclrt_i32((int32_t)x);
   return jacl_wide_new(tidx, x);           /* explicit widening keeps the form asked for */
 }
@@ -1503,6 +1510,7 @@ JaclVal jacl_range_inclusive(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_map_keys_v(JaclVal m) {
   if (jaclrt_is_error(m)) return m;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JaclVal ks[JACL_EQ_MAP_CAP], vs[JACL_EQ_MAP_CAP];
   uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
   JaclVal out = jacl_vec_empty();
@@ -1511,6 +1519,7 @@ JaclVal jacl_map_keys_v(JaclVal m) {
 }
 JaclVal jacl_map_vals_v(JaclVal m) {
   if (jaclrt_is_error(m)) return m;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JaclVal ks[JACL_EQ_MAP_CAP], vs[JACL_EQ_MAP_CAP];
   uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
   JaclVal out = jacl_vec_empty();

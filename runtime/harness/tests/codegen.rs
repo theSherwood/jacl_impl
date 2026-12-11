@@ -3182,3 +3182,26 @@ fn a_pane_client_waits_on_its_notification() {
         assert!(out.contains("keyed"), "{backend:?}: {out:?}");
     }
 }
+
+#[test]
+fn to_narrow_int_casts_are_range_checked() {
+    // #296: `[to i8/u8/i16/u16/u32 $v]` range-check and produce valid values (including u32 above
+    // INT32_MAX passed into a statically typed `u32` parameter).
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/to_narrow_int_casts.jacl");
+    let src = std::fs::read_to_string(path).expect("read to_narrow_int_casts.jacl");
+    let want: String =
+        src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
+    let (_, out) = run_jacl_file(path);
+    assert_eq!(String::from_utf8_lossy(&out), want);
+}
+
+#[test]
+fn map_ops_guard_against_non_map_values() {
+    // #284: map operations check JACL_TAG_MAP instead of dereferencing a non-map value as a map node.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/map_non_map_guards.jacl");
+    let src = std::fs::read_to_string(path).expect("read map_non_map_guards.jacl");
+    let want: String =
+        src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
+    let (_, out) = run_jacl_file(path);
+    assert_eq!(String::from_utf8_lossy(&out), want);
+}
