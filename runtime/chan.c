@@ -298,6 +298,19 @@ JaclVal jacl_service_n(JaclVal name, JaclVal n) { (void)name; (void)n; return ch
 JaclVal jacl_service_call(JaclVal s, JaclVal r) { (void)s; (void)r; return chan_err("service-call: unavailable without vats"); }
 JaclVal jacl_service_event(JaclVal s, JaclVal w) { (void)s; (void)w; return chan_err("service-event: unavailable without vats"); }
 JaclVal jacl_service_send(JaclVal s, JaclVal m) { (void)s; (void)m; return chan_err("service-send: unavailable without vats"); }
+JaclVal jacl_mux(JaclVal name) { (void)name; return chan_err("mux: unavailable without vats"); }
+JaclVal jacl_mux_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("mux: unavailable without vats"); }
+JaclVal jacl_mux_opts(JaclVal name, JaclVal n, JaclVal o) { (void)name; (void)n; (void)o; return chan_err("mux: unavailable without vats"); }
+JaclVal jacl_mux_stream(JaclVal m) { (void)m; return chan_err("mux-stream: unavailable without vats"); }
+JaclVal jacl_mux_stream_p(JaclVal m, JaclVal p) { (void)m; (void)p; return chan_err("mux-stream: unavailable without vats"); }
+JaclVal jacl_mux_accept(JaclVal m, JaclVal w) { (void)m; (void)w; return chan_err("mux-accept: unavailable without vats"); }
+JaclVal jacl_mux_send(JaclVal m, JaclVal s, JaclVal v) { (void)m; (void)s; (void)v; return chan_err("mux-send: unavailable without vats"); }
+JaclVal jacl_mux_send_entry(JaclVal m, JaclVal s, JaclVal e, JaclVal v) { (void)m; (void)s; (void)e; (void)v; return chan_err("mux-send: unavailable without vats"); }
+JaclVal jacl_mux_recv(JaclVal m, JaclVal s, JaclVal w) { (void)m; (void)s; (void)w; return chan_err("mux-recv: unavailable without vats"); }
+JaclVal jacl_mux_finish(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_err("mux-finish: unavailable without vats"); }
+JaclVal jacl_mux_reset(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_err("mux-reset: unavailable without vats"); }
+JaclVal jacl_mux_reset_c(JaclVal m, JaclVal s, JaclVal c) { (void)m; (void)s; (void)c; return chan_err("mux-reset: unavailable without vats"); }
+JaclVal jacl_mux_close(JaclVal m) { (void)m; return chan_err("mux-close: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
 JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
 JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }

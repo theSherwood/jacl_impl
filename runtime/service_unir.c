@@ -220,3 +220,567 @@ static void jacl_services_close(void) {
     jacl_service_woken[i] = 0;
   }
 }
+
+/* ---- multiplexed streams (unir-stream::MuxCore, theSherwood/jacl_impl#308) ----
+ *
+ * A multiplexed session carries independent logical substreams over one bidirectional Unir ring
+ * pair (`NAME.requests`, `NAME.replies`, and optional `NAME.post`), supporting full-duplex RPC
+ * and server-initiated callbacks or event streams on a single connection. Multiple fibers in the
+ * same vat may wait concurrently on different substreams of one mux: whenever `unir_mux_pump`
+ * moves frames it advances `jacl_unir_events`, waking sibling fibers whose substream received
+ * data while another fiber pumped the ring. When opened with the vat's notification (`[mux NAME
+ * N]`), waits arm `unir_mux_arm` and park cooperatively on the notification without polling. */
+
+#define JACL_MUXES 32u
+#define JACL_MUX_INIT_BUF 4096
+#define JACL_MUX_MAX_BUF (1 << 20)
+
+static unir_mux *jacl_muxes[JACL_MUXES];
+static uint8_t jacl_mux_woken[JACL_MUXES];
+static uint8_t jacl_mux_raw[JACL_MUXES];
+static int32_t jacl_mux_stirs[JACL_MUXES];
+
+static int32_t mux_slot_of(JaclVal mv) {
+  if (!jaclrt_is_i32(mv)) return -1;
+  int32_t i = jaclrt_as_i32(mv);
+  return i >= 0 && (uint32_t)i < JACL_MUXES && jacl_muxes[i] ? i : -1;
+}
+
+static JaclVal mux_err(const char *what, const char *why) {
+  static char msg[128];
+  uint32_t n = 0;
+  for (const char *p = what; *p && n < 40; p++) msg[n++] = *p;
+  for (const char *p = ": "; *p && n < sizeof msg - 1; p++) msg[n++] = *p;
+  for (const char *p = why; *p && n < sizeof msg - 1; p++) msg[n++] = *p;
+  msg[n] = 0;
+  return chan_err(msg);
+}
+
+static JaclVal mux_code_err(const char *what, int64_t code) {
+  const char *why = code == UNIR_ENOCAP ? "none granted by that name"
+                  : code == UNIR_EENDED ? "the mux ended"
+                  : code == UNIR_EGEOMETRY ? "invalid ring geometry"
+                  : code == UNIR_EINVALID ? "invalid mux argument"
+                  : code == UNIR_ETOO_LARGE ? "the mux message is too large"
+                  : code == UNIR_ETOO_SMALL ? "the mux buffer is too small"
+                  : code == UNIR_EMALFORMED ? "malformed mux frame"
+                  : "the mux failed";
+  return mux_err(what, why);
+}
+
+static int mux_str_eq(JaclVal v, const char *lit) {
+  if (!jaclrt_is_string(v)) return 0;
+  uint32_t n = 0;
+  while (lit[n]) n++;
+  if (jacl_str_len(v) != n) return 0;
+  char b[32];
+  if (n >= sizeof b) return 0;
+  jacl_str_bytes(v, b, sizeof b);
+  for (uint32_t i = 0; i < n; i++)
+    if (b[i] != lit[i]) return 0;
+  return 1;
+}
+
+static int mux_cap_val(JaclVal v, int64_t *out) {
+  if (jacl_int_val_checked(v, out)) return 1;
+  if (jaclrt_type_index(v) == 0x07) {
+    JaclVal is_cap = jacl_map_get(v, jacl_str_new("__cap", 5));
+    if (jaclrt_is_bool(is_cap) && jaclrt_as_bool(is_cap)) {
+      JaclVal hv = jacl_map_get(v, jacl_str_new("handle", 6));
+      return jacl_int_val_checked(hv, out);
+    }
+  }
+  return 0;
+}
+
+static int64_t mux_endowed_suffix(unir_vat *vat, const char *base, uint32_t base_len,
+                                  const char *suf, uint32_t suf_len) {
+  char buf[160];
+  if (base_len + suf_len >= sizeof buf) return UNIR_EINVALID;
+  for (uint32_t i = 0; i < base_len; i++) buf[i] = base[i];
+  for (uint32_t i = 0; i < suf_len; i++) buf[base_len + i] = suf[i];
+  return unir_endowed(vat, buf, base_len + suf_len);
+}
+
+static int mux_parse_wait(JaclVal wait, const char *what, long *left, int *stirred, JaclVal *err) {
+  *left = jaclrt_is_bool(wait) && jaclrt_as_bool(wait) ? -1 : 0;
+  *stirred = 0;
+  if (!jaclrt_is_nil(wait) && !jaclrt_is_bool(wait)) {
+    double secs = jacl_secs(wait);
+    if ((!jacl_is_num(wait) && !jacl_is_f64(wait)) || secs != secs) {
+      *err = mux_err(what, "WAIT is not a boolean or a number of seconds");
+      return 0;
+    }
+    *left = secs < 0 ? -1 : secs < 1e9 ? (long)(secs * 1e9) : (long)1e18;
+    *stirred = 1;
+  }
+  return 1;
+}
+
+static int mux_parse_profile(JaclVal p, uint32_t *out) {
+  if (jaclrt_is_nil(p) || mux_str_eq(p, "ordered")) { *out = UNIR_PROFILE_ORDERED; return 1; }
+  if (mux_str_eq(p, "latest-wins")) { *out = UNIR_PROFILE_LATEST_WINS; return 1; }
+  if (mux_str_eq(p, "coordinated")) { *out = UNIR_PROFILE_COORDINATED; return 1; }
+  if (mux_str_eq(p, "datagram")) { *out = UNIR_PROFILE_DATAGRAM; return 1; }
+  int64_t n = -1;
+  if (jacl_int_val_checked(p, &n) && n >= 0 && n <= 3) { *out = (uint32_t)n; return 1; }
+  return 0;
+}
+
+static JaclVal mux_profile_str(uint32_t p) {
+  switch (p) {
+    case UNIR_PROFILE_ORDERED: return jacl_str_new("ordered", 7);
+    case UNIR_PROFILE_LATEST_WINS: return jacl_str_new("latest-wins", 11);
+    case UNIR_PROFILE_COORDINATED: return jacl_str_new("coordinated", 11);
+    case UNIR_PROFILE_DATAGRAM: return jacl_str_new("datagram", 8);
+    default: return jacl_str_new("unknown", 7);
+  }
+}
+
+/* [mux NAME], [mux NAME N], [mux NAME N OPTS]: opens a multiplexed session over NAME.requests,
+ * NAME.replies, and optional NAME.post (or explicit cap handles in OPTS). OPTS may specify
+ * `role` ("initiator" | "responder"), `frames`, `slot`, `raw` (bool), and `tx`/`rx`/`post`. */
+static JaclVal mux_open_impl(JaclVal name, JaclVal note, JaclVal opts) {
+  char nb[128], nn[64];
+  uint32_t len = 0, nlen = 0;
+  if (!jaclrt_is_nil(name)) {
+    if (!jaclrt_is_string(name)) return mux_err("mux", "the name is not a string");
+    len = jacl_str_len(name);
+    if (len >= sizeof nb) return mux_err("mux", "the name is too long");
+    jacl_str_bytes(name, nb, sizeof nb);
+  }
+  if (!jaclrt_is_nil(note)) {
+    if (!jaclrt_is_string(note)) return mux_err("mux", "the notification's name is not a string");
+    nlen = jacl_str_len(note);
+    if (nlen >= sizeof nn) return mux_err("mux", "the notification's name is too long");
+    jacl_str_bytes(note, nn, sizeof nn);
+  }
+  uint32_t role = UNIR_MUX_INITIATOR;
+  uint32_t frames = JACL_SERVICE_FRAMES;
+  uint32_t slot_sz = JACL_SERVICE_SLOT;
+  uint8_t raw = 0;
+  int has_tx = 0, has_rx = 0, has_post = 0;
+  int64_t opt_tx = -1, opt_rx = -1, opt_post = -1;
+  if (!jaclrt_is_nil(opts)) {
+    if (jaclrt_type_index(opts) != 0x07) return mux_err("mux", "OPTS is not a map");
+    JACL_KEEP(ko, 1);
+    ko[0] = opts;
+    JaclVal rv = jacl_map_get(ko[0], jacl_str_new("role", 4));
+    if (!jaclrt_is_nil(rv)) {
+      if (mux_str_eq(rv, "initiator") || mux_str_eq(rv, "client")) role = UNIR_MUX_INITIATOR;
+      else if (mux_str_eq(rv, "responder") || mux_str_eq(rv, "server")) role = UNIR_MUX_RESPONDER;
+      else JACL_KEEP_RETURN(ko, mux_err("mux", "role must be \"initiator\" or \"responder\""));
+    }
+    JaclVal fv = jacl_map_get(ko[0], jacl_str_new("frames", 6));
+    if (!jaclrt_is_nil(fv)) {
+      int64_t x = 0;
+      if (!jacl_int_val_checked(fv, &x) || x <= 0 || x > 0xFFFF)
+        JACL_KEEP_RETURN(ko, mux_err("mux", "frames must be a positive integer"));
+      frames = (uint32_t)x;
+    }
+    JaclVal sv = jacl_map_get(ko[0], jacl_str_new("slot", 4));
+    if (!jaclrt_is_nil(sv)) {
+      int64_t x = 0;
+      if (!jacl_int_val_checked(sv, &x) || x <= 0 || x > (16 << 20))
+        JACL_KEEP_RETURN(ko, mux_err("mux", "slot must be a positive integer"));
+      slot_sz = (uint32_t)x;
+    }
+    JaclVal rawv = jacl_map_get(ko[0], jacl_str_new("raw", 3));
+    if (!jaclrt_is_nil(rawv)) {
+      if (!jaclrt_is_bool(rawv)) JACL_KEEP_RETURN(ko, mux_err("mux", "raw must be a boolean"));
+      raw = jaclrt_as_bool(rawv) ? 1 : 0;
+    }
+    JaclVal txv = jacl_map_get(ko[0], jacl_str_new("tx", 2));
+    if (!jaclrt_is_nil(txv)) {
+      if (!mux_cap_val(txv, &opt_tx)) JACL_KEEP_RETURN(ko, mux_err("mux", "tx is not a capability"));
+      has_tx = 1;
+    }
+    JaclVal rxv = jacl_map_get(ko[0], jacl_str_new("rx", 2));
+    if (!jaclrt_is_nil(rxv)) {
+      if (!mux_cap_val(rxv, &opt_rx)) JACL_KEEP_RETURN(ko, mux_err("mux", "rx is not a capability"));
+      has_rx = 1;
+    }
+    JaclVal pv = jacl_map_get(ko[0], jacl_str_new("post", 4));
+    if (!jaclrt_is_nil(pv)) {
+      if (!mux_cap_val(pv, &opt_post)) JACL_KEEP_RETURN(ko, mux_err("mux", "post is not a capability"));
+      has_post = 1;
+    }
+    JACL_KEEP_END(ko);
+  }
+  int64_t st = UNIR_EINVALID;
+  int32_t slot = -1;
+  unir_vat *vat = vat_take();
+  for (uint32_t i = 0; i < JACL_MUXES && slot < 0; i++)
+    if (!jacl_muxes[i]) slot = (int32_t)i;
+  const char *why = !jaclrt_is_nil(note) ? vat_note_open(vat, nn, nlen) : 0;
+  unir_mux *m = 0;
+  if (!why && vat && slot >= 0) {
+    int64_t tx_cap = has_tx ? opt_tx : -1;
+    int64_t rx_cap = has_rx ? opt_rx : -1;
+    int64_t post_cap = has_post ? opt_post : -1;
+    if (!has_tx || !has_rx) {
+      if (len == 0) {
+        st = UNIR_ENOCAP;
+      } else {
+        int64_t req_cap = mux_endowed_suffix(vat, nb, len, ".requests", 9);
+        int64_t rep_cap = mux_endowed_suffix(vat, nb, len, ".replies", 8);
+        if (!has_tx) tx_cap = role == UNIR_MUX_INITIATOR ? req_cap : rep_cap;
+        if (!has_rx) rx_cap = role == UNIR_MUX_INITIATOR ? rep_cap : req_cap;
+        if (!has_post) post_cap = mux_endowed_suffix(vat, nb, len, ".post", 5);
+        if (tx_cap < 0 || rx_cap < 0) st = UNIR_ENOCAP;
+      }
+    }
+    if (tx_cap >= 0 && rx_cap >= 0)
+      m = unir_mux_open(vat, role, tx_cap, frames, slot_sz, rx_cap, frames, slot_sz, post_cap, &st);
+  }
+  if (m) {
+    jacl_muxes[slot] = m;
+    jacl_mux_woken[slot] = !jaclrt_is_nil(note);
+    jacl_mux_raw[slot] = raw;
+    jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+  }
+  vat_give();
+  if (m) return jaclrt_i32(slot);
+  if (why) return mux_err("mux", why);
+  if (slot < 0) return mux_err("mux", "too many open");
+  return mux_code_err("mux", st);
+}
+
+JaclVal jacl_mux(JaclVal name) { return mux_open_impl(name, JACL_NIL, JACL_NIL); }
+JaclVal jacl_mux_n(JaclVal name, JaclVal note) {
+  if (jaclrt_is_nil(note)) return mux_err("mux", "the notification's name is not a string");
+  return mux_open_impl(name, note, JACL_NIL);
+}
+JaclVal jacl_mux_opts(JaclVal name, JaclVal note, JaclVal opts) {
+  return mux_open_impl(name, note, opts);
+}
+
+JaclVal jacl_mux_stream_p(JaclVal mv, JaclVal pv) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-stream", "not an open mux");
+  uint32_t profile = UNIR_PROFILE_ORDERED;
+  if (!mux_parse_profile(pv, &profile))
+    return mux_err("mux-stream", "profile must be ordered, latest-wins, coordinated, or datagram");
+  unir_vat *vat = vat_take();
+  unir_mux *m = jacl_muxes[slot];
+  int64_t sid = m ? unir_mux_open_stream(m, profile, 0) : UNIR_EENDED;
+  vat_give();
+  if (sid <= 0) return mux_code_err("mux-stream", sid < 0 ? sid : UNIR_EINVALID);
+  return jacl_int_result(sid);
+}
+
+JaclVal jacl_mux_stream(JaclVal mv) { return jacl_mux_stream_p(mv, JACL_NIL); }
+
+JaclVal jacl_mux_accept(JaclVal mv, JaclVal wait) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-accept", "not an open mux");
+  long left = 0;
+  int stirred = 0;
+  JaclVal werr = JACL_NIL;
+  if (!mux_parse_wait(wait, "mux-accept", &left, &stirred, &werr)) return werr;
+  int woken = jacl_mux_woken[slot];
+  int32_t start = jacl_mux_stirs[slot];
+  int64_t sid = 0;
+  uint32_t profile = 0;
+  int64_t fail = 0;
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) break;
+    unir_vat *vat = vat_take();
+    unir_mux *m = jacl_muxes[slot];
+    int64_t pumped = m ? unir_mux_pump(vat, m) : UNIR_EENDED;
+    sid = (m && (pumped >= 0 || pumped == UNIR_EENDED)) ? unir_mux_accept_stream(m, &profile) : 0;
+    int64_t armed = (m && pumped >= 0 && sid == 0 && left && woken) ? unir_mux_arm(vat, m) : 0;
+    vat_give();
+    if (pumped > 0) vat_events();
+    if (sid != 0) break;
+    if (pumped < 0) { fail = pumped; break; }
+    if (!left) break;
+    if (armed > 0 || !woken) {
+      long ns = !woken ? (left > 0 && left < idle ? left : idle)
+              : left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : left;
+      int32_t mark = !woken ? 0 : ns < 0 ? -1 : (int32_t)(ns / 1000 + 1);
+      if (vat_await(seen, ns, mark) == 2 && left > 0) left = left > ns ? left - ns : 0;
+    }
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_muxes[slot]) (void)unir_mux_disarm(vat, jacl_muxes[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+    if (!left) break;
+  }
+  jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+  if (fail < 0) return mux_code_err("mux-accept", fail);
+  if (sid < 0) return mux_code_err("mux-accept", sid);
+  if (sid == 0) return JACL_NIL;
+  JACL_KEEP(keep, 3);
+  keep[0] = jacl_map_empty();
+  keep[1] = jacl_str_new("stream", 6);
+  keep[2] = jacl_int_result(sid);
+  keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
+  keep[1] = jacl_str_new("profile", 7);
+  keep[2] = mux_profile_str(profile);
+  keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
+  JACL_KEEP_RETURN(keep, keep[0]);
+}
+
+JaclVal jacl_mux_send_entry(JaclVal mv, JaclVal sidv, JaclVal entryv, JaclVal val) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-send", "not an open mux");
+  int64_t sid = 0, entry = 0;
+  if (!jacl_int_val_checked(sidv, &sid) || sid <= 0 || sid > 0xFFFFFFFFll)
+    return mux_err("mux-send", "stream id must be a positive integer");
+  if (!jacl_int_val_checked(entryv, &entry) || entry < 0 || entry > 0xFFFFll)
+    return mux_err("mux-send", "entry must be a u16 integer");
+  uint8_t raw = jacl_mux_raw[slot];
+  JACL_KEEP(keep, 2);
+  keep[0] = val;
+  keep[1] = JACL_NIL;
+  const uint8_t *data = 0;
+  uint64_t len = 0;
+  if (raw) {
+    if (jaclrt_is_string(keep[0])) {
+      uint32_t slen = jacl_str_len(keep[0]);
+      int32_t cap = (int32_t)(slen + 1);
+      keep[1] = fb_alloc_nd(1, 1, &cap);
+      jacl_str_bytes(keep[0], (char *)fb_data(keep[1]), slen + 1);
+      data = (const uint8_t *)fb_data(keep[1]);
+      len = slen;
+    } else if (jaclrt_type_index(keep[0]) == 0x1E && fb_ndims(keep[0]) == 1) {
+      data = (const uint8_t *)fb_data(keep[0]);
+      len = (uint64_t)fb_outer(keep[0]) * (uint64_t)fb_esize(fb_code(keep[0]));
+    } else {
+      JACL_KEEP_RETURN(keep, mux_err("mux-send", "raw payload must be a string or byte buffer"));
+    }
+  } else {
+    JaclVal err = JACL_NIL;
+    uint64_t n = jv_size(keep[0], &err);
+    if (!n) JACL_KEEP_RETURN(keep, err);
+    if (n > (uint64_t)JACL_MUX_MAX_BUF)
+      JACL_KEEP_RETURN(keep, mux_err("mux-send", "value exceeds maximum mux frame size"));
+    int32_t cap = (int32_t)n;
+    keep[1] = fb_alloc_nd(1, 1, &cap);
+    uint8_t *b = (uint8_t *)fb_data(keep[1]);
+    memset(b, 0, (size_t)n);
+    jv_write(keep[0], b);
+    data = b;
+    len = n;
+  }
+  unir_vat *vat = vat_take();
+  unir_mux *m = jacl_muxes[slot];
+  int64_t r = m ? unir_mux_send(m, (uint32_t)sid, (uint32_t)entry, data, len) : UNIR_EENDED;
+  int64_t pumped = (r == 0 && m) ? unir_mux_pump(vat, m) : 0;
+  vat_give();
+  if (pumped > 0) vat_events();
+  JACL_KEEP_END(keep);
+  if (r < 0) return mux_code_err("mux-send", r);
+  if (pumped < 0) return mux_code_err("mux-send", pumped);
+  return JACL_NIL;
+}
+
+JaclVal jacl_mux_send(JaclVal mv, JaclVal sidv, JaclVal val) {
+  return jacl_mux_send_entry(mv, sidv, jaclrt_i32(0), val);
+}
+
+JaclVal jacl_mux_recv(JaclVal mv, JaclVal sidv, JaclVal wait) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-recv", "not an open mux");
+  int64_t sid = 0;
+  if (!jaclrt_is_nil(sidv)) {
+    if (!jacl_int_val_checked(sidv, &sid) || sid < 0 || sid > 0xFFFFFFFFll)
+      return mux_err("mux-recv", "stream id must be a non-negative integer or nil");
+  }
+  long left = 0;
+  int stirred = 0;
+  JaclVal werr = JACL_NIL;
+  if (!mux_parse_wait(wait, "mux-recv", &left, &stirred, &werr)) return werr;
+  int woken = jacl_mux_woken[slot];
+  uint8_t raw = jacl_mux_raw[slot];
+  int32_t start = jacl_mux_stirs[slot];
+  int32_t cap = JACL_MUX_INIT_BUF;
+  JACL_KEEP(keep, 4);
+  keep[0] = fb_alloc_nd(1, 1, &cap);
+  keep[1] = JACL_NIL;
+  keep[2] = JACL_NIL;
+  keep[3] = JACL_NIL;
+  unir_mux_msg msg;
+  memset(&msg, 0, sizeof msg);
+  int64_t got = 0;
+  int64_t fail = 0;
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) break;
+    uint8_t *buf = (uint8_t *)fb_data(keep[0]);
+    unir_vat *vat = vat_take();
+    unir_mux *m = jacl_muxes[slot];
+    int64_t pumped = m ? unir_mux_pump(vat, m) : UNIR_EENDED;
+    got = (m && (pumped >= 0 || pumped == UNIR_EENDED))
+        ? unir_mux_recv(m, (uint32_t)sid, &msg, buf, (uint64_t)cap)
+        : 0;
+    int64_t armed = (m && pumped >= 0 && got == 0 && left && woken) ? unir_mux_arm(vat, m) : 0;
+    vat_give();
+    if (pumped > 0) vat_events();
+    if (got == UNIR_ETOO_SMALL) {
+      if (cap >= JACL_MUX_MAX_BUF) { fail = UNIR_ETOO_SMALL; break; }
+      cap = cap <= JACL_MUX_MAX_BUF / 2 ? cap * 2 : JACL_MUX_MAX_BUF;
+      keep[0] = fb_alloc_nd(1, 1, &cap);
+      continue;
+    }
+    if (got != 0) break;
+    if (pumped < 0) { fail = pumped; break; }
+    if (!left) break;
+    if (armed > 0 || !woken) {
+      long ns = !woken ? (left > 0 && left < idle ? left : idle)
+              : left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : left;
+      int32_t mark = !woken ? 0 : ns < 0 ? -1 : (int32_t)(ns / 1000 + 1);
+      if (vat_await(seen, ns, mark) == 2 && left > 0) left = left > ns ? left - ns : 0;
+    }
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_muxes[slot]) (void)unir_mux_disarm(vat, jacl_muxes[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+    if (!left) break;
+  }
+  jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+  if (fail < 0) JACL_KEEP_RETURN(keep, mux_code_err("mux-recv", fail));
+  if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("mux-recv", got));
+  if (got == 0) JACL_KEEP_RETURN(keep, JACL_NIL);
+
+  keep[1] = jacl_map_empty();
+  keep[2] = jacl_str_new("stream", 6);
+  keep[3] = jacl_int_result((int64_t)msg.stream_id);
+  keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+
+  switch (msg.kind) {
+    case UNIR_MUX_DATA: {
+      if (raw) {
+        int32_t n = (int32_t)msg.len;
+        keep[3] = fb_alloc_nd(1, 1, &n);
+        if (n > 0) memcpy(fb_data(keep[3]), fb_data(keep[0]), (size_t)n);
+      } else {
+        keep[3] = jv_decode((const uint8_t *)fb_data(keep[0]), msg.len);
+        if (jaclrt_is_error(keep[3])) JACL_KEEP_RETURN(keep, keep[3]);
+      }
+      keep[2] = jacl_str_new("value", 5);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("entry", 5);
+      keep[3] = jacl_int_result((int64_t)msg.entry);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("data", 4);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+    }
+    case UNIR_MUX_FIN:
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("fin", 3);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+    case UNIR_MUX_FRONTIER:
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("frontier", 8);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("epoch", 5);
+      keep[3] = jacl_int_result((int64_t)msg.epoch);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("seq", 3);
+      keep[3] = jacl_int_result((int64_t)msg.seq);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+    case UNIR_MUX_RESET:
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("reset", 5);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("cause", 5);
+      keep[3] = jacl_int_result((int64_t)msg.cause);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+    case UNIR_MUX_MARK:
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("mark", 4);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("predicate", 9);
+      keep[3] = jacl_int_result((int64_t)msg.cause);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      keep[2] = jacl_str_new("mark", 4);
+      keep[3] = jacl_int_result((int64_t)msg.seq);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+    default:
+      keep[2] = jacl_str_new("kind", 4);
+      keep[3] = jacl_str_new("unknown", 7);
+      keep[1] = jacl_map_set(keep[1], keep[2], keep[3]);
+      break;
+  }
+  JACL_KEEP_RETURN(keep, keep[1]);
+}
+
+JaclVal jacl_mux_finish(JaclVal mv, JaclVal sidv) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-finish", "not an open mux");
+  int64_t sid = 0;
+  if (!jacl_int_val_checked(sidv, &sid) || sid <= 0 || sid > 0xFFFFFFFFll)
+    return mux_err("mux-finish", "stream id must be a positive integer");
+  unir_vat *vat = vat_take();
+  unir_mux *m = jacl_muxes[slot];
+  int64_t r = m ? unir_mux_finish(m, (uint32_t)sid) : UNIR_EENDED;
+  int64_t pumped = (r == 0 && m) ? unir_mux_pump(vat, m) : 0;
+  vat_give();
+  if (pumped > 0) vat_events();
+  if (r < 0) return mux_code_err("mux-finish", r);
+  if (pumped < 0) return mux_code_err("mux-finish", pumped);
+  return JACL_NIL;
+}
+
+JaclVal jacl_mux_reset_c(JaclVal mv, JaclVal sidv, JaclVal causev) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-reset", "not an open mux");
+  int64_t sid = 0, cause = 0;
+  if (!jacl_int_val_checked(sidv, &sid) || sid <= 0 || sid > 0xFFFFFFFFll)
+    return mux_err("mux-reset", "stream id must be a positive integer");
+  if (!jacl_int_val_checked(causev, &cause) || cause < 0 || cause > 0xFFFFFFFFll)
+    return mux_err("mux-reset", "cause must be a non-negative integer");
+  unir_vat *vat = vat_take();
+  unir_mux *m = jacl_muxes[slot];
+  int64_t r = m ? unir_mux_reset(m, (uint32_t)sid, (uint32_t)cause) : UNIR_EENDED;
+  int64_t pumped = (r == 0 && m) ? unir_mux_pump(vat, m) : 0;
+  vat_give();
+  if (pumped > 0) vat_events();
+  if (r < 0) return mux_code_err("mux-reset", r);
+  if (pumped < 0) return mux_code_err("mux-reset", pumped);
+  return JACL_NIL;
+}
+
+JaclVal jacl_mux_reset(JaclVal mv, JaclVal sidv) {
+  return jacl_mux_reset_c(mv, sidv, jaclrt_i32(0));
+}
+
+JaclVal jacl_mux_close(JaclVal mv) {
+  int32_t slot = mux_slot_of(mv);
+  if (slot < 0) return mux_err("mux-close", "not an open mux");
+  unir_vat *vat = vat_take();
+  unir_mux *m = jacl_muxes[slot];
+  jacl_muxes[slot] = 0;
+  jacl_mux_woken[slot] = 0;
+  jacl_mux_raw[slot] = 0;
+  if (m) unir_mux_free(vat, m);
+  vat_give();
+  vat_events();
+  return JACL_NIL;
+}
+
+static void jacl_muxes_close(void) {
+  for (uint32_t i = 0; i < JACL_MUXES; i++) {
+    if (!jacl_muxes[i]) continue;
+    unir_vat *vat = vat_take();
+    unir_mux *m = jacl_muxes[i];
+    jacl_muxes[i] = 0;
+    jacl_mux_woken[i] = 0;
+    jacl_mux_raw[i] = 0;
+    if (m) unir_mux_free(vat, m);
+    vat_give();
+  }
+}

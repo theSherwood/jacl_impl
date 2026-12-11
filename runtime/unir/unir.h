@@ -26,6 +26,10 @@ typedef struct unir_drawer unir_drawer;
 typedef struct unir_surface unir_surface;
 typedef struct unir_tui unir_tui;
 typedef struct unir_home unir_home;
+typedef struct unir_ns unir_ns;
+typedef struct unir_conn unir_conn;
+typedef struct unir_mux unir_mux;
+typedef struct unir_stream_fs unir_stream_fs;
 
 /* One named capability in a child's endowment. */
 typedef struct unir_grant {
@@ -407,6 +411,11 @@ typedef struct unir_event {
 #define UNIR_EVENT_TEXT 8u    /* a surface's: text an input method committed */
 #define UNIR_EVENT_COMPOSE 9u /* a surface's: text an input method is composing */
 #define UNIR_EVENT_COMPOSED 10u /* a surface's: a display holding its frame went to the GPU */
+#define UNIR_EVENT_EDGE_NAV 11u /* a nested child yielded focus at its edge: key=UNIR_EDGE_*, col=goal_x, mods=extend (#654) */
+#define UNIR_EDGE_UP 0u
+#define UNIR_EDGE_DOWN 1u
+#define UNIR_EDGE_LEFT 2u
+#define UNIR_EDGE_RIGHT 3u
 #define UNIR_STROKE_DOWN 0u
 #define UNIR_STROKE_REPEAT 1u
 #define UNIR_STROKE_UP 2u
@@ -535,6 +544,7 @@ typedef struct unir_glyph {
 #define UNIR_GLYPHS 3u
 #define UNIR_CLIP 4u
 #define UNIR_UNCLIP 5u
+#define UNIR_IMAGE 6u /* at=(x,y,w,h), radius, src=(from_x,from_y,to_x,to_y), id=font (#655) */
 
 /* The program's end of the surface it was endowed with as `name`: `name.draw` and `name.show`,
  * its edges, and `name.post`, which they signal the compositor through. It offers the surface's
@@ -554,6 +564,14 @@ int64_t unir_surface_draw(unir_surface *s, uint32_t x, uint32_t y, uint32_t w, u
  * 65,535, or UNIR_EMALFORMED for a font past 32 MiB (the compositor cuts off a surface whose
  * fonts are not fonts, or come to more than 64 MiB). */
 int64_t unir_surface_font(unir_surface *s, uint32_t id, const uint8_t *bytes, uint64_t len);
+/* Registers an RGBA8 image under `id` for UNIR_IMAGE commands from the next frame presented on
+ * (#655). Passing `w == 0 && h == 0 && len == 0` evicts `id` (`rgba` may be NULL). */
+int64_t unir_surface_image(unir_surface *s, uint32_t id, uint32_t w, uint32_t h,
+                           const uint8_t *rgba, uint64_t len);
+/* Cooperatively yields focus from a nested child surface back to its parent at an edge (#654):
+ * `dir` is UNIR_EDGE_UP..UNIR_EDGE_RIGHT; `extend` is 0 or 1. */
+int64_t unir_surface_edge_nav(unir_vat *vat, unir_surface *s, uint32_t dir, int32_t goal_x,
+                              uint32_t extend);
 /* Adds `n` commands to the display list of the frame being built, which paints over its pixels
  * once presented; their runs' glyphs are from the `n_glyphs` of `glyphs`. Either array may be
  * NULL when its count is 0, as a list with no runs has no glyphs. 0, or UNIR_EINVALID for a
@@ -706,5 +724,219 @@ uint32_t unir_home_ended(unir_home *h);
 int64_t unir_home_arm(unir_vat *vat, unir_home *h);
 int64_t unir_home_disarm(unir_vat *vat, unir_home *h);
 void unir_home_free(unir_vat *vat, unir_home *h);
+
+/* Unified parent-child namespace protocol (`unir-ns`, #650): child-side `open` / downward `offer`
+ * polling on `vat`'s namespace, plus parent-side `unir_ns` serving children's `open` requests and
+ * pushing downward offers. */
+#define UNIR_OFFER_ATTACH 1u
+#define UNIR_OFFER_DETACH 2u
+#define UNIR_OFFER_SETTLED 3u
+#define UNIR_OFFER_SCOPE 4u
+#define UNIR_OFFER_BOUND 5u
+#define UNIR_OFFER_LOST 6u
+#define UNIR_OFFER_CUSTOM 7u
+
+#define UNIR_NS_DENIED 1u
+#define UNIR_NS_UNKNOWN 2u
+#define UNIR_NS_BUSY 3u
+#define UNIR_NS_MALFORMED 4u
+#define UNIR_NS_FAILED 5u
+
+typedef struct unir_offer {
+  uint32_t kind;
+  uint32_t capacity;
+  uint32_t slot_size;
+  uint32_t job_id;
+  int64_t ring;
+  int64_t post;
+  uint64_t slot_len;
+  uint64_t payload_len;
+  uint64_t caps_n;
+} unir_offer;
+
+typedef struct unir_admission {
+  uint64_t kid;
+  int64_t mail;
+  int64_t post;
+  int64_t end;
+} unir_admission;
+
+typedef struct unir_ns_req {
+  uint64_t kid;
+  uint32_t seq;
+  uint32_t pad;
+  uint64_t name_len;
+  uint64_t arg_len;
+} unir_ns_req;
+
+int64_t unir_ns_open(unir_vat *vat, const uint8_t *name, uint64_t name_len, const uint8_t *arg,
+                     uint64_t arg_len, int64_t *caps, uint64_t caps_cap, uint64_t *caps_n,
+                     uint8_t *body, uint64_t body_cap);
+int64_t unir_ns_next_offer(unir_vat *vat, unir_offer *offer, uint8_t *slot_buf, uint64_t slot_cap,
+                           uint8_t *payload_buf, uint64_t payload_cap, int64_t *caps,
+                           uint64_t caps_cap);
+int64_t unir_ns_settle(unir_vat *vat, int64_t timeout_ns);
+int64_t unir_ns_release_end(unir_vat *vat, const uint8_t *slot, uint64_t slot_len);
+int64_t unir_ns_arm(unir_vat *vat);
+unir_ns *unir_ns_new(unir_vat *vat, int64_t note_cap);
+int64_t unir_ns_note(const unir_ns *ns);
+int64_t unir_ns_admit(unir_vat *vat, unir_ns *ns, unir_admission *out);
+int64_t unir_ns_register(unir_ns *ns, uint64_t kid, int64_t child_cap, int64_t wake_cap);
+int64_t unir_ns_offer_attach(unir_vat *vat, unir_ns *ns, uint64_t kid, const uint8_t *slot,
+                             uint64_t slot_len, int64_t ring_cap, int64_t post_cap,
+                             uint32_t capacity, uint32_t slot_size, const uint8_t *tail,
+                             uint64_t tail_len);
+int64_t unir_ns_offer_detach(unir_vat *vat, unir_ns *ns, uint64_t kid, const uint8_t *slot,
+                             uint64_t slot_len);
+int64_t unir_ns_offer_settled(unir_vat *vat, unir_ns *ns, uint64_t kid);
+int64_t unir_ns_offer_custom(unir_vat *vat, unir_ns *ns, uint64_t kid, const int64_t *caps,
+                             uint64_t caps_n, const uint8_t *body, uint64_t body_len);
+int64_t unir_ns_take_request(unir_vat *vat, unir_ns *ns, unir_ns_req *req, uint8_t *name_buf,
+                             uint64_t name_cap, uint8_t *arg_buf, uint64_t arg_cap);
+int64_t unir_ns_reply_grant(unir_vat *vat, unir_ns *ns, uint64_t kid, uint32_t seq,
+                            const int64_t *caps, uint64_t caps_n, const uint8_t *body,
+                            uint64_t body_len);
+int64_t unir_ns_reply_refuse(unir_vat *vat, unir_ns *ns, uint64_t kid, uint32_t seq,
+                             uint32_t status_code);
+int64_t unir_ns_close_kid(unir_vat *vat, unir_ns *ns, uint64_t kid);
+void unir_ns_remove_kid(unir_vat *vat, unir_ns *ns, uint64_t kid);
+void unir_ns_free(unir_ns *ns);
+
+/* Server-side and client-side typed bidirectional connections over a ring pair (#650). */
+unir_conn *unir_conn_serve(unir_vat *vat, const unir_schema *schema, int64_t req_cap,
+                           uint32_t req_capacity, uint32_t req_slot_size, int64_t rep_cap,
+                           uint32_t rep_capacity, uint32_t rep_slot_size, int64_t post_cap,
+                           int64_t timeout_ns, int64_t *status);
+unir_conn *unir_conn_connect(unir_vat *vat, const unir_schema *schema, int64_t req_cap,
+                             uint32_t req_capacity, uint32_t req_slot_size, int64_t rep_cap,
+                             uint32_t rep_capacity, uint32_t rep_slot_size, int64_t post_cap,
+                             int64_t timeout_ns, int64_t *status);
+int64_t unir_conn_send(unir_vat *vat, unir_conn *c, uint32_t entry, const uint8_t *frame,
+                       uint64_t len, int64_t timeout_ns);
+int64_t unir_conn_recv(unir_vat *vat, unir_conn *c, int64_t timeout_ns, uint32_t *entry,
+                       uint8_t *out, uint64_t cap);
+int64_t unir_conn_arm(unir_vat *vat, unir_conn *c);
+int64_t unir_conn_disarm(unir_vat *vat, unir_conn *c);
+uint32_t unir_conn_ended(unir_conn *c);
+void unir_conn_free(unir_vat *vat, unir_conn *c);
+
+/* Multiplexed streams (`MuxCore` / `MuxSession`, #651) and stream-native store sessions
+ * (`stream_proto`, #651) over a single bidirectional ring pair. */
+#define UNIR_MUX_INITIATOR 0u
+#define UNIR_MUX_RESPONDER 1u
+
+#define UNIR_PROFILE_ORDERED 0u
+#define UNIR_PROFILE_LATEST_WINS 1u
+#define UNIR_PROFILE_COORDINATED 2u
+#define UNIR_PROFILE_DATAGRAM 3u
+
+#define UNIR_MUX_DATA 1u
+#define UNIR_MUX_FIN 2u
+#define UNIR_MUX_FRONTIER 3u
+#define UNIR_MUX_RESET 4u
+#define UNIR_MUX_MARK 5u
+
+#define UNIR_TXN_STAGED 1u
+#define UNIR_TXN_COMMITTED 2u
+#define UNIR_TXN_CONFLICT 3u
+#define UNIR_TXN_ABORTED 4u
+#define UNIR_TXN_ERROR 5u
+
+#define UNIR_READ_REF_HEAD 1u
+#define UNIR_READ_BYTES 2u
+#define UNIR_READ_ADVANCED 3u
+#define UNIR_READ_ERROR 4u
+
+#define UNIR_CUT_HEAD_ONLY 1u
+#define UNIR_CUT_DIFF 2u
+#define UNIR_CUT_BUNDLE 3u
+#define UNIR_CUT_FRONTIER 4u
+
+typedef struct unir_mux_msg {
+  uint32_t kind;
+  uint32_t stream_id;
+  uint32_t entry;
+  uint32_t cause;
+  uint64_t epoch;
+  uint64_t seq;
+  uint64_t len;
+} unir_mux_msg;
+
+typedef struct unir_txn_reply {
+  uint32_t kind;
+  uint32_t durable;
+  uint32_t pin;
+  uint32_t err_code;
+  uint64_t req_id;
+  uint64_t ticket;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+} unir_txn_reply;
+
+typedef struct unir_read_reply {
+  uint32_t kind;
+  uint32_t err_code;
+  uint64_t tag;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+  uint64_t len;
+} unir_read_reply;
+
+typedef struct unir_cut_event {
+  uint32_t kind;
+  uint32_t edit_count;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+  uint64_t len;
+} unir_cut_event;
+
+unir_mux *unir_mux_open(unir_vat *vat, uint32_t role, int64_t tx_cap, uint32_t tx_capacity,
+                        uint32_t tx_slot_size, int64_t rx_cap, uint32_t rx_capacity,
+                        uint32_t rx_slot_size, int64_t post_cap, int64_t *status);
+int64_t unir_mux_open_stream(unir_mux *m, uint32_t profile, uint64_t recv_window);
+int64_t unir_mux_accept_stream(unir_mux *m, uint32_t *profile);
+int64_t unir_mux_send(unir_mux *m, uint32_t stream_id, uint32_t entry, const uint8_t *buf,
+                      uint64_t len);
+int64_t unir_mux_send_frontier(unir_mux *m, uint32_t stream_id, uint64_t epoch, uint64_t seq);
+int64_t unir_mux_finish(unir_mux *m, uint32_t stream_id);
+int64_t unir_mux_reset(unir_mux *m, uint32_t stream_id, uint32_t cause_code);
+int64_t unir_mux_pump(unir_vat *vat, unir_mux *m);
+int64_t unir_mux_recv(unir_mux *m, uint32_t stream_id, unir_mux_msg *msg, uint8_t *out,
+                      uint64_t cap);
+int64_t unir_mux_arm(unir_vat *vat, unir_mux *m);
+int64_t unir_mux_disarm(unir_vat *vat, unir_mux *m);
+void unir_mux_free(unir_vat *vat, unir_mux *m);
+
+unir_stream_fs *unir_stream_fs_open(unir_vat *vat, int64_t tx_cap, uint32_t tx_capacity,
+                                    uint32_t tx_slot_size, int64_t rx_cap, uint32_t rx_capacity,
+                                    uint32_t rx_slot_size, int64_t post_cap, int64_t *status);
+int64_t unir_stream_fs_open_txn(unir_stream_fs *f);
+int64_t unir_stream_fs_open_read(unir_stream_fs *f);
+int64_t unir_stream_fs_open_cut(unir_stream_fs *f, const uint8_t *ref_name, uint64_t ref_len,
+                                uint32_t mode, uint32_t payload, uint32_t pin);
+int64_t unir_stream_fs_txn_splice(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                  const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                  uint64_t at, uint64_t delete_len, const uint8_t *insert,
+                                  uint64_t insert_len, uint32_t durable);
+int64_t unir_stream_fs_read_ref(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                const uint8_t *ref_name, uint64_t ref_len);
+int64_t unir_stream_fs_read_range(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                  uint64_t version_source, uint64_t version_counter, uint32_t pin,
+                                  uint64_t at, uint64_t len);
+int64_t unir_stream_fs_pump(unir_vat *vat, unir_stream_fs *f);
+int64_t unir_stream_fs_recv_txn(unir_stream_fs *f, uint32_t sid, unir_txn_reply *reply);
+int64_t unir_stream_fs_recv_read(unir_stream_fs *f, uint32_t sid, unir_read_reply *reply,
+                                 uint8_t *out, uint64_t cap);
+int64_t unir_stream_fs_recv_cut(unir_stream_fs *f, uint32_t sid, unir_cut_event *ev, uint8_t *out,
+                                uint64_t cap);
+int64_t unir_stream_fs_arm(unir_vat *vat, unir_stream_fs *f);
+int64_t unir_stream_fs_disarm(unir_vat *vat, unir_stream_fs *f);
+void unir_stream_fs_free(unir_vat *vat, unir_stream_fs *f);
 
 #endif
