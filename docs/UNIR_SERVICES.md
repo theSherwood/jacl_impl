@@ -186,6 +186,37 @@ The vat is one call at a time (docs/UNIR_CHANNELS.md), so no wait for a service'
   when its second began, and the seconds bound how late that makes it.
 - **Any other service** is polled, from 50 µs apart to a millisecond, the vat given back between polls.
 
+## Multiplexed streams (`MuxCore`, #308)
+
+Where a connection needs full-duplex RPC alongside server-initiated callbacks or event streams on
+one ring pair (`unir-stream::MuxCore`, `theSherwood/unir#651`), `runtime/service_unir.c` exposes
+multiplexed sessions over `unir_mux_*`:
+
+```
+def m [mux "svc" "n"]                                 ; initiator over svc.{requests,replies,post}, notification n
+def m [mux "svc" "n" [map "role" "responder"]]        ; responder (server) side; optional frames, slot, raw, tx/rx/post
+def s [mux-stream $m "ordered"]                       ; open a logical substream ("ordered" | "latest-wins" | "coordinated" | "datagram")
+def a [mux-accept $m $true]                           ; accept a peer-opened substream: [map "stream" SID "profile" P], or nil
+[mux-send $m $s [map "op" "ping"]]                    ; send a value (or raw bytes when raw=$true); optional 4-arg ENTRY
+def r [mux-recv $m $s $true]                          ; receive on SID (0 or nil = any): [map "kind" "data"|"fin"|"frontier"|"reset"|"mark" ...]
+[mux-finish $m $s]                                    ; send FIN on substream S
+[mux-reset $m $s 0]                                   ; reset substream S without disturbing sibling substreams
+[mux-close $m]                                        ; close the mux session
+```
+
+- Multiple fibers in the same vat may wait concurrently on different substreams of the same mux
+  (for example, one fiber issuing RPCs on `$s1` while another waits in `[mux-accept]`/`[mux-recv]`
+  for server-initiated callbacks). Whenever `unir_mux_pump` moves frames, the runtime advances
+  `jacl_unir_events`, waking sibling fibers whose substream received data while another fiber
+  pumped the ring.
+- When opened with the vat's notification (`[mux NAME N]`), `[mux-accept]`, `[mux-recv]`, and
+  `[job-wait]` arm `unir_mux_arm` and park cooperatively on the notification without polling.
+- By default (`"raw" $false`), payloads are canonical `value.usc` values verified by `jv_verify`
+  before decoding. With `"raw" $true`, payloads are passed unconverted (strings or byte buffers in,
+  `[Buf n u8]` out) alongside the u16 catalog `entry`.
+- `runtime/harness/tests/unir_mux.rs` runs two JACL vats (`mux_server.jacl` and `mux_client.jacl`)
+  over a real shared-memory ring pair with notifications on both JIT and bytecode engines.
+
 ## A full-screen job's loop
 
 A full-screen job whose loop is JACL's, as an editor's is (theSherwood/nisaba#48), holds its region
@@ -196,12 +227,12 @@ It forwards the region's cells and events unconverted too, which the editor's Ni
 place.
 
 ```
-def h [home "store" "region.n"]          ; the session granted as `store`, as a replica's home
+def h [home "store" "n"]                 ; the session granted as `store`, as a replica's home
 def {rq, window, rp} [home-limits $h]    ; what the held sync is made with to speak it
 [home-put $h $buf $n]                    ; one frame the sync made: N bytes of a flat buffer
 def m [home-next $h $buf]                ; one message from the home, copied in: [vec ENTRY LEN]
 [home-ended $h]                          ; how the session's edges ended, 0 while they are open
-def r [region "region" "region.n"]       ; the job's region
+def r [region "region" "n"]              ; the job's region
 [region-present $r $cells $rows $cols $crow $ccol]   ; a frame of cells
 def k [region-next $r $ev]               ; the next event, copied in: its kind, or nil
 [region-close $r]                        ; the end, its last frame the job's report
@@ -209,9 +240,9 @@ def k [region-next $r $ev]               ; the next event, copied in: its kind, 
 ```
 
 - `[home NAME N]` opens the session granted as `NAME` as a replica's home, its messages signalling
-  the vat's notification `N`, which it opens: one wait covers the homes, the regions and the
-  services opened with it. A full-screen job's region and sessions share its notification,
-  `region.n` (unir decision #374.3). A program has up to 4 homes open; all close when it exits.
+  the vat's notification `N`, which it opens: one wait covers the homes, the regions, the services
+  and the muxes opened with it. A full-screen job's region and sessions share its notification,
+  `n` (unir decision #505.2). A program has up to 4 homes open; all close when it exits.
 - The holder makes its sync with `home-limits`' limits (`unir_store.h`'s `unir_limits`), so the
   sync's frames fit the session. `home-put` sends one frame. `home-next` takes one message, or is
   nil if none has come. The message is in the program's schema however far the vat's has grown, with
@@ -228,7 +259,7 @@ def k [region-next $r $ev]               ; the next event, copied in: its kind, 
   kind is element 0, a size's rows and columns 1 and 2, a key's code and modifiers 3 and 4.
   `region-close` ends the region; its last frame is the job's report. A program has up to 2 regions
   open; all close when it exits.
-- `[job-wait NS]` arms every home and region and every service opened with the notification, then
+- `[job-wait NS]` arms every home and region and every service and mux opened with the notification, then
   parks the fiber until one of them has something (a region also once a frame waiting to go has
   room, which `region-next` sends), one of the program's tasks writes to a transcript or ends, or
   `NS` nanoseconds pass (negative: no bound). A task's write or end since the last `job-wait`
@@ -252,7 +283,7 @@ session, reads it back, draws it at its region's size, and ends on a key typed i
 ## Build
 
 `runtime/service_unir.c`, included by `chan.c` with the unir backend, is the whole JACL side: the
-session table and the three builtins over `unir.h`'s `unir_service_*`. `runtime/job_unir.c` beside
+session and mux tables and their builtins over `unir.h`'s `unir_service_*` and `unir_mux_*`. `runtime/job_unir.c` beside
 it is a full-screen job's homes, regions and `job-wait`, over `unir_home_*` and `unir_drawer_*`. The
 unit converts between the service's types and JACL's value frames (`runtime/unir/value.usc`), so no
 service needs code here. Without the unir backend the builtins return an error value.

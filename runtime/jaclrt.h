@@ -406,6 +406,20 @@ JaclVal jacl_service_event(JaclVal s, JaclVal wait); /* [service-event S WAIT]: 
 JaclVal jacl_service_send(JaclVal s, JaclVal msg);  /* [service-send S [map NAME V]]: V on entry NAME */
 /* The transcript (transcript_unir.c): a shell's blocks, written by unir's writer. */
 JaclVal jacl_service_schema(JaclVal s, JaclVal name); /* [service-schema S NAME]: S's entry NAME alone, as a schema */
+/* Multiplexed streams (unir-stream::MuxCore, service_unir.c, jacl_impl#308). */
+JaclVal jacl_mux(JaclVal name);                                  /* [mux NAME] */
+JaclVal jacl_mux_n(JaclVal name, JaclVal n);                     /* [mux NAME N] */
+JaclVal jacl_mux_opts(JaclVal name, JaclVal n, JaclVal opts);    /* [mux NAME N OPTS] */
+JaclVal jacl_mux_stream(JaclVal m);                              /* [mux-stream M] */
+JaclVal jacl_mux_stream_p(JaclVal m, JaclVal profile);           /* [mux-stream M PROFILE] */
+JaclVal jacl_mux_accept(JaclVal m, JaclVal wait);                /* [mux-accept M WAIT] */
+JaclVal jacl_mux_send(JaclVal m, JaclVal sid, JaclVal val);      /* [mux-send M SID VAL] */
+JaclVal jacl_mux_send_entry(JaclVal m, JaclVal sid, JaclVal entry, JaclVal val); /* [mux-send M SID ENTRY VAL] */
+JaclVal jacl_mux_recv(JaclVal m, JaclVal sid, JaclVal wait);     /* [mux-recv M SID WAIT] */
+JaclVal jacl_mux_finish(JaclVal m, JaclVal sid);                 /* [mux-finish M SID] */
+JaclVal jacl_mux_reset(JaclVal m, JaclVal sid);                  /* [mux-reset M SID] */
+JaclVal jacl_mux_reset_c(JaclVal m, JaclVal sid, JaclVal cause); /* [mux-reset M SID CAUSE] */
+JaclVal jacl_mux_close(JaclVal m);                               /* [mux-close M] */
 /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304). */
 JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
 JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */

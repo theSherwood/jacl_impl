@@ -1,0 +1,85 @@
+## Bidirectional MuxCore server vat (jacl_impl#308).
+## Acts as responder: handles client RPC substreams while concurrently opening a
+## server-initiated callback substream and pushing two hook callbacks back to the client.
+
+proc main {} {
+  def m [mux "svc" "n" [map "role" "responder"]]
+  assert [not [error? $m]]
+
+  ## Open a server-initiated callback substream right away (even ID).
+  def cb_sid [mux-stream $m "ordered"]
+  assert [> $cb_sid 0]
+
+  ## Accept the client's two substreams ($s2 probe and $s1 rpc) as they arrive and service
+  ## messages from any substream while interleaving server-pushed callbacks on $cb_sid.
+  mut got_reset $false
+  mut s1_fin $false
+  mut cb_fin $false
+  mut hooks_sent 0
+  mut hooks_acked 0
+
+  while [or [not $s1_fin] [not $cb_fin]] {
+    ## Drain any newly opened client substreams (non-blocking).
+    while [!= [mux-accept $m $false] $nil] {}
+
+    def msg [mux-recv $m 0 $true]
+    assert [not [error? $msg]]
+    def kind [map-get $msg "kind"]
+    def sid [map-get $msg "stream"]
+
+    if [== $sid $cb_sid] {
+      if [== $kind "data"] {
+        def val [map-get $msg "value"]
+        set hooks_acked [+ $hooks_acked 1]
+        assert [== [map-get $val "id"] $hooks_acked]
+        if [== $hooks_acked 2] {
+          assert [== [mux-finish $m $cb_sid] $nil]
+        }
+      } else {
+        if [== $kind "fin"] {
+          set cb_fin $true
+        }
+      }
+    } else {
+      if [== $kind "reset"] {
+        set got_reset $true
+      } else {
+        if [== $kind "fin"] {
+          set s1_fin $true
+        } else {
+          if [== $kind "data"] {
+            def val [map-get $msg "value"]
+            def op [map-get $val "op"]
+            if [== $op "probe"] {
+              assert [== [mux-send $m $sid [map "echo" [map-get $val "n"]]] $nil]
+            } else {
+              if [== $op "double"] {
+                def n [map-get $val "n"]
+                ## Push a server-initiated hook callback BEFORE replying to RPCs 1 and 2,
+                ## proving full-duplex interleaving without deadlock.
+                if [< $hooks_sent 2] {
+                  set hooks_sent [+ $hooks_sent 1]
+                  assert [== [mux-send $m $cb_sid [map "hook" "on-rpc" "id" $hooks_sent]] $nil]
+                }
+                assert [== [mux-send $m $sid [map "res" [* $n 2]]] $nil]
+              } else {
+                if [== $op "done"] {
+                  assert [== [mux-send $m $sid [map "ok" $true]] $nil]
+                  assert [== [mux-finish $m $sid] $nil]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  assert $got_reset
+  assert [== $hooks_acked 2]
+  assert [== [mux-close $m] $nil]
+  print "mux-server ok"
+  0
+}
+
+main

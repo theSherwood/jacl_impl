@@ -766,6 +766,10 @@ typedef enum {
   /* Host-embedded JACL engine builtins (runtime/embedcap.c; jacl_impl#309) */
   HEAD_EMBED_REQ, HEAD_EMBED_REPLY, HEAD_HOST_CALL,
 
+  /* Multiplexed streams (unir-stream::MuxCore, jacl_impl#308) */
+  HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
+  HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 

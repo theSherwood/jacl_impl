@@ -189,6 +189,10 @@ typedef enum {
   /* Host-embedded JACL engine builtins (runtime/embedcap.c; jacl_impl#309) */
   HEAD_EMBED_REQ, HEAD_EMBED_REPLY, HEAD_HOST_CALL,
 
+  /* Multiplexed streams (unir-stream::MuxCore, jacl_impl#308) */
+  HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
+  HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -237,6 +241,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "arr", 3) == 0) return HEAD_ARR;
       if (memcmp(s, "map", 3) == 0) return HEAD_MAP;
       if (memcmp(s, "box", 3) == 0) return HEAD_BOX;
+      if (memcmp(s, "mux", 3) == 0) return HEAD_MUX;
       return HEAD_NONE;
     case 4:
       if (memcmp(s, "proc", 4) == 0) return HEAD_PROC;
@@ -339,6 +344,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "list-dir", 8) == 0) return HEAD_LIST_DIR;
       if (memcmp(s, "home-put", 8) == 0) return HEAD_HOME_PUT;
       if (memcmp(s, "job-wait", 8) == 0) return HEAD_JOB_WAIT;
+      if (memcmp(s, "mux-send", 8) == 0) return HEAD_MUX_SEND;
+      if (memcmp(s, "mux-recv", 8) == 0) return HEAD_MUX_RECV;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -356,6 +363,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "cap-label", 9) == 0) return HEAD_CAP_LABEL;
       if (memcmp(s, "embed-req", 9) == 0) return HEAD_EMBED_REQ;
       if (memcmp(s, "host-call", 9) == 0) return HEAD_HOST_CALL;
+      if (memcmp(s, "mux-reset", 9) == 0) return HEAD_MUX_RESET;
+      if (memcmp(s, "mux-close", 9) == 0) return HEAD_MUX_CLOSE;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -368,6 +377,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "buf-string", 10) == 0) return HEAD_BUF_STRING;
       if (memcmp(s, "legacy-job", 10) == 0) return HEAD_LEGACY_JOB;
       if (memcmp(s, "home-ended", 10) == 0) return HEAD_HOME_ENDED;
+      if (memcmp(s, "mux-stream", 10) == 0) return HEAD_MUX_STREAM;
+      if (memcmp(s, "mux-accept", 10) == 0) return HEAD_MUX_ACCEPT;
+      if (memcmp(s, "mux-finish", 10) == 0) return HEAD_MUX_FINISH;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;

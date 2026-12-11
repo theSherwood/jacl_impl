@@ -1,0 +1,90 @@
+## Bidirectional MuxCore client vat (jacl_impl#308).
+## Exercises:
+## - Cooperative notification-armed waiting ([mux "svc" "n"], no polling)
+## - Two concurrent fibers sharing one mux:
+##   * Fiber 1 accepts a server-initiated callback substream and replies to pushed hooks
+##   * Fiber 2 issues concurrent RPCs on substream $s1 and resets sibling substream $s2
+## - Stream reset isolation (resetting $s2 does not disrupt $s1) and clean FIN
+
+proc main {} {
+  def m [mux "svc" "n"]
+  assert [not [error? $m]]
+  ## Duplicate different notification name is refused.
+  assert [error? [mux "svc" "other.n"]]
+  ## Non-blocking recv on idle mux returns nil.
+  assert [== [mux-recv $m 0 $false] $nil]
+
+  ## Fiber 1: accept server-initiated callback substream and reply to both hooks.
+  def cb_task [spawn {
+    def acc [mux-accept $m $true]
+    assert [not [error? $acc]]
+    assert [== [map-get $acc "profile"] "ordered"]
+    def cb_sid [map-get $acc "stream"]
+    assert [> $cb_sid 0]
+
+    mut count 0
+    mut done $false
+    while [not $done] {
+      def msg [mux-recv $m $cb_sid $true]
+      assert [not [error? $msg]]
+      def kind [map-get $msg "kind"]
+      if [== $kind "data"] {
+        def val [map-get $msg "value"]
+        def hook [map-get $val "hook"]
+        def id [map-get $val "id"]
+        assert [== [mux-send $m $cb_sid [map "ack" $hook "id" $id]] $nil]
+        set count [+ $count 1]
+      } else {
+        assert [== $kind "fin"]
+        set done $true
+      }
+    }
+    assert [== [mux-finish $m $cb_sid] $nil]
+    $count
+  }]
+
+  ## Fiber 2: concurrent RPCs on $s1 + sibling stream reset isolation on $s2.
+  def rpc_task [spawn {
+    def s1 [mux-stream $m "ordered"]
+    def s2 [mux-stream $m "ordered"]
+    assert [> $s1 0]
+    assert [> $s2 0]
+    assert [!= $s1 $s2]
+
+    ## Send a probe on $s2, receive reply, then reset $s2.
+    assert [== [mux-send $m $s2 [map "op" "probe" "n" 99]] $nil]
+    def r2 [mux-recv $m $s2 $true]
+    assert [== [map-get $r2 "kind"] "data"]
+    assert [== [map-get [map-get $r2 "value"] "echo"] 99]
+    assert [== [mux-reset $m $s2 0] $nil]
+
+    ## Issue 3 RPCs on $s1 while the server pushes callbacks to cb_task.
+    mut sum 0
+    for [vec 1 2 3] i {
+      assert [== [mux-send $m $s1 [map "op" "double" "n" $i]] $nil]
+      def rep [mux-recv $m $s1 $true]
+      assert [== [map-get $rep "kind"] "data"]
+      assert [== [map-get $rep "stream"] $s1]
+      set sum [+ $sum [map-get [map-get $rep "value"] "res"]]
+    }
+
+    ## Final RPC after sibling reset proves $s1 remained healthy.
+    assert [== [mux-send $m $s1 [map "op" "done"]] $nil]
+    def fin_rep [mux-recv $m $s1 $true]
+    assert [== [map-get [map-get $fin_rep "value"] "ok"] $true]
+    assert [== [mux-finish $m $s1] $nil]
+    def srv_fin [mux-recv $m $s1 $true]
+    assert [== [map-get $srv_fin "kind"] "fin"]
+    $sum
+  }]
+
+  def cb_count [await $cb_task]
+  def rpc_sum [await $rpc_task]
+  assert [== $cb_count 2]
+  assert [== $rpc_sum 12]
+  assert [== [mux-close $m] $nil]
+  print "mux-client ok"
+  0
+}
+
+main

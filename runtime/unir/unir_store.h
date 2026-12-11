@@ -465,6 +465,169 @@ int32_t unir_batch_scan(const unir_batch_scan_t *req);
 int32_t unir_batch_sample(const unir_batch_sample_t *req);
 int32_t unir_batch_gather(const unir_batch_gather_t *req);
 
+/* ---- Stage 2 composable unir-fs primitives C99 ABI (#653, #634) ----
+ * DirMap, MultiGraph, LayeredDoc, HostFsProjection, and multi-ref StagedTxn.
+ * Variable-length outputs are carved out of the caller-owned `unir_arena_t`, returning
+ * UNIR_ENOMEM without mutating `arena->len` on insufficient capacity. */
+
+typedef struct unir_dir_list_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  const uint8_t *start_name;
+  uint32_t start_name_len;
+  uint32_t count;
+  uint32_t *out_count;
+  uint8_t *out_more;
+  uint32_t **out_name_offsets;
+  uint8_t **out_names;
+  uint64_t **out_sources;
+  uint64_t **out_counters;
+  uint8_t **out_next_name;
+  uint32_t *out_next_name_len;
+} unir_dir_list_t;
+
+int32_t unir_dir_put(unir_store *store, const char *ref_name, const uint8_t *name,
+                     uint32_t name_len, uint64_t target_source, uint64_t target_counter,
+                     uint64_t *out_source, uint64_t *out_counter);
+int32_t unir_dir_remove(unir_store *store, const char *ref_name, const uint8_t *name,
+                        uint32_t name_len, uint8_t *out_removed, uint64_t *out_source,
+                        uint64_t *out_counter);
+int32_t unir_dir_get(unir_store *store, const char *ref_name, const uint8_t *name,
+                     uint32_t name_len, uint8_t *out_found, uint64_t *out_source,
+                     uint64_t *out_counter);
+int32_t unir_dir_list(const unir_dir_list_t *req);
+
+typedef struct unir_graph_edges_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  uint64_t vertex;
+  uint8_t incoming;
+  uint32_t *out_count;
+  uint64_t **out_srcs;
+  uint64_t **out_dsts;
+  uint64_t **out_edge_ids;
+  uint32_t **out_payload_offsets;
+  uint8_t **out_payloads;
+} unir_graph_edges_t;
+
+int32_t unir_graph_put_edge(unir_store *store, const char *ref_name, uint64_t src, uint64_t dst,
+                            uint64_t edge_id, const uint8_t *payload, uint32_t payload_len,
+                            uint64_t *out_source, uint64_t *out_counter);
+int32_t unir_graph_remove_edge(unir_store *store, const char *ref_name, uint64_t src, uint64_t dst,
+                               uint64_t edge_id, uint8_t *out_removed, uint64_t *out_source,
+                               uint64_t *out_counter);
+int32_t unir_graph_edges(const unir_graph_edges_t *req);
+
+typedef struct unir_layered_commit_t {
+  unir_store *store;
+  const char *ref_name;
+  const unir_edit *edits;
+  uint64_t n_edits;
+  const char *layer;
+  const unir_annotation *add;
+  uint64_t n_add;
+  const uint64_t *remove;
+  uint64_t n_remove;
+  uint64_t stamp;
+  uint64_t *out_version;
+  uint64_t *out_source;
+  uint64_t *out_counter;
+} unir_layered_commit_t;
+
+typedef struct unir_layered_anns_t {
+  unir_store *store;
+  unir_arena_t *arena;
+  const char *ref_name;
+  const char *layer;
+  uint64_t from;
+  uint64_t to;
+  uint32_t *out_count;
+  unir_annotation **out_anns;
+} unir_layered_anns_t;
+
+int32_t unir_layered_commit(const unir_layered_commit_t *req);
+int64_t unir_layered_len(unir_store *store, const char *ref_name);
+int64_t unir_layered_read_text(unir_store *store, const char *ref_name, uint64_t at, uint8_t *buf,
+                               size_t cap);
+int32_t unir_layered_layers(unir_store *store, unir_arena_t *arena, const char *ref_name,
+                            uint32_t *out_count, uint32_t **out_offsets, uint8_t **out_names);
+int32_t unir_layered_annotations(const unir_layered_anns_t *req);
+
+typedef struct unir_host_fs unir_host_fs;
+
+#define UNIR_PROJ_UNCHANGED 0u
+#define UNIR_PROJ_IMPORTED 1u
+#define UNIR_PROJ_FLUSHED 2u
+#define UNIR_PROJ_CONFLICT 3u
+
+typedef struct unir_host_stat_t {
+  uint8_t dir;
+  uint64_t size;
+  int64_t mtime;
+} unir_host_stat_t;
+
+typedef int64_t (*unir_host_fs_read_fn)(void *ctx, const uint8_t *path, uint32_t path_len,
+                                        uint8_t *out_buf, uint64_t cap);
+typedef int32_t (*unir_host_fs_write_fn)(void *ctx, const uint8_t *path, uint32_t path_len,
+                                         const uint8_t *bytes, uint64_t len);
+typedef int32_t (*unir_host_fs_stat_fn)(void *ctx, const uint8_t *path, uint32_t path_len,
+                                        unir_host_stat_t *out);
+typedef int64_t (*unir_host_fs_list_fn)(void *ctx, const uint8_t *dir, uint32_t dir_len,
+                                        uint8_t *out_buf, uint64_t cap);
+
+typedef struct unir_host_fs_ops_t {
+  void *ctx;
+  unir_host_fs_read_fn read;
+  unir_host_fs_write_fn write_atomic;
+  unir_host_fs_stat_fn stat;
+  unir_host_fs_list_fn list;
+} unir_host_fs_ops_t;
+
+typedef struct unir_projection_outcome_t {
+  uint32_t kind;
+  uint64_t version;
+  uint32_t reattached;
+  uint32_t orphaned;
+  uint64_t kept_source;
+  uint64_t kept_counter;
+} unir_projection_outcome_t;
+
+unir_host_fs *unir_host_fs_open(const unir_host_fs_ops_t *ops, const char *prefix);
+unir_host_fs *unir_host_fs_open_mem(const char *prefix);
+int32_t unir_host_fs_mem_write(unir_host_fs *proj, const char *path, const uint8_t *bytes,
+                               uint64_t len);
+int32_t unir_host_fs_mem_read(unir_host_fs *proj, unir_arena_t *arena, const char *path,
+                              uint8_t *out_found, uint8_t **out_bytes, uint64_t *out_len);
+int32_t unir_host_fs_pull(unir_host_fs *proj, unir_store *store, const char *path, uint64_t stamp,
+                          unir_projection_outcome_t *out_outcome);
+int32_t unir_host_fs_flush(unir_host_fs *proj, unir_store *store, const char *path, uint64_t stamp,
+                           unir_projection_outcome_t *out_outcome);
+int32_t unir_host_fs_list(unir_host_fs *proj, unir_arena_t *arena, const char *dir,
+                          uint32_t *out_count, uint32_t **out_offsets, uint8_t **out_names);
+void unir_host_fs_free(unir_host_fs *proj);
+
+typedef struct unir_staged_txn unir_staged_txn;
+
+unir_staged_txn *unir_staged_txn_begin(uint8_t watch_none);
+int32_t unir_staged_txn_dir_put(unir_staged_txn *txn, unir_store *store, const char *ref_name,
+                                const uint8_t *name, uint32_t name_len, uint64_t target_source,
+                                uint64_t target_counter);
+int32_t unir_staged_txn_dir_remove(unir_staged_txn *txn, unir_store *store, const char *ref_name,
+                                   const uint8_t *name, uint32_t name_len);
+int32_t unir_staged_txn_graph_put(unir_staged_txn *txn, unir_store *store, const char *ref_name,
+                                  uint64_t src, uint64_t dst, uint64_t edge_id,
+                                  const uint8_t *payload, uint32_t payload_len);
+int32_t unir_staged_txn_graph_remove(unir_staged_txn *txn, unir_store *store, const char *ref_name,
+                                     uint64_t src, uint64_t dst, uint64_t edge_id);
+int32_t unir_staged_txn_text(unir_staged_txn *txn, unir_store *store, const char *ref_name,
+                             const unir_changes *changes);
+int32_t unir_staged_txn_validate(const unir_staged_txn *txn, unir_store *store);
+int32_t unir_staged_txn_commit(unir_staged_txn *txn, unir_store *store, uint64_t stamp,
+                               uint8_t ack_durable);
+void unir_staged_txn_free(unir_staged_txn *txn);
+
 #ifdef __cplusplus
 }
 #endif
