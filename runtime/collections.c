@@ -111,6 +111,7 @@ __attribute__((noinline)) JaclVal jacl_map_set(JaclVal m, JaclVal key, JaclVal v
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_is_error(key)) return key;
   if (jaclrt_is_error(val)) return val;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JACL_ROOTS_3(m, key, val);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
   JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val));
@@ -118,11 +119,13 @@ __attribute__((noinline)) JaclVal jacl_map_set(JaclVal m, JaclVal key, JaclVal v
   return res;
 }
 __attribute__((noinline)) int jacl_map_has(JaclVal m, JaclVal key) {
+  if (jaclrt_type_index(m) != 0x07) return 0;
   return jmap_has((jmap_node*)jaclrt_as_ptr(m), key);
 }
 __attribute__((noinline)) JaclVal jacl_map_get(JaclVal m, JaclVal key) {
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_is_error(key)) return key;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
   if (!jmap_has(r, key)) return JACL_NIL;
   return jmap_get(r, key);
@@ -130,6 +133,7 @@ __attribute__((noinline)) JaclVal jacl_map_get(JaclVal m, JaclVal key) {
 __attribute__((noinline)) JaclVal jacl_map_remove(JaclVal m, JaclVal key) {
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_is_error(key)) return key;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JACL_ROOTS_2(m, key);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
   JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_unset(r, key));
@@ -174,6 +178,7 @@ __attribute__((noinline)) JaclVal jacl_vec_concat(JaclVal a, JaclVal b) {
 /* Copy up to `cap` (key, value) entries into ks/vs; returns the number written.
  * Structural equality, rendering, and map-keys/vals build on this. */
 __attribute__((noinline)) uint32_t jacl_map_entries(JaclVal m, JaclVal *ks, JaclVal *vs, uint32_t cap) {
+  if (jaclrt_type_index(m) != 0x07) return 0;
   jmap_node *root = (jmap_node*)jaclrt_as_ptr(m);
   if (!root) return 0;
   jmap_iter it = jmap_iter_init(root);
@@ -188,6 +193,7 @@ __attribute__((noinline)) uint32_t jacl_map_entries(JaclVal m, JaclVal *ks, Jacl
   return n;
 }
 __attribute__((noinline)) uint32_t jacl_map_count(JaclVal m) {
+  if (jaclrt_type_index(m) != 0x07) return 0;
   return (uint32_t)jmap_count((jmap_node*)jaclrt_as_ptr(m));
 }
 

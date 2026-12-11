@@ -1,0 +1,29 @@
+# expect: false
+# expect: false
+# expect: false
+# expect: false
+# expect: true
+# expect: true
+# expect: true
+# expect: true
+# expect: true
+# expect: true
+#
+# #284: map operations must check JACL_TAG_MAP instead of reading a string/int/nil/vec pointer as
+# a map node. `map-has` returns false on non-maps; mutators/getters/keys/vals return an error.
+
+def s "F5"
+def n 42
+def v [vec 1 2]
+
+print [map-has $s "Ctrl"]
+print [map-has $n "Ctrl"]
+print [map-has $nil "Ctrl"]
+print [map-has $v "Ctrl"]
+
+print [error? [map-get $s "Ctrl"]]
+print [error? [map-set $s "a" 1]]
+print [error? [map-remove $s "a"]]
+print [error? [map-keys $s]]
+print [error? [map-vals $s]]
+print [error? [map-get $nil "a"]]
