@@ -145,6 +145,10 @@ JaclVal jacl_interpret2(JaclVal prelude, JaclVal src) {
  * an error, since a program has no compiler of its own. */
 #ifdef JACL_REPL
 JaclVal jacl_repl_eval_impl(JaclVal src);
+uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_out,
+                               uint32_t max_spans, int *is_open);
+uint32_t jacl_repl_env_raw(char *buf, uint32_t cap);
+
 JaclVal jacl_repl_eval(JaclVal src) {
   if (jaclrt_is_error(src)) return src;
   if (!jaclrt_is_string(src)) {
@@ -153,10 +157,81 @@ JaclVal jacl_repl_eval(JaclVal src) {
   }
   return jacl_repl_eval_impl(src);
 }
+
+/* [repl-analyze SRC]: runs the shell's lexer on SRC (#231), returning
+ * [map "open" <bool> "styles" [vec start len fg bg style ...]]. */
+JaclVal jacl_repl_analyze(JaclVal src) {
+  if (jaclrt_is_error(src)) return src;
+  if (!jaclrt_is_string(src)) {
+    static const char msg[] = "repl-analyze: SRC is not a string";
+    return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+  }
+  JACL_KEEP(keep, 3);
+  keep[0] = src;
+  uint32_t slen = jacl_str_len(keep[0]);
+  int32_t cap = (int32_t)slen + 1;
+  keep[1] = fb_alloc_nd(1, 1, &cap);
+  char *sbuf = (char *)fb_data(keep[1]);
+  jacl_str_bytes(keep[0], sbuf, (uint32_t)cap);
+
+  static uint32_t spans[256 * 5];
+  int is_open = 0;
+  uint32_t n = jacl_repl_analyze_raw(sbuf, slen, spans, 256, &is_open);
+
+  keep[1] = jacl_vec_empty();
+  for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t k = 0; k < 5; k++)
+      keep[1] = jacl_vec_push(keep[1], jaclrt_i32((int32_t)spans[i * 5 + k]));
+  }
+  keep[2] = jacl_map_empty();
+  keep[2] = jacl_map_set(keep[2], jacl_str_new("open", 4), jaclrt_bool(is_open != 0));
+  keep[2] = jacl_map_set(keep[2], jacl_str_new("styles", 6), keep[1]);
+  JACL_KEEP_RETURN(keep, keep[2]);
+}
+
+/* [repl-env]: returns a vector of maps {"name", "kind", "detail"} for every symbol defined in
+ * the REPL environment (#232). */
+JaclVal jacl_repl_env(void) {
+  static char ebuf[32768];
+  uint32_t len = jacl_repl_env_raw(ebuf, sizeof ebuf);
+  JACL_KEEP(keep, 3);
+  keep[0] = jacl_vec_empty();
+  uint32_t pos = 0;
+  while (pos < len) {
+    uint32_t line_end = pos;
+    while (line_end < len && ebuf[line_end] != '\n') line_end++;
+    uint32_t t1 = pos;
+    while (t1 < line_end && ebuf[t1] != '\t') t1++;
+    uint32_t t2 = (t1 < line_end) ? t1 + 1 : line_end;
+    while (t2 < line_end && ebuf[t2] != '\t') t2++;
+    if (t1 > pos && t2 > t1 + 1) {
+      keep[1] = jacl_map_empty();
+      keep[2] = jacl_str_new(ebuf + pos, t1 - pos);
+      keep[1] = jacl_map_set(keep[1], jacl_str_new("name", 4), keep[2]);
+      keep[2] = jacl_str_new(ebuf + t1 + 1, t2 - (t1 + 1));
+      keep[1] = jacl_map_set(keep[1], jacl_str_new("kind", 4), keep[2]);
+      uint32_t dstart = (t2 < line_end) ? t2 + 1 : line_end;
+      keep[2] = jacl_str_new(ebuf + dstart, line_end - dstart);
+      keep[1] = jacl_map_set(keep[1], jacl_str_new("detail", 6), keep[2]);
+      keep[0] = jacl_vec_push(keep[0], keep[1]);
+    }
+    pos = line_end + 1;
+  }
+  JACL_KEEP_RETURN(keep, keep[0]);
+}
 #else
 JaclVal jacl_repl_eval(JaclVal src) {
   (void)src;
   static const char msg[] = "repl-eval: no compiler in this image";
+  return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+}
+JaclVal jacl_repl_analyze(JaclVal src) {
+  (void)src;
+  static const char msg[] = "repl-analyze: no compiler in this image";
+  return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+}
+JaclVal jacl_repl_env(void) {
+  static const char msg[] = "repl-env: no compiler in this image";
   return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
 }
 #endif

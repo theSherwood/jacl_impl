@@ -193,13 +193,18 @@ typedef enum {
   HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
 
+  /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
+  HEAD_TYPEOF,
+  HEAD_TRANSCRIPT_LINE_FULL, HEAD_TRANSCRIPT_OVERLAY, HEAD_TRANSCRIPT_JOB_BLOCK,
+  HEAD_REPL_ANALYZE, HEAD_REPL_ENV,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
 /* Map a bare-word head string to its HeadId, or HEAD_NONE if not in the
  * well-known set. Dispatched by length to keep the hot path branch-light. */
 static HeadId ast__head_id_for(const char* s, uint32_t len) {
-  if (!s || len == 0 || len > 18) return HEAD_NONE;
+  if (!s || len == 0 || len > 20) return HEAD_NONE;
   switch (len) {
     case 1:
       switch (s[0]) {
@@ -303,6 +308,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "resume", 6) == 0) return HEAD_RESUME;
       if (memcmp(s, "extern", 6) == 0) return HEAD_EXTERN;
       if (memcmp(s, "region", 6) == 0) return HEAD_REGION;
+      if (memcmp(s, "typeof", 6) == 0) return HEAD_TYPEOF;
       return HEAD_NONE;
     case 7:
       if (memcmp(s, "unwatch", 7) == 0) return HEAD_UNWATCH;
@@ -346,6 +352,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "job-wait", 8) == 0) return HEAD_JOB_WAIT;
       if (memcmp(s, "mux-send", 8) == 0) return HEAD_MUX_SEND;
       if (memcmp(s, "mux-recv", 8) == 0) return HEAD_MUX_RECV;
+      if (memcmp(s, "repl-env", 8) == 0) return HEAD_REPL_ENV;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -406,6 +413,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "handler-open", 12) == 0) return HEAD_HANDLER_OPEN;
       if (memcmp(s, "service-send", 12) == 0) return HEAD_SERVICE_SEND;
       if (memcmp(s, "region-close", 12) == 0) return HEAD_REGION_CLOSE;
+      if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
@@ -437,9 +445,18 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       return HEAD_NONE;
     case 18:
       if (memcmp(s, "transcript-job-end", 18) == 0) return HEAD_TRANSCRIPT_JOB_END;
+      if (memcmp(s, "transcript-overlay", 18) == 0) return HEAD_TRANSCRIPT_OVERLAY;
+      return HEAD_NONE;
+    case 20:
+      if (memcmp(s, "transcript-line-full", 20) == 0) return HEAD_TRANSCRIPT_LINE_FULL;
+      if (memcmp(s, "transcript-job-block", 20) == 0) return HEAD_TRANSCRIPT_JOB_BLOCK;
       return HEAD_NONE;
   }
   return HEAD_NONE;
+}
+
+HeadId ast_head_id_for(const char* s, uint32_t len) {
+  return ast__head_id_for(s, len);
 }
 
 /* ast__compute_head_id is defined further down, after struct AstNode. */

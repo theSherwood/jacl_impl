@@ -1,19 +1,19 @@
 # mode: concurrent
 ##
-## shell — the JACL shell (#204; theSherwood/unir decisions 100, 117, 118): a REPL in a terminal pane.
-## Run by unir's store vat in its `shell` or `session` mode, which grants it the store as `store`, a
-## second session with it as `transcript`, the pane as `pane`, the notification the pane's events
-## signal as `n`, the Jit capability, and the programs it may run as `bin.NAME`. Waiting, it
-## waits on that notification, which its jobs' writes and ends signal too (#219). Each line typed
-## is a job: compiled here, by the compiler linked into
-## this program's image, and run as a task in this program's own domain (`[repl-eval]`), so what one
-## line defines the lines after it see. What a job outputs goes to its blocks of the transcript,
-## each headed by the line (`$ctx.out`): what it prints, the values it emits, and its pipelines'
-## output, typed under the schema their last program offered. A job that shows nothing else shows
-## its value, and one that fails shows why. Before the first prompt the shell evaluates its
-## commands, the session ref `~shell/commands` the session commits at its start, then the person's
-## own profile, the store's document `profile`, each if there is one, so every line sees what they
-## define, the profile's last (unir decision #282.5).
+## shell — the JACL shell (#204, #231, #232; theSherwood/unir decisions 100, 117, 118): a REPL in
+## a terminal pane. Run by unir's store vat in its `shell` or `session` mode, which grants it the
+## store as `store`, a second session with it as `transcript`, the pane as `pane`, the notification
+## the pane's events signal as `n`, the Jit capability, and the programs it may run as `bin.NAME`.
+## Waiting, it waits on that notification, which its jobs' writes and ends signal too (#219). Each
+## line typed is a job: compiled here, by the compiler linked into this program's image, and run as
+## a task in this program's own domain (`[repl-eval]`), so what one line defines the lines after it
+## see. What a job outputs goes to its blocks of the transcript, each headed by the line (`$ctx.out`):
+## what it prints, the values it emits, and its pipelines' output, typed under the schema their last
+## program offered. A job that shows nothing else shows its value, and one that fails shows why.
+## Each block carries a right-aligned overlay showing exit status, duration, and value type (#232).
+## Before the first prompt the shell evaluates its commands, the session ref `~shell/commands` the
+## session commits at its start, then the person's own profile, the store's document `profile`, each
+## if there is one, so every line sees what they define, the profile's last (unir decision #282.5).
 ## Its transcript and line are session refs, which a store never journals: on a store reopened
 ## from its log, the next session's shell finds neither (unir decision #282.2).
 ## A job reaches the store through the shell's session with it, as `$ctx->store`. Granted a
@@ -23,25 +23,52 @@
 ## it on `n`. A session that mounts a directory grants the mount's control and its syncs so (unir
 ## decision #282.5); the shell opens the control first, the order the mount connects them in.
 ##
-##   LINE &     runs LINE in the background
-##   jobs       lists the jobs running or stopped
-##   fg [N]     waits for job N (the last, by default), resuming it if it is stopped
-##   bg [N]     resumes job N in the background
-##   kill [N]   ends job N
-##   Ctrl-C     ends the job waited for; Ctrl-Z stops it
-##   Up, Down   earlier and later lines
-##   quit       ends the shell
+##   Left, Right, Home, End       cursor motion within the line (#231)
+##   Ctrl-A/E/W/U/K, Alt-B/F      Emacs-style line & word motion/kill (#231)
+##   Backspace, Delete            mid-line deletion (#231)
+##   Enter (open bracket/string)  multi-line continuation (#231)
+##   Tab                          accept completion from compiled env / bin.* (#232)
+##   LINE &                       runs LINE in the background
+##   jobs                         lists the jobs running or stopped
+##   fg [N]                       waits for job N (the last, by default), resuming if stopped
+##   bg [N]                       resumes job N in the background
+##   kill [N]                     ends job N
+##   Ctrl-C                       ends the job waited for (or clears prompt line); Ctrl-Z stops it
+##   Up, Down                     earlier and later lines (or menu selection during completion)
+##   quit                         ends the shell
 ##
-## While the shell waits for a job, the pane's keys other than Ctrl-C and Ctrl-Z, and its sizes, are
-## the job's input (`$ctx.in`, an atom of a vector of them, which the job empties as it takes
-## them); what it leaves is typed at the prompt once it ends. A reference activated in the
-## transcript runs `open NAME` as a job, NAME the reference's, which shows only what it outputs:
-## the profile says what opening a name means (unir decision 106).
-##
+
+## Overlay colour & style constants matching unir.h's UNIR_COLOR_SLOT(n) / UNIR_STYLE_*.
+def COL-ERR 16777217
+def COL-OK  16777218
+def COL-CAN 16777219
+def STY-DIM 2
 
 ## Asserts that R, what a transcript call returned, is not an error.
 proc ok {r} {
   assert [not [error? $r]]
+}
+
+## Monotonic clock in nanoseconds if granted, else 0.
+proc now-ns {} {
+  def c [clock]
+  if [error? $c] { 0 } else { $c }
+}
+
+## Formats elapsed nanoseconds concisely (`12us`, `1.4ms`, `2.3s`).
+proc fmt-dur {ns} {
+  def d [if [< $ns 0] { 0 } else { $ns }]
+  if [< $d 1000000] {
+    concat [to-string [/ $d 1000]] "us"
+  } elif [< $d 1000000000] {
+    def ms [/ $d 1000000]
+    def tenth [/ [% $d 1000000] 100000]
+    concat [to-string $ms] [concat "." [concat [to-string $tenth] "ms"]]
+  } else {
+    def sec [/ $d 1000000000]
+    def tenth [/ [% $d 1000000000] 100000000]
+    concat [to-string $sec] [concat "." [concat [to-string $tenth] "s"]]
+  }
 }
 
 ## The payload of reply REQ's variant KIND; any other reply fails the program.
@@ -72,13 +99,73 @@ proc char-of {code} {
   if [&& [>= $code 32] [<= $code 126]] { index $printable [- $code 32] } else { "" }
 }
 
-## LINE split at its spaces.
+## Whether 1-char string C is an identifier/word character for motion and completion.
+def word-chars "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-?"
+proc word-char? {c} {
+  if [!= [length $c] 1] { $false } else {
+    mut found $false
+    for [range 0 [length $word-chars]] i {
+      if [== [index $word-chars $i] $c] { set found $true }
+    }
+    $found
+  }
+}
+
+## Whether string S starts with prefix P.
+proc starts-with? {s, p} {
+  def pl [length $p]
+  if [< [length $s] $pl] { $false } else { [== [slice $s 0 $pl] $p] }
+}
+
+## Flattens newlines in S to spaces for clean single-line block headers.
+proc flat-header {s} {
+  mut out ""
+  for [range 0 [length $s]] i {
+    def c [index $s $i]
+    set out [concat $out [if [== $c "\n"] { " " } else { $c }]]
+  }
+  $out
+}
+
+## Byte offset of the start of the logical line containing POS in LINE.
+proc seg-start {line, pos} {
+  mut i $pos
+  while [&& [> $i 0] [!= [index $line [- $i 1]] "\n"]] { set i [- $i 1] }
+  $i
+}
+
+## Byte offset of the end of the logical line containing POS in LINE.
+proc seg-end {line, pos} {
+  def n [length $line]
+  mut i $pos
+  while [&& [< $i $n] [!= [index $line $i] "\n"]] { set i [+ $i 1] }
+  $i
+}
+
+## Word motion backward from POS in LINE (Alt-B / Ctrl-W).
+proc word-left {line, pos} {
+  mut i $pos
+  while [&& [> $i 0] [not [word-char? [index $line [- $i 1]]]]] { set i [- $i 1] }
+  while [&& [> $i 0] [word-char? [index $line [- $i 1]]]] { set i [- $i 1] }
+  $i
+}
+
+## Word motion forward from POS in LINE (Alt-F).
+proc word-right {line, pos} {
+  def n [length $line]
+  mut i $pos
+  while [&& [< $i $n] [not [word-char? [index $line $i]]]] { set i [+ $i 1] }
+  while [&& [< $i $n] [word-char? [index $line $i]]] { set i [+ $i 1] }
+  $i
+}
+
+## LINE split at its whitespace.
 proc words {line} {
   mut out [vec]
   mut w ""
   for [range 0 [length $line]] i {
     def c [index $line $i]
-    if [== $c " "] {
+    if [|| [== $c " "] [== $c "\n"]] {
       if [> [length $w] 0] { set out [vec-push $out $w] }
       set w ""
     } else {
@@ -89,21 +176,162 @@ proc words {line} {
   $out
 }
 
-## A block of the transcript T, headed by LINE for job N, holding TEXT.
-proc say {t, line, n, text} {
+## Core keywords and builtins offered alongside compiled env symbols in completion.
+def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "jobs" "fg" "bg" "kill" "quit"]
+
+## Computes completion candidates for LINE at CURSOR using ENV-ITEMS and BIN-NAMES.
+## Returns nil if no hint applies, else [map "start" tok_start "len" tok_len "cands" [vec ...]].
+proc compute-hint {line, cursor, env-items, bin-names} {
+  def se [seg-end $line $cursor]
+  if [!= $cursor $se] { $nil } else {
+    def ss [seg-start $line $cursor]
+    mut ts $cursor
+    while [&& [> $ts $ss] [word-char? [index $line [- $ts 1]]]] { set ts [- $ts 1] }
+    ## Determine completion mode: `$var`, `->field`, `!bin`, or general command/symbol.
+    mut mode "any"
+    mut rep-start $ts
+    if [&& [> $ts $ss] [== [index $line [- $ts 1]] "\x24"]] {
+      set mode "var"
+      set rep-start [- $ts 1]
+    } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "!"]] {
+      set mode "bin"
+      set rep-start [- $ts 1]
+    } elif [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "->"]] {
+      set mode "field"
+      set rep-start $ts
+    }
+    def prefix [slice $line $rep-start $cursor]
+    def wlen [- $cursor $ts]
+    if [&& [== $mode "any"] [== $wlen 0]] { $nil } else {
+      if [&& [!= $mode "field"] [== [length $prefix] 0]] { $nil } else {
+        mut seen [map]
+        mut cands [vec]
+        if [== $mode "var"] {
+          for $env-items item {
+            if [== [map-get $item "kind"] "var"] {
+              def cand [concat "\x24" [map-get $item "name"]]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          }
+        } elif [== $mode "field"] {
+          for $env-items item {
+            if [== [map-get $item "kind"] "field"] {
+              def cand [map-get $item "name"]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          }
+        } elif [== $mode "bin"] {
+          for $bin-names bn {
+            def cand [concat "!" $bn]
+            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+              set seen [map-set $seen $cand 1]
+              set cands [vec-push $cands $cand]
+            }
+          }
+        } else {
+          for $env-items item {
+            def k [map-get $item "kind"]
+            if [!= $k "field"] {
+              def cand [map-get $item "name"]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          }
+          for $core-cmds cand {
+            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+              set seen [map-set $seen $cand 1]
+              set cands [vec-push $cands $cand]
+            }
+          }
+        }
+        ## Suppress hint when the sole candidate already matches the typed prefix verbatim.
+        if [== [length $cands] 0] {
+          $nil
+        } elif [&& [== [length $cands] 1] [== [index $cands 0] $prefix]] {
+          $nil
+        } else {
+          def capped [if [> [length $cands] 16] { [vec-slice $cands 0 16] } else { $cands }]
+          map "start" $rep-start "len" [- $cursor $rep-start] "cands" $capped
+        }
+      }
+    }
+  }
+}
+
+## Draws LINE at CURSOR with lexer syntax colour (#231) and completion hints (#232) via
+## `transcript-line-full`. Returns the active hint map (or nil).
+proc draw-line {t, line, cursor, env-items, bin-names} {
+  def ss [seg-start $line $cursor]
+  def se [seg-end $line $cursor]
+  def prompt [if [== $ss 0] { "\x24 " } else { ".. " }]
+  def plen [length $prompt]
+  def seg [slice $line $ss $se]
+  def disp [concat $prompt $seg]
+  def disp-cur [+ $plen [- $cursor $ss]]
+
+  ## Lex full buffer so multi-line strings/brackets highlight accurately, then slice to [ss, se).
+  mut disp-styles [vec]
+  if [> [length $line] 0] {
+    def ana [repl-analyze $line]
+    if [not [error? $ana]] {
+      def raw [map-get $ana "styles"]
+      def rlen [length $raw]
+      mut i 0
+      while [< [+ $i 4] $rlen] {
+        def s0 [index $raw $i]
+        def sl [index $raw [+ $i 1]]
+        def s1 [+ $s0 $sl]
+        if [&& [> $s1 $ss] [< $s0 $se]] {
+          def c0 [if [< $s0 $ss] { $ss } else { $s0 }]
+          def c1 [if [> $s1 $se] { $se } else { $s1 }]
+          set disp-styles [vec-push $disp-styles [+ $plen [- $c0 $ss]]]
+          set disp-styles [vec-push $disp-styles [- $c1 $c0]]
+          set disp-styles [vec-push $disp-styles [index $raw [+ $i 2]]]
+          set disp-styles [vec-push $disp-styles [index $raw [+ $i 3]]]
+          set disp-styles [vec-push $disp-styles [index $raw [+ $i 4]]]
+        }
+        set i [+ $i 5]
+      }
+    }
+  }
+
+  def h [compute-hint $line $cursor $env-items $bin-names]
+  def wire-hint [if [== $h $nil] { $nil } else {
+    [map "start" [+ $plen [- [map-get $h "start"] $ss]] "len" [map-get $h "len"] "selected" 0 "candidates" [map-get $h "cands"]]
+  }]
+  ok [transcript-line-full $t $disp $disp-cur $disp-styles $wire-hint]
+  $h
+}
+
+## A block of the transcript T, headed by LINE for job N, holding TEXT, with optional overlay.
+proc say-ov {t, line, n, text, ov, ov-fg} {
   def b [transcript-output $t $line $n]
   ok $b
   ok [transcript-write $t $b $text]
   ok [transcript-end $t $b]
+  if [> [length $ov] 0] { ok [transcript-overlay $t $b $ov $ov-fg 0 $STY-DIM] }
 }
 
-## A block of the transcript T, headed by LINE for job N, holding the value V.
-proc show {t, line, n, v} {
+proc say {t, line, n, text} {
+  say-ov $t $line $n $text "" 0
+}
+
+## A block of the transcript T, headed by LINE for job N, holding value V, with optional overlay.
+proc show-ov {t, line, n, v, ov, ov-fg} {
   def b [transcript-block $t $line $n $nil]
   ok $b
   ## A value the values schema cannot carry (a closure) is shown as its text.
   if [error? [transcript-push $t $b $v]] { ok [transcript-push $t $b [to-string $v]] }
   ok [transcript-end $t $b]
+  if [> [length $ov] 0] { ok [transcript-overlay $t $b $ov $ov-fg 0 $STY-DIM] }
 }
 
 ## What the subscription EVENTS hears, a block of the transcript T for each burst, typed under
@@ -129,17 +357,17 @@ proc hear {t, events, synced} {
 
 ## Starts SRC as job N, LINE its command: a task whose output goes to the job's place in the
 ## transcript T and whose input is the pane's events while the shell waits for it, reaching the
-## shell's sessions SV (`store`, `mount`) through its context. The job's record: its task, its
-## place, its input, its line, whether it is stopped, and whether it is QUIET, showing only its
-## output.
+## shell's sessions SV (`store`, `mount`) through its context.
 proc start {t, sv, line, src, n, quiet} {
-  def s [transcript-job $t $line $n]
+  def hdr [flat-header $line]
+  def s [transcript-job $t $hdr $n]
   ok $s
   def in [atom [vec]]
   def store [map-get $sv "store"]
   def mount [map-get $sv "mount"]
+  def t0 [now-ns]
   def f [with-ctx {out $s; in $in; store $store; mount $mount} { spawn { repl-eval $src } }]
-  map "f" $f "s" $s "in" $in "line" $line "stopped" $false "quiet" $quiet
+  map "f" $f "s" $s "in" $in "line" $hdr "stopped" $false "quiet" $quiet "t0" $t0
 }
 
 ## TEXT as a string literal: the characters a string would read as code, escaped.
@@ -159,30 +387,43 @@ proc give {j, e} {
 }
 
 ## Ends each job in JOBS (an atom of a map from number to record) whose task has finished. One
-## that failed shows why; one that showed nothing else shows its value, unless it is quiet. (A
-## job's error is only read here: passed on, it would end this proc with it.) The events the
-## ended jobs left in their input, for the prompt.
+## that failed shows why; one that showed nothing else shows its value, unless it is quiet. Every
+## finished block carries an overlay with exit status, duration, and value type (#232).
+## Returns [map "left" <events> "reaped" <bool>].
 proc reap {t, jobs} {
   mut left [vec]
+  mut reaped $false
   for [map-keys [deref $jobs]] n {
     def j [map-get [deref $jobs] $n]
     if [done? [map-get $j "f"]] {
+      set reaped $true
       def v [await [map-get $j "f"]]
+      def dur [fmt-dur [- [now-ns] [map-get $j "t0"]]]
       def line [map-get $j "line"]
       if [error? $v] {
         def why [to-string [error-val $v]]
-        ok [transcript-job-end [map-get $j "s"] [!= $why "cancelled"]]
-        say $t $line $n [concat "error: " [concat $why "\n"]]
+        def is-can [== $why "cancelled"]
+        ok [transcript-job-end [map-get $j "s"] [not $is-can]]
+        def ov [concat [if $is-can { "cancelled " } else { "err " }] $dur]
+        def fg [if $is-can { $COL-CAN } else { $COL-ERR }]
+        say-ov $t $line $n [concat "error: " [concat $why "\n"]] $ov $fg
       } else {
+        def jblk [transcript-job-block [map-get $j "s"]]
         def shown [transcript-job-end [map-get $j "s"] $true]
         ok $shown
-        if [&& [== $shown 0] [not [map-get $j "quiet"]]] { show $t $line $n $v }
+        def ty [typeof $v]
+        def ov [if [&& [== $shown 0] [!= $ty "nil"]] { [concat "ok " [concat $dur [concat " " $ty]]] } else { [concat "ok " $dur] }]
+        if [&& [== $shown 0] [not [map-get $j "quiet"]]] {
+          show-ov $t $line $n $v $ov $COL-OK
+        } elif [&& [not [error? $jblk]] [>= $jblk 0]] {
+          ok [transcript-overlay $t $jblk $ov $COL-OK 0 $STY-DIM]
+        }
       }
       set left [vec-concat $left [deref [map-get $j "in"]]]
       reset $jobs [map-remove [deref $jobs] $n]
     }
   }
-  $left
+  map "left" $left "reaped" $reaped
 }
 
 ## The job WORDS name (`fg 2`), or the last one when they name none; nil if there is no such job.
@@ -209,6 +450,12 @@ proc listing {jobs} {
   $text
 }
 
+## Fetches the list of `bin.*` capability names granted to this shell (#232).
+proc list-bins {} {
+  def bm [bins]
+  if [error? $bm] { [vec] } else { [map-keys $bm] }
+}
+
 proc main {} {
   def s [service "store"]
   assert [not [error? $s]]
@@ -226,6 +473,7 @@ proc main {} {
   def synced [if [error? $heard] { $heard } else { [service-schema $heard "events"] }]
   def events [if [error? $synced] { $nil } else { $heard }]
   def sv [map "store" $s "mount" $mount]
+  def bin-names [list-bins]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
   assert [not [error? [repl-eval "ctx i32 store -1; ctx i32 mount -1"]]]
   ## The commands and then the profile, evaluated here, before the first prompt: what they define
@@ -237,11 +485,15 @@ proc main {} {
       if [error? $r] { say $t $doc 0 [concat "error: " [concat [to-string [error-val $r]] "\n"]] }
     }
   }
+  mut env-items [repl-env]
+  if [error? $env-items] { set env-items [vec] }
   def jobs [atom [map]]
   mut last 0
   ## The job waited for, while there is one: then keys control it rather than edit the line.
   mut fg $nil
   mut line ""
+  mut cursor 0
+  mut cur-hint $nil
   mut history [vec]
   mut back 0
   ## Keys typed while the shell waits for a job, kept for the prompt.
@@ -252,14 +504,19 @@ proc main {} {
   ## The named keys come as their names; the rest as maps (`Char`, `Ctrl`, `Alt`).
   def named [map "Enter" 1 "Tab" 1 "Backspace" 1 "Delete" 1 "Escape" 1 "Up" 1 "Down" 1 "Right" 1 "Left" 1 "Home" 1 "End" 1 "PageUp" 1 "PageDown" 1 "Insert" 1 "F1" 1 "F2" 1 "F3" 1 "F4" 1 "F5" 1 "F6" 1 "F7" 1 "F8" 1 "F9" 1 "F10" 1 "F11" 1 "F12" 1]
   def shell-commands [map "jobs" 1 "fg" 1 "bg" 1 "kill" 1]
-  ok [transcript-line $t "\x24 "]
+  set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
   if [!= $events $nil] { spawn { hear $t $events $synced } }
   while $go {
     ## What an ended job left was typed after what waits already.
-    set ahead [vec-concat $ahead [reap $t $jobs]]
+    def rpt [reap $t $jobs]
+    set ahead [vec-concat $ahead [map-get $rpt "left"]]
+    if [map-get $rpt "reaped"] {
+      def fresh [repl-env]
+      if [not [error? $fresh]] { set env-items $fresh }
+    }
     if [&& [!= $fg $nil] [not [map-has [deref $jobs] $fg]]] {
       set fg $nil
-      ok [transcript-line $t [concat "\x24 " $line]]
+      set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
     }
     ok [transcript-flush $t]
     ## Every event waiting, then the line drawn once: a burst of keys, or a paste, is one commit.
@@ -281,7 +538,9 @@ proc main {} {
         set any $true
         if [map-has $e "keys"] {
           def k [map-get $e "keys"]
-          def control [if [map-has $named $k] { $false } else { [map-has $k "Ctrl"] }]
+          def is-named [map-has $named $k]
+          def control [if $is-named { $false } else { [map-has $k "Ctrl"] }]
+          def is-alt [if $is-named { $false } else { [map-has $k "Alt"] }]
           if [!= $fg $nil] {
             ## Waiting for a job: Ctrl-C ends it; Ctrl-Z stops it and returns to the prompt.
             if $control {
@@ -296,51 +555,121 @@ proc main {} {
               give [map-get [deref $jobs] $fg] $e
             }
           } else {
-            if [map-has $named $k] {
-              if [&& [== $k "Backspace"] [> [length $line] 0]] {
-                set line [slice $line 0 [- [length $line] 1]]
+            if $is-named {
+              if [&& [== $k "Left"] [> $cursor 0]] {
+                set cursor [- $cursor 1]
+              }
+              if [&& [== $k "Right"] [< $cursor [length $line]]] {
+                set cursor [+ $cursor 1]
+              }
+              if [== $k "Home"] {
+                set cursor [seg-start $line $cursor]
+              }
+              if [== $k "End"] {
+                set cursor [seg-end $line $cursor]
+              }
+              if [&& [== $k "Backspace"] [> $cursor 0]] {
+                set line [concat [slice $line 0 [- $cursor 1]] [slice $line $cursor [length $line]]]
+                set cursor [- $cursor 1]
+              }
+              if [&& [== $k "Delete"] [< $cursor [length $line]]] {
+                set line [concat [slice $line 0 $cursor] [slice $line [+ $cursor 1] [length $line]]]
+              }
+              if [&& [== $k "Tab"] [!= $cur-hint $nil]] {
+                def cands [map-get $cur-hint "cands"]
+                if [> [length $cands] 0] {
+                  def chosen [index $cands 0]
+                  def hs [map-get $cur-hint "start"]
+                  def he [+ $hs [map-get $cur-hint "len"]]
+                  set line [concat [slice $line 0 $hs] [concat $chosen [slice $line $he [length $line]]]]
+                  set cursor [+ $hs [length $chosen]]
+                  set cur-hint $nil
+                }
               }
               if [&& [== $k "Up"] [< $back [length $history]]] {
                 set back [+ $back 1]
                 set line [index $history [- [length $history] $back]]
+                set cursor [length $line]
               }
               if [&& [== $k "Down"] [> $back 0]] {
                 set back [- $back 1]
                 set line [if [== $back 0] { "" } else { [index $history [- [length $history] $back]] }]
+                set cursor [length $line]
               }
               if [== $k "Enter"] {
-                def w [words $line]
-                def cmd [if [> [length $w] 0] { [index $w 0] } else { "" }]
-                if [> [length $line] 0] { set history [vec-push $history $line] }
-                set back 0
-                if [== $line "quit"] { set go $false } else {
-                  if [== $cmd "jobs"] { say $t $line 0 [listing $jobs] }
-                  if [|| [== $cmd "fg"] [|| [== $cmd "bg"] [== $cmd "kill"]]] {
-                    def n [job-named $jobs $w]
-                    if [== $n $nil] { say $t $line 0 "error: no such job\n" } else {
-                      def j [map-get [deref $jobs] $n]
-                      if [== $cmd "kill"] { cancel [map-get $j "f"] } else {
-                        if [map-get $j "stopped"] {
-                          resume [map-get $j "f"]
-                          reset $jobs [map-set [deref $jobs] $n [map-set $j "stopped" $false]]
+                def ana [repl-analyze $line]
+                def cont [if [&& [not [error? $ana]] [> [length $line] 0]] { [map-get $ana "open"] } else { $false }]
+                if $cont {
+                  ## Open bracket or string: continue on the next line (#231).
+                  set line [concat [slice $line 0 $cursor] [concat "\n" [slice $line $cursor [length $line]]]]
+                  set cursor [+ $cursor 1]
+                } else {
+                  def w [words $line]
+                  def cmd [if [> [length $w] 0] { [index $w 0] } else { "" }]
+                  if [> [length $line] 0] { set history [vec-push $history $line] }
+                  set back 0
+                  if [== $line "quit"] { set go $false } else {
+                    if [== $cmd "jobs"] { say $t $line 0 [listing $jobs] }
+                    if [|| [== $cmd "fg"] [|| [== $cmd "bg"] [== $cmd "kill"]]] {
+                      def n [job-named $jobs $w]
+                      if [== $n $nil] { say $t $line 0 "error: no such job\n" } else {
+                        def j [map-get [deref $jobs] $n]
+                        if [== $cmd "kill"] { cancel [map-get $j "f"] } else {
+                          if [map-get $j "stopped"] {
+                            resume [map-get $j "f"]
+                            reset $jobs [map-set [deref $jobs] $n [map-set $j "stopped" $false]]
+                          }
+                          if [== $cmd "fg"] { set fg $n }
                         }
-                        if [== $cmd "fg"] { set fg $n }
                       }
                     }
+                    if [&& [> [length $w] 0] [not [map-has $shell-commands $cmd]]] {
+                      set last [+ $last 1]
+                      ## A line ending in `&` runs in the background; any other is waited for.
+                      def bg [== [index $line [- [length $line] 1]] "&"]
+                      def src [if $bg { [slice $line 0 [- [length $line] 1]] } else { $line }]
+                      reset $jobs [map-set [deref $jobs] $last [start $t $sv $src $src $last $false]]
+                      if [not $bg] { set fg $last }
+                    }
                   }
-                  if [&& [> [length $w] 0] [not [map-has $shell-commands $cmd]]] {
-                    set last [+ $last 1]
-                    ## A line ending in `&` runs in the background; any other is waited for.
-                    def bg [== [index $line [- [length $line] 1]] "&"]
-                    def src [if $bg { [slice $line 0 [- [length $line] 1]] } else { $line }]
-                    reset $jobs [map-set [deref $jobs] $last [start $t $sv $src $src $last $false]]
-                    if [not $bg] { set fg $last }
-                  }
+                  set line ""
+                  set cursor 0
                 }
-                set line ""
               }
+            } elif $control {
+              def cc [map-get $k "Ctrl"]
+              if [== $cc 97] { set cursor [seg-start $line $cursor] }
+              if [== $cc 101] { set cursor [seg-end $line $cursor] }
+              if [== $cc 119] {
+                def wl [word-left $line $cursor]
+                set line [concat [slice $line 0 $wl] [slice $line $cursor [length $line]]]
+                set cursor $wl
+              }
+              if [== $cc 117] {
+                def ls [seg-start $line $cursor]
+                set line [concat [slice $line 0 $ls] [slice $line $cursor [length $line]]]
+                set cursor $ls
+              }
+              if [== $cc 107] {
+                def le [seg-end $line $cursor]
+                set line [concat [slice $line 0 $cursor] [slice $line $le [length $line]]]
+              }
+              if [== $cc 99] {
+                set line ""
+                set cursor 0
+              }
+            } elif $is-alt {
+              def ac [map-get $k "Alt"]
+              if [|| [== $ac 98] [== $ac 66]] { set cursor [word-left $line $cursor] }
+              if [|| [== $ac 102] [== $ac 70]] { set cursor [word-right $line $cursor] }
             } else {
-              if [map-has $k "Char"] { set line [concat $line [char-of [map-get $k "Char"]]] }
+              if [map-has $k "Char"] {
+                def ch [char-of [map-get $k "Char"]]
+                if [> [length $ch] 0] {
+                  set line [concat [slice $line 0 $cursor] [concat $ch [slice $line $cursor [length $line]]]]
+                  set cursor [+ $cursor [length $ch]]
+                }
+              }
             }
           }
         } else {
@@ -348,6 +677,21 @@ proc main {} {
           ## A size is the job's waited for, as its keys are.
           if [&& [map-has $e "geometry"] [!= $fg $nil]] {
             give [map-get [deref $jobs] $fg] $e
+          }
+          ## Completion accepted by the viewer (`Act::Accept`, #232).
+          if [&& [map-has $e "acts"] [map-has [map-get $e "acts"] "Accept"] [== $fg $nil]] {
+            def chosen [map-get [map-get $e "acts"] "Accept"]
+            def h [if [!= $cur-hint $nil] { $cur-hint } else { [compute-hint $line $cursor $env-items $bin-names] }]
+            if [!= $h $nil] {
+              def hs [map-get $h "start"]
+              def he [+ $hs [map-get $h "len"]]
+              set line [concat [slice $line 0 $hs] [concat $chosen [slice $line $he [length $line]]]]
+              set cursor [+ $hs [length $chosen]]
+            } else {
+              set line [concat [slice $line 0 $cursor] [concat $chosen [slice $line $cursor [length $line]]]]
+              set cursor [+ $cursor [length $chosen]]
+            }
+            set cur-hint $nil
           }
           ## A reference activated: `open NAME`, a job of its own beside any other.
           if [&& [map-has $e "acts"] [map-has [map-get $e "acts"] "Activate"]] {
@@ -367,7 +711,7 @@ proc main {} {
     ## the first thing a person sees after Enter, and what they type once they see it is the
     ## job's (unir decision #236.10).
     if [&& $any [== $fg $nil]] {
-      ok [transcript-line $t [concat "\x24 " $line]]
+      set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
     }
     set idle [not $any]
   }

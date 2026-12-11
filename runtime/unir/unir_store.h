@@ -44,6 +44,7 @@ void unir_host_free(void *ptr, uint64_t size, uint64_t align);
 #define UNIR_ELOST (-13)        /* a job's region was lost with its compositor: it was killed */
 #define UNIR_ENOMEM (-14)       /* caller-owned arena has insufficient remaining capacity */
 #define UNIR_ECONFLICT (-15)    /* optimistic transaction conflict; staged edits preserved */
+#define UNIR_EWAIT (-16)        /* read/edit waits on unfetched objects of a partial version */
 
 /* Catalog entries: what a frame is. Requests are entry 0; a sync takes the rest from its home
  * (`unir_sync_took`), and `unir_store_owed` gives changes and fed parts. */
@@ -195,8 +196,8 @@ int64_t unir_store_annotations(unir_store *store, uint64_t version, uint64_t fro
 /* What turns text document `from` (UNIR_STORE_NONE: an empty one) into text document `to`, read
  * in place (#359): the changes a commit on `from` would make to give it `to`'s text and
  * annotations, as unir_store_commit takes them, into `*changes`. Its edits each apply to the
- * text the ones before it left: replaces, with the bytes they insert, as moved text is one too
- * until a diff reports a move as UNIR_EDIT_MOVE (#595). Then the ids of
+ * text the ones before it left: replaces, with the bytes they insert, and UNIR_EDIT_MOVE moves
+ * for relocated spans (#595). Then the ids of
  * `from`'s annotations that `to` holds otherwise or not at all, each with where it starts once
  * the edits are applied, in `from`'s order; then the annotations of `to` that the edits do not
  * carry there, in `to`'s order. An annotation the edits carry to where `to` holds it is in
@@ -554,6 +555,8 @@ int64_t unir_layered_read_text(unir_store *store, const char *ref_name, uint64_t
 int32_t unir_layered_layers(unir_store *store, unir_arena_t *arena, const char *ref_name,
                             uint32_t *out_count, uint32_t **out_offsets, uint8_t **out_names);
 int32_t unir_layered_annotations(const unir_layered_anns_t *req);
+int32_t unir_layered_changes(unir_store *store, uint64_t from, uint64_t to, const char *layer,
+                             unir_changes *changes);
 
 typedef struct unir_host_fs unir_host_fs;
 
@@ -627,6 +630,24 @@ int32_t unir_staged_txn_validate(const unir_staged_txn *txn, unir_store *store);
 int32_t unir_staged_txn_commit(unir_staged_txn *txn, unir_store *store, uint64_t stamp,
                                uint8_t ack_durable);
 void unir_staged_txn_free(unir_staged_txn *txn);
+
+/* Partial-version replicas (§9.11 amendment; #271 slice 6, #629): open from Roots without
+ * fetching the body, read on demand (returning UNIR_EWAIT when an unfetched object is reached),
+ * retrieve the needed Wants via unir_store_need or background-fill via unir_store_next_missing,
+ * and supply Objects from home via unir_store_supply. */
+int64_t unir_store_roots(unir_store *store, uint64_t version, uint8_t *out_roots, size_t cap);
+int64_t unir_store_objects(unir_store *store, uint64_t version, const uint8_t *wants,
+                           size_t wants_len, uint8_t *out_objects, size_t cap);
+int32_t unir_store_open_partial(unir_store *store, const char *ref_name, const uint8_t *roots,
+                                size_t roots_len, uint64_t *out_version);
+int32_t unir_store_is_whole(const unir_store *store, uint64_t version);
+int64_t unir_store_need(unir_store *store, uint8_t *out_version_id16, uint8_t *out_wants,
+                        size_t cap);
+int64_t unir_store_next_missing(const unir_store *store, uint64_t version, uint32_t max_nodes,
+                                uint32_t max_spans, uint8_t *out_wants, size_t cap);
+int32_t unir_store_supply(unir_store *store, uint64_t version, const uint8_t *wants,
+                          size_t wants_len, const uint8_t *objects, size_t objects_len,
+                          uint8_t *out_whole);
 
 #ifdef __cplusplus
 }

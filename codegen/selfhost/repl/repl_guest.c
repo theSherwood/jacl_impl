@@ -52,6 +52,14 @@ static JaclVal repl_error(const char *msg) {
 
 #define REPL_MAX_GLOBALS 1024
 #define REPL_MAX_STRUCTS 32
+#define REPL_MAX_ENV     2048
+
+typedef struct {
+  const char *name;
+  uint32_t name_len;
+  const char *kind;   /* "proc", "var", "struct", "field", "macro" */
+  const char *detail; /* type/signature summary */
+} ReplEnvItem;
 
 static arena_t repl_arena;   /* the names lines define, for the session (each line's own arena is freed) */
 static const char *repl_globals[REPL_MAX_GLOBALS];
@@ -59,6 +67,8 @@ static uint32_t repl_global_lens[REPL_MAX_GLOBALS];
 static uint32_t repl_nglobals;
 static AstNode *repl_structs[REPL_MAX_STRUCTS];
 static uint32_t repl_nstructs;
+static ReplEnvItem repl_env_items[REPL_MAX_ENV];
+static uint32_t repl_nenv;
 static unsigned char *repl_symtab;
 static size_t repl_symtab_len;
 static uint8_t repl_log2;
@@ -146,6 +156,36 @@ static int repl_reclaim(void) {
   return freed;
 }
 
+static char *repl_arena_strdup(const char *s, uint32_t n) {
+  char *c = (char *)arena_alloc(&repl_arena, (size_t)n + 1);
+  if (!c) return NULL;
+  if (n) memcpy(c, s, n);
+  c[n] = 0;
+  return c;
+}
+
+static void repl_note_env(const char *s, uint32_t n, const char *kind, const char *detail) {
+  if (!s || n == 0) return;
+  for (uint32_t i = 0; i < repl_nenv; i++) {
+    if (repl_env_items[i].name_len == n && memcmp(repl_env_items[i].name, s, n) == 0 &&
+        strcmp(repl_env_items[i].kind, kind) == 0) {
+      repl_env_items[i].detail = detail;
+      return;
+    }
+  }
+  if (repl_nenv < REPL_MAX_ENV) {
+    char *copy = repl_arena_strdup(s, n);
+    if (!copy) return;
+    repl_env_items[repl_nenv++] = (ReplEnvItem){copy, n, kind, detail};
+  }
+}
+
+static int repl_env_known(const char *s, uint32_t n) {
+  for (uint32_t i = 0; i < repl_nenv; i++)
+    if (repl_env_items[i].name_len == n && memcmp(repl_env_items[i].name, s, n) == 0) return 1;
+  return 0;
+}
+
 static void repl_note_global(const char *s, uint32_t n) {
   for (uint32_t i = 0; i < repl_nglobals; i++)
     if (repl_global_lens[i] == n && memcmp(repl_globals[i], s, n) == 0) return;
@@ -158,13 +198,40 @@ static void repl_note_global(const char *s, uint32_t n) {
   }
 }
 
-/* What a line defined, for the lines after it: each top-level `def`/`mut`/`proc` name, and its
- * structs. */
+/* What a line defined, for the lines after it: each top-level `def`/`mut`/`proc` name, its
+ * structs (and fields), and its macros (#232). */
 static void repl_note(AstNode **nodes, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     AstNode *n = nodes[i];
     if (n->type == AST_DEFSTRUCT) {
       if (repl_nstructs < REPL_MAX_STRUCTS) repl_structs[repl_nstructs++] = n;
+      repl_note_env(n->data.defstruct.name, n->data.defstruct.name_len, "struct", "struct");
+      for (uint32_t f = 0; f < n->data.defstruct.field_count; f++) {
+        char det[128];
+        uint32_t pos = 0;
+        uint32_t sn = n->data.defstruct.name_len;
+        if (sn > 40) sn = 40;
+        memcpy(det + pos, n->data.defstruct.name, sn); pos += sn;
+        det[pos++] = '-'; det[pos++] = '>';
+        uint32_t fn = n->data.defstruct.field_name_lens[f];
+        if (fn > 40) fn = 40;
+        memcpy(det + pos, n->data.defstruct.field_names[f], fn); pos += fn;
+        if (n->data.defstruct.field_types && n->data.defstruct.field_types[f] &&
+            n->data.defstruct.field_type_lens[f] > 0) {
+          det[pos++] = ':'; det[pos++] = ' ';
+          uint32_t tn = n->data.defstruct.field_type_lens[f];
+          if (pos + tn >= sizeof det) tn = (uint32_t)(sizeof det - 1 - pos);
+          memcpy(det + pos, n->data.defstruct.field_types[f], tn); pos += tn;
+        }
+        det[pos] = 0;
+        char *dcopy = repl_arena_strdup(det, pos);
+        repl_note_env(n->data.defstruct.field_names[f], n->data.defstruct.field_name_lens[f],
+                      "field", dcopy ? dcopy : "field");
+      }
+      continue;
+    }
+    if (n->type == AST_DEFMACRO) {
+      repl_note_env(n->data.defmacro.name, n->data.defmacro.name_len, "macro", "macro");
       continue;
     }
     if (n->type != AST_COMMAND) continue;
@@ -173,13 +240,213 @@ static void repl_note(AstNode **nodes, uint32_t count) {
     uint32_t ac = n->data.command.arg_count;
     if (hid == HEAD_PROC && ac >= 1 && a[0]->type == AST_LIT_STRING) {
       repl_note_global(a[0]->data.lit_string.value, a[0]->data.lit_string.length);
+      repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "proc");
     } else if ((hid == HEAD_DEF || hid == HEAD_MUT) && ac >= 2) {
       /* a leading type annotation (`def i64 x V`) puts the name second */
-      AstNode *nm = (ac >= 3 && a[1]->type == AST_LIT_STRING) ? a[1] : a[0];
-      if (nm->type == AST_LIT_STRING)
+      int typed = (ac >= 3 && a[0]->type == AST_LIT_STRING && a[1]->type == AST_LIT_STRING);
+      AstNode *nm = typed ? a[1] : a[0];
+      if (nm->type == AST_LIT_STRING) {
         repl_note_global(nm->data.lit_string.value, nm->data.lit_string.length);
+        const char *det = (hid == HEAD_MUT) ? "mut" : "def";
+        if (typed) {
+          char *tc = repl_arena_strdup(a[0]->data.lit_string.value, a[0]->data.lit_string.length);
+          if (tc) det = tc;
+        }
+        repl_note_env(nm->data.lit_string.value, nm->data.lit_string.length, "var", det);
+      }
     }
   }
+}
+
+/* Writes newline-separated `name\tkind\tdetail` lines for every REPL-defined symbol (#232). */
+uint32_t jacl_repl_env_raw(char *buf, uint32_t cap) {
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < repl_nenv; i++) {
+    ReplEnvItem *e = &repl_env_items[i];
+    uint32_t kl = (uint32_t)strlen(e->kind);
+    uint32_t dl = (uint32_t)strlen(e->detail);
+    uint32_t need = e->name_len + 1 + kl + 1 + dl + 1;
+    if (pos + need > cap) break;
+    memcpy(buf + pos, e->name, e->name_len); pos += e->name_len;
+    buf[pos++] = '\t';
+    memcpy(buf + pos, e->kind, kl); pos += kl;
+    buf[pos++] = '\t';
+    memcpy(buf + pos, e->detail, dl); pos += dl;
+    buf[pos++] = '\n';
+  }
+  return pos;
+}
+
+/* Colour & style constants matching unir.h's UNIR_COLOR_SLOT(n) / UNIR_STYLE_*. */
+#define REPL_COL_SLOT(n) (0x01000000u | (uint32_t)(n))
+#define REPL_STY_BOLD      1u
+#define REPL_STY_FAINT     2u
+#define REPL_STY_UNDERLINE 4u
+
+static int repl_is_shell_cmd(const char *s, uint32_t n) {
+  return (n == 4 && (memcmp(s, "jobs", 4) == 0 || memcmp(s, "kill", 4) == 0 ||
+                     memcmp(s, "quit", 4) == 0)) ||
+         (n == 2 && (memcmp(s, "fg", 2) == 0 || memcmp(s, "bg", 2) == 0));
+}
+
+/* Runs the real JACL lexer over `src[0..slen)` (#231): reports whether a bracket or string is
+ * still open (`*is_open`), and emits up to `max_spans` highlight tuples `[start, len, fg, bg,
+ * style]` into `spans_out`. Pure C over a scratch arena (zero GC allocations). */
+uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_out,
+                               uint32_t max_spans, int *is_open) {
+  *is_open = 0;
+  if (!src || slen == 0) return 0;
+
+  arena_t arena = {0};
+  char *copy = (char *)arena_alloc(&arena, (size_t)slen + 1);
+  if (!copy) return 0;
+  memcpy(copy, src, slen);
+  copy[slen] = 0;
+
+  LexResult toks = lexer_lex(copy, &arena);
+  uint32_t nspans = 0;
+  int bracket_depth = 0;
+  int string_open = 0;
+  int at_head = 1;
+
+  for (uint32_t i = 0; i < toks.count; i++) {
+    Token t = toks.tokens[i];
+    if (t.type == TOKEN_EOF) break;
+    uint32_t off = t.offset <= slen ? t.offset : slen;
+    uint32_t len = t.length <= slen - off ? t.length : slen - off;
+    uint32_t fg = 0, bg = 0, sty = 0;
+    int next_head = 0;
+
+    switch (t.type) {
+      case TOKEN_LBRACKET:
+      case TOKEN_LBRACE:
+      case TOKEN_LPAREN:
+      case TOKEN_DOLLAR_BRACKET:
+      case TOKEN_DOLLAR_PAREN:
+      case TOKEN_INTERP_EXPR_START:
+        bracket_depth++;
+        next_head = 1;
+        break;
+      case TOKEN_RBRACKET:
+      case TOKEN_RBRACE:
+      case TOKEN_RPAREN:
+      case TOKEN_INTERP_EXPR_END:
+        if (bracket_depth > 0) bracket_depth--;
+        break;
+      case TOKEN_SEMICOLON:
+      case TOKEN_COMMA:
+      case TOKEN_NEWLINE:
+        next_head = 1;
+        break;
+      case TOKEN_PIPE:
+      case TOKEN_BANG:
+        fg = REPL_COL_SLOT(4);
+        next_head = 1;
+        break;
+      case TOKEN_ARROW:
+      case TOKEN_BACKSLASH:
+      case TOKEN_OPERATOR:
+      case TOKEN_AND:
+      case TOKEN_OR:
+      case TOKEN_NOT:
+        fg = REPL_COL_SLOT(4);
+        break;
+      case TOKEN_DEF:
+      case TOKEN_MUT:
+      case TOKEN_SET:
+      case TOKEN_PROC:
+      case TOKEN_DEFMACRO:
+      case TOKEN_STRUCT:
+      case TOKEN_IF:
+      case TOKEN_ELIF:
+      case TOKEN_ELSE:
+      case TOKEN_WHILE:
+      case TOKEN_FOR:
+      case TOKEN_MATCH:
+      case TOKEN_RETURN:
+      case TOKEN_BREAK:
+      case TOKEN_CONTINUE:
+      case TOKEN_TRY:
+      case TOKEN_USE:
+      case TOKEN_CTX:
+      case TOKEN_EXTERN:
+      case TOKEN_QUOTE:
+      case TOKEN_SYNTAX_QUOTE:
+        fg = REPL_COL_SLOT(5);
+        sty = REPL_STY_BOLD;
+        break;
+      case TOKEN_VAR:
+      case TOKEN_INTERP_VAR:
+        fg = REPL_COL_SLOT(6);
+        break;
+      case TOKEN_INT:
+      case TOKEN_FLOAT:
+        fg = REPL_COL_SLOT(3);
+        break;
+      case TOKEN_STRING:
+      case TOKEN_STRING_PART:
+        fg = REPL_COL_SLOT(2);
+        break;
+      case TOKEN_STRING_BEGIN:
+        string_open++;
+        fg = REPL_COL_SLOT(2);
+        break;
+      case TOKEN_STRING_END:
+        if (string_open > 0) string_open--;
+        fg = REPL_COL_SLOT(2);
+        break;
+      case TOKEN_ERROR:
+        if (t.payload.error_msg && memcmp(t.payload.error_msg, "unterminated", 12) == 0)
+          string_open = 1;
+        fg = REPL_COL_SLOT(1);
+        sty = REPL_STY_UNDERLINE;
+        break;
+      case TOKEN_WORD:
+        if (at_head && len > 0 &&
+            (ast_head_id_for(copy + off, len) != HEAD_NONE || repl_env_known(copy + off, len) ||
+             repl_is_shell_cmd(copy + off, len))) {
+          fg = REPL_COL_SLOT(4);
+        }
+        break;
+      default:
+        break;
+    }
+
+    if ((fg != 0 || bg != 0 || sty != 0) && len > 0 && nspans < max_spans) {
+      spans_out[nspans * 5 + 0] = off;
+      spans_out[nspans * 5 + 1] = len;
+      spans_out[nspans * 5 + 2] = fg;
+      spans_out[nspans * 5 + 3] = bg;
+      spans_out[nspans * 5 + 4] = sty;
+      nspans++;
+    }
+    at_head = next_head;
+  }
+
+  /* Also highlight `##` comments (skipped by lexer_lex) that do not fall inside a string span. */
+  for (uint32_t i = 0; i + 1 < slen && nspans < max_spans; i++) {
+    if (copy[i] == '#' && copy[i + 1] == '#') {
+      int inside = 0;
+      for (uint32_t k = 0; k < nspans; k++) {
+        uint32_t s0 = spans_out[k * 5], sl = spans_out[k * 5 + 1];
+        if (i >= s0 && i < s0 + sl) { inside = 1; break; }
+      }
+      if (inside) continue;
+      uint32_t end = i;
+      while (end < slen && copy[end] != '\n') end++;
+      spans_out[nspans * 5 + 0] = i;
+      spans_out[nspans * 5 + 1] = end - i;
+      spans_out[nspans * 5 + 2] = REPL_COL_SLOT(8);
+      spans_out[nspans * 5 + 3] = 0;
+      spans_out[nspans * 5 + 4] = REPL_STY_FAINT;
+      nspans++;
+      i = end;
+    }
+  }
+
+  *is_open = (bracket_depth > 0 || string_open > 0) ? 1 : 0;
+  arena_destroy(&arena);
+  return nspans;
 }
 
 /* The unit's window, log2: the Jit capability compiles only a unit that declares this domain's

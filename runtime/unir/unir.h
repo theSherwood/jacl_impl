@@ -242,8 +242,25 @@ unir_transcript *unir_transcript_open(unir_vat *vat, const uint8_t *name, uint64
                                       uint32_t replies_capacity, uint32_t replies_slot_size,
                                       const uint8_t *transcript, uint64_t transcript_len,
                                       const uint8_t *line, uint64_t line_len, int64_t *status);
+/* A syntax-highlight span for unir_transcript_line_full (#231): fg/bg are UNIR_COLOR_* and
+ * style is UNIR_STYLE_* bits (same encoding as unir_cell). */
+typedef struct unir_line_style {
+  uint32_t start;
+  uint32_t len;
+  uint32_t fg;
+  uint32_t bg;
+  uint32_t style;
+} unir_line_style;
+
 int64_t unir_transcript_line(unir_vat *vat, unir_transcript *t, const uint8_t *text,
                              uint64_t len);
+int64_t unir_transcript_line_cursor(unir_vat *vat, unir_transcript *t, const uint8_t *text,
+                                    uint64_t len, uint64_t cursor);
+int64_t unir_transcript_line_full(unir_vat *vat, unir_transcript *t, const uint8_t *text,
+                                  uint64_t len, uint64_t cursor, const unir_line_style *styles,
+                                  uint64_t styles_n, uint64_t hint_start, uint64_t hint_len,
+                                  uint64_t hint_selected, const uint8_t *candidates,
+                                  uint64_t candidates_len);
 /* A block of job `job`'s values, messages of `schema`'s entry `entry`; live (each value
  * replacing the last) if the entry is latest-wins. */
 int64_t unir_transcript_begin(unir_transcript *t, const uint8_t *command, uint64_t len,
@@ -258,6 +275,10 @@ int64_t unir_transcript_write(unir_transcript *t, uint64_t block, const uint8_t 
                               uint64_t len);
 /* Ends the block as its job's output edge ended: `ended` is that edge's `*_ended` word. */
 int64_t unir_transcript_end(unir_transcript *t, uint64_t block, uint32_t ended);
+/* Queues a right-aligned header overlay for `block` (#240), or clears it when `len == 0`.
+ * `fg`/`bg` are UNIR_COLOR_* and `style` is UNIR_STYLE_* bits. */
+int64_t unir_transcript_overlay(unir_transcript *t, uint64_t block, const uint8_t *text,
+                                uint64_t len, uint32_t fg, uint32_t bg, uint32_t style);
 int64_t unir_transcript_flush(unir_vat *vat, unir_transcript *t);
 void unir_transcript_close(unir_vat *vat, unir_transcript *t);
 
