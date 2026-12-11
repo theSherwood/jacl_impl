@@ -770,8 +770,15 @@ typedef enum {
   HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
 
+  /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
+  HEAD_TYPEOF,
+  HEAD_TRANSCRIPT_LINE_FULL, HEAD_TRANSCRIPT_OVERLAY, HEAD_TRANSCRIPT_JOB_BLOCK,
+  HEAD_REPL_ANALYZE, HEAD_REPL_ENV,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
+
+extern HeadId ast_head_id_for(const char* s, uint32_t len);
 
 typedef struct {
   uint32_t line;

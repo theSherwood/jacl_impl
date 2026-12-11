@@ -357,16 +357,17 @@ fn check_shell_session(backend: temen_run::Backend, out: &str) {
         at("\x1b[1m!nums 3 maps") < at("value: I32(2)"),
         "{backend:?}"
     );
-    // Whether a line's value block, its line in bold with the value on the next row, holds the
-    // `cancelled` error.
+    // Whether a line's value block, its line in bold (followed by any right-aligned overlay on
+    // the same header row) with the value on the next row, holds the `cancelled` error.
     let cancelled = |line: &str| {
-        let head = format!("\x1b[1m{line}\x1b[0m\x1b[");
+        let head = format!("\x1b[1m{line}\x1b[0m");
         out.match_indices(&head).any(|(i, _)| {
             out[i + head.len()..]
                 .split_once("H\x1b[K")
-                .is_some_and(|(row, value)| {
-                    row.bytes().all(|b| b.is_ascii_digit() || b == b';')
-                        && value.starts_with("error: cancelled")
+                .is_some_and(|(hdr_tail, value)| {
+                    // Must reach the next row's cursor positioning without passing an earlier
+                    // row erase (`H\x1b[K` is split on the first occurrence).
+                    hdr_tail.contains("\x1b[") && value.starts_with("error: cancelled")
                 })
         })
     };
@@ -455,3 +456,114 @@ fn the_shell_defines_and_calls_variadic_procs_and_handles_new_keys() {
         );
     });
 }
+
+/// Scripted shell session for #231: mid-line cursor motion & editing (Left/Right/Home/End,
+/// Ctrl-A/E/W/U/K, Alt-B/F, Backspace/Delete), multi-line continuation on open `{` and `"`, and
+/// live syntax colour from JACL's lexer.
+const LINE_EDITOR_SCRIPT: &[(&str, &str, usize)] = &[
+    // Type `def x 19`, Left, Backspace, insert `2`, End -> `def x 29`
+    ("def x 19\x1b[D\x7f2\x1b[F\r", "$ ", 1),
+    // Type `junk + $x 99`, Ctrl-A (`\x01`), Alt-F (`\x1bf`), Ctrl-U (`\x15`) -> ` + $x 99`,
+    // Ctrl-E (`\x05`), Ctrl-W (`\x17`) -> ` + $x `, type `13` + `ZZZ`, Left*3, Delete*3 -> ` + $x 13` = 42
+    (
+        "junk + $x 99\x01\x1bf\x15\x05\x1713ZZZ\x1b[D\x1b[D\x1b[D\x1b[3~\x1b[3~\x1b[3~\r",
+        "\x1b[1mdef x 29\x1b[0m",
+        1,
+    ),
+    // Type `bad` then Alt-B, Ctrl-K (`\x0b`) clears to end; type multi-line proc across open `{`
+    ("bad\x1bb\x0bproc dbl {n} {\r", "42", 1),
+    // Continue on `.. ` prompt: `* $n 2` + Enter (still open `{`) + `}` + Enter (closes `{` & runs)
+    ("* $n 2\r}\r", ".. ", 1),
+    // Call the multi-line proc
+    ("dbl 21\r", "\x1b[1mproc dbl", 1),
+    // Multi-line string continuation across open `"`
+    ("concat \"hi\r", "42", 2),
+    ("there\" \"!\"\r", ".. ", 2),
+    // Type without Enter first so the renderer draws syntax-highlighted prompt tokens
+    ("def y 7", "there!", 1),
+    ("\r", "\x1b[33m7\x1b[0m", 1),
+    ("quit\r", "I32(7)", 1),
+];
+
+#[test]
+fn the_shell_edits_lines_continues_multiline_and_highlights_syntax() {
+    shell_sessions(vec![], LINE_EDITOR_SCRIPT, |backend, out| {
+        // Mid-line edit produced `def x 29`, then ` + $x 13` -> 42.
+        assert!(
+            out.contains("\x1b[1mdef x 29\x1b[0m"),
+            "{backend:?}: mid-line edited def x 29 missing: {out:?}"
+        );
+        assert!(
+            out.matches("42").count() >= 2,
+            "{backend:?}: expected 42 from mid-line edit and multi-line proc: {out:?}"
+        );
+        // Multi-line continuation prompt appeared and multi-line proc ran whole.
+        assert!(
+            out.contains(".. "),
+            "{backend:?}: multi-line continuation prompt missing: {out:?}"
+        );
+        assert!(
+            out.contains("there!"),
+            "{backend:?}: multi-line string result missing: {out:?}"
+        );
+        // Syntax colour SGR sequences from JACL's lexer appeared: bold magenta keyword `def`,
+        // yellow number `7`, and blue command head `concat`.
+        assert!(
+            out.contains("\x1b[1m\x1b[35mdef\x1b[0m") && out.contains("\x1b[33m7\x1b[0m"),
+            "{backend:?}: lexer syntax colour ANSI escapes missing: {out:?}"
+        );
+    });
+}
+
+/// Scripted shell session for #232: completion from compiled environment (proc/var/struct/field)
+/// and `bin.*` via ghost text / Tab acceptance, plus right-aligned block overlays showing exit
+/// status, duration, and value type.
+const COMPLETION_AND_OVERLAYS_SCRIPT: &[(&str, &str, usize)] = &[
+    ("proc triple_val {n} { * $n 3 }\r", "$ ", 1),
+    // Type prefix `trip`, wait for dim ghost text `\x1b[2mle_val`, press Tab, then ` 14` + Enter -> 42.
+    ("trip", "\x1b[1mproc triple_val", 1),
+    ("\t 14\r", "\x1b[2mle_val", 1),
+    // Complete a granted `bin.*` capability (`!gen`) via Tab.
+    ("!ge", "I32(42)", 1),
+    ("\t hello_bin\r", "\x1b[2mn\x1b[0m", 1),
+    // Also trigger an error block to verify error overlay.
+    ("no_such_cmd\r", "hello_bin", 2),
+    ("quit\r", "error:", 1),
+];
+
+#[test]
+fn the_shell_completes_from_env_and_bins_and_shows_block_overlays() {
+    let gen = jacl_runtime_harness::child_image(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/pipelines/gen.jacl"
+    )))
+    .expect("compile gen.jacl")
+    .0;
+    shell_sessions(
+        vec![("gen", gen)],
+        COMPLETION_AND_OVERLAYS_SCRIPT,
+        |backend, out| {
+            // Prefix `trip` completed via Tab to `triple_val 14` -> 42.
+            assert!(
+                out.contains("\x1b[1mtriple_val 14\x1b[0m") && out.contains("42"),
+                "{backend:?}: Tab completion of defined proc failed: {out:?}"
+            );
+            // Prefix `!ge` offered dim ghost text `n` and completed via Tab to `!gen hello_bin`
+            // (which prints `hello_bin` 50 times, scrolling its header past the 24-row screen).
+            assert!(
+                out.contains("\x1b[34m!\x1b[0mge\x1b[2mn\x1b[0m") && out.contains("hello_bin"),
+                "{backend:?}: Tab completion of bin.gen failed: {out:?}"
+            );
+            // Block overlays show exit status, duration, and value type.
+            assert!(
+                out.contains("ok ") && out.contains("i32"),
+                "{backend:?}: ok + duration + i32 type overlay missing: {out:?}"
+            );
+            assert!(
+                out.contains("err "),
+                "{backend:?}: err overlay missing: {out:?}"
+            );
+        },
+    );
+}
+

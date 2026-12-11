@@ -241,6 +241,107 @@ JaclVal jacl_transcript_line(JaclVal t, JaclVal text) {
   JACL_KEEP_RETURN(keep, transcript_done(x, r < 0 ? transcript_err("transcript-line", r) : JACL_NIL));
 }
 
+/* [transcript-line-full T TEXT CURSOR STYLES HINT]
+ * Sets the typed line with cursor byte offset (#250), syntax highlight spans (#231: flat vec of
+ * 5 ints [start, len, fg, bg, style] per span, or nil), and optional completion hint (#239: map
+ * {"start", "len", "selected", "candidates": vec<string>}, or nil). */
+JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                  JaclVal hint) {
+  int64_t cur = 0;
+  if (!jaclrt_is_string(text)) return chan_err("transcript-line-full: the line is not a string");
+  if (!jacl_int_val_checked(cursor, &cur) || cur < 0)
+    return chan_err("transcript-line-full: cursor must be a non-negative integer");
+  JACL_KEEP(keep, 5);
+  keep[0] = text;
+  keep[1] = styles;
+  keep[2] = hint;
+  keep[4] = JACL_NIL;
+  uint32_t n = jacl_str_len(keep[0]);
+  int32_t cap = (int32_t)n + 1;
+  keep[3] = fb_alloc_nd(1, 1, &cap);
+  char *b = (char *)fb_data(keep[3]);
+  jacl_str_bytes(keep[0], b, (uint32_t)cap);
+
+  unir_line_style sbuf[256];
+  uint64_t sn = 0;
+  if (!jaclrt_is_nil(keep[1]) && jaclrt_type_index(keep[1]) == 0x06) {
+    int32_t vlen = jaclrt_as_i32(jacl_len(keep[1]));
+    for (int32_t i = 0; i + 4 < vlen && sn < 256; i += 5) {
+      int64_t st = 0, ln = 0, fg = 0, bg = 0, sty = 0;
+      if (jacl_int_val_checked(jacl_vec_get_at(keep[1], jaclrt_i32(i)), &st) &&
+          jacl_int_val_checked(jacl_vec_get_at(keep[1], jaclrt_i32(i + 1)), &ln) &&
+          jacl_int_val_checked(jacl_vec_get_at(keep[1], jaclrt_i32(i + 2)), &fg) &&
+          jacl_int_val_checked(jacl_vec_get_at(keep[1], jaclrt_i32(i + 3)), &bg) &&
+          jacl_int_val_checked(jacl_vec_get_at(keep[1], jaclrt_i32(i + 4)), &sty) &&
+          st >= 0 && ln > 0) {
+        sbuf[sn++] = (unir_line_style){
+            .start = (uint32_t)st,
+            .len = (uint32_t)ln,
+            .fg = (uint32_t)fg,
+            .bg = (uint32_t)bg,
+            .style = (uint32_t)sty,
+        };
+      }
+    }
+  }
+
+  uint64_t h_start = 0, h_len = 0, h_sel = 0;
+  static char cbuf[8192];
+  uint64_t clen = 0;
+  if (!jaclrt_is_nil(keep[2]) && jaclrt_type_index(keep[2]) == 0x07) {
+    int64_t iv = 0;
+    if (jacl_int_val_checked(jacl_map_get(keep[2], jacl_str_new("start", 5)), &iv) && iv >= 0)
+      h_start = (uint64_t)iv;
+    if (jacl_int_val_checked(jacl_map_get(keep[2], jacl_str_new("len", 3)), &iv) && iv >= 0)
+      h_len = (uint64_t)iv;
+    if (jacl_int_val_checked(jacl_map_get(keep[2], jacl_str_new("selected", 8)), &iv) && iv >= 0)
+      h_sel = (uint64_t)iv;
+    keep[4] = jacl_map_get(keep[2], jacl_str_new("candidates", 10));
+    if (jaclrt_type_index(keep[4]) == 0x06) {
+      int32_t nc = jaclrt_as_i32(jacl_len(keep[4]));
+      for (int32_t i = 0; i < nc; i++) {
+        JaclVal item = jacl_vec_get_at(keep[4], jaclrt_i32(i));
+        if (!jaclrt_is_string(item)) continue;
+        uint32_t ilen = jacl_str_len(item);
+        if (ilen == 0) continue;
+        if (clen + (clen ? 1 : 0) + ilen + 1 > sizeof cbuf) break;
+        if (clen) cbuf[clen++] = '\n';
+        jacl_str_bytes(item, cbuf + clen, ilen + 1);
+        clen += ilen;
+      }
+    }
+  }
+
+  JaclVal err = JACL_NIL;
+  JaclTranscript *x = transcript_take(t, "transcript-line-full", &err);
+  if (!x) JACL_KEEP_RETURN(keep, err);
+  unir_vat *vat = vat_take();
+  int64_t r = unir_transcript_line_full(vat, x->t, (const uint8_t *)b, n, (uint64_t)cur, sbuf, sn,
+                                        h_start, h_len, h_sel, (const uint8_t *)cbuf, clen);
+  vat_give();
+  JACL_KEEP_RETURN(keep,
+                   transcript_done(x, r < 0 ? transcript_err("transcript-line-full", r) : JACL_NIL));
+}
+
+/* [transcript-overlay T BLOCK TEXT FG BG STYLE] (#240) */
+JaclVal jacl_transcript_overlay(JaclVal t, JaclVal block, JaclVal text, JaclVal fg, JaclVal bg,
+                                JaclVal style) {
+  int64_t blk = -1, fgc = 0, bgc = 0, sty = 0;
+  if (!jacl_int_val_checked(block, &blk) || blk < 0 || !jaclrt_is_string(text) ||
+      !jacl_int_val_checked(fg, &fgc) || !jacl_int_val_checked(bg, &bgc) ||
+      !jacl_int_val_checked(style, &sty))
+    return chan_err("transcript-overlay: invalid arguments");
+  char tb[256];
+  int64_t tl = transcript_str(text, tb, sizeof tb);
+  if (tl < 0) return chan_err("transcript-overlay: overlay text too long");
+  JaclVal err = JACL_NIL;
+  JaclTranscript *x = transcript_take(t, "transcript-overlay", &err);
+  if (!x) return err;
+  int64_t r = unir_transcript_overlay(x->t, (uint64_t)blk, (const uint8_t *)tb, (uint64_t)tl,
+                                      (uint32_t)fgc, (uint32_t)bgc, (uint32_t)sty);
+  return transcript_done(x, r < 0 ? transcript_err("transcript-overlay", r) : JACL_NIL);
+}
+
 /* Records block `b`'s schema, growing the table as blocks come. */
 static int transcript_note(JaclTranscript *x, int64_t b, int8_t schema) {
   if ((uint64_t)b != x->blocks) return 0;
@@ -459,6 +560,7 @@ typedef struct {
   JaclVal t;               /* the transcript: an integer handle */
   uint32_t job;
   int64_t block;           /* the open block, or -1 */
+  int64_t last_block;      /* the most recently opened block, or -1 */
   uint32_t kind;           /* the open block's JOB_* */
   const void *agree;       /* an adopted block's agreement, while its pipeline runs */
   uint32_t entry;          /* an adopted block's catalog entry */
@@ -523,6 +625,7 @@ static int64_t job_block(JaclTranscript *x, JaclJob *j, uint32_t kind, const uni
   /* Keeps the transcript's count of blocks; the shell names none of a job's to push into. */
   if (!transcript_note(x, b, -1)) return UNIR_EINVALID;
   j->block = b;
+  j->last_block = b;
   j->kind = kind;
   j->agree = agree;
   j->entry = entry;
@@ -622,6 +725,7 @@ JaclVal jacl_transcript_job(JaclVal t, JaclVal command, JaclVal job) {
     j->t = t;
     j->job = (uint32_t)jaclrt_as_i32(job);
     j->block = -1;
+    j->last_block = -1;
     j->kind = 0;
     j->agree = 0;
     j->entry = 0;
@@ -630,6 +734,15 @@ JaclVal jacl_transcript_job(JaclVal t, JaclVal command, JaclVal job) {
     return jaclrt_i32((int32_t)(j->gen * JACL_JOBS + i));
   }
   return chan_err("transcript-job: too many jobs");
+}
+
+/* [transcript-job-block S]: the last block index opened by job S, or -1 if none yet. */
+JaclVal jacl_transcript_job_block(JaclVal s) {
+  JaclTranscript *x;
+  JaclJob *j = job_take(s, &x);
+  if (!j) return chan_err("transcript-job-block: not a job");
+  int64_t b = j->last_block;
+  return transcript_give(x, jaclrt_i32((int32_t)b));
 }
 
 /* [transcript-job-end S COMPLETE] */
@@ -644,6 +757,7 @@ JaclVal jacl_transcript_job_end(JaclVal s, JaclVal complete) {
                                                                              : UNIR_ENDED_COMPLETE);
   uint32_t n = j->blocks;
   j->block = -1;
+  j->last_block = -1;
   /* Past 2^31 / JACL_JOBS generations a handle would wrap; a slot is freed far less often. */
   j->gen = (j->gen + 1) % (0x7fffffffu / JACL_JOBS);
   __vm_atomic_store32(&j->used, 0);

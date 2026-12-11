@@ -438,6 +438,10 @@ JaclVal jacl_region_close(JaclVal r);             /* [region-close R]: its last 
 JaclVal jacl_schema(JaclVal desc);                 /* [schema DESC]: a connection schema, by structure */
 JaclVal jacl_transcript(JaclVal name, JaclVal t, JaclVal line); /* [transcript NAME T L]: a writer */
 JaclVal jacl_transcript_line(JaclVal t, JaclVal text);
+JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                  JaclVal hint);
+JaclVal jacl_transcript_overlay(JaclVal t, JaclVal block, JaclVal text, JaclVal fg, JaclVal bg,
+                                JaclVal style);
 JaclVal jacl_transcript_block(JaclVal t, JaclVal command, JaclVal job, JaclVal schema);
 JaclVal jacl_transcript_output(JaclVal t, JaclVal command, JaclVal job);
 JaclVal jacl_transcript_push(JaclVal t, JaclVal block, JaclVal v);
@@ -446,7 +450,10 @@ JaclVal jacl_transcript_end(JaclVal t, JaclVal block);
 JaclVal jacl_transcript_flush(JaclVal t);
 JaclVal jacl_transcript_job(JaclVal t, JaclVal command, JaclVal job); /* a job's place: `$ctx.out` */
 JaclVal jacl_transcript_job_end(JaclVal s, JaclVal complete);
+JaclVal jacl_transcript_job_block(JaclVal s);
 JaclVal jacl_transcript_pick(JaclVal t, JaclVal block, JaclVal value); /* a reference's name */
+JaclVal jacl_repl_analyze(JaclVal src);
+JaclVal jacl_repl_env(void);
 /* What a shell starts beside its transcript: a handler for a file, and the legacy adapter as a
  * full-screen job in a region. */
 JaclVal jacl_handler_open(JaclVal image, JaclVal args, JaclVal text, JaclVal fuel, JaclVal memory);

@@ -325,6 +325,8 @@ JaclVal jacl_region_close(JaclVal r) { (void)r; return chan_err("region-close: u
 JaclVal jacl_service_schema(JaclVal s, JaclVal n) { (void)s; (void)n; return chan_err("service-schema: unavailable without vats"); }
 JaclVal jacl_transcript(JaclVal n, JaclVal t, JaclVal l) { (void)n; (void)t; (void)l; return chan_err("transcript: unavailable without vats"); }
 JaclVal jacl_transcript_line(JaclVal t, JaclVal x) { (void)t; (void)x; return chan_err("transcript-line: unavailable without vats"); }
+JaclVal jacl_transcript_line_full(JaclVal t, JaclVal x, JaclVal c, JaclVal st, JaclVal h) { (void)t; (void)x; (void)c; (void)st; (void)h; return chan_err("transcript-line-full: unavailable without vats"); }
+JaclVal jacl_transcript_overlay(JaclVal t, JaclVal b, JaclVal x, JaclVal fg, JaclVal bg, JaclVal st) { (void)t; (void)b; (void)x; (void)fg; (void)bg; (void)st; return chan_err("transcript-overlay: unavailable without vats"); }
 JaclVal jacl_transcript_block(JaclVal t, JaclVal c, JaclVal j, JaclVal s) { (void)t; (void)c; (void)j; (void)s; return chan_err("transcript-block: unavailable without vats"); }
 JaclVal jacl_transcript_output(JaclVal t, JaclVal c, JaclVal j) { (void)t; (void)c; (void)j; return chan_err("transcript-output: unavailable without vats"); }
 JaclVal jacl_transcript_push(JaclVal t, JaclVal b, JaclVal v) { (void)t; (void)b; (void)v; return chan_err("transcript-push: unavailable without vats"); }
@@ -333,6 +335,7 @@ JaclVal jacl_transcript_end(JaclVal t, JaclVal b) { (void)t; (void)b; return cha
 JaclVal jacl_transcript_flush(JaclVal t) { (void)t; return chan_err("transcript-flush: unavailable without vats"); }
 JaclVal jacl_transcript_job(JaclVal t, JaclVal c, JaclVal j) { (void)t; (void)c; (void)j; return chan_err("transcript-job: unavailable without vats"); }
 JaclVal jacl_transcript_job_end(JaclVal s, JaclVal c) { (void)s; (void)c; return chan_err("transcript-job-end: unavailable without vats"); }
+JaclVal jacl_transcript_job_block(JaclVal s) { (void)s; return chan_err("transcript-job-block: unavailable without vats"); }
 JaclVal jacl_transcript_pick(JaclVal t, JaclVal b, JaclVal v) { (void)t; (void)b; (void)v; return chan_err("transcript-pick: unavailable without vats"); }
 JaclVal jacl_handler_open(JaclVal i, JaclVal a, JaclVal t, JaclVal f, JaclVal m) { (void)i; (void)a; (void)t; (void)f; (void)m; return chan_err("handler-open: unavailable without vats"); }
 JaclVal jacl_legacy_job(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("legacy-job: unavailable without vats"); }
