@@ -276,7 +276,8 @@ JaclVal  jacl_print(JaclVal v);                           /* write V's text + ne
 void     jacl_intern_init(void);                          /* reset the intern table */
 JaclVal  jacl_str_new(const char *s, uint32_t len);       /* inline if <=7, else a fresh heap string */
 JaclVal  jacl_str_intern(const char *s, uint32_t len);    /* canonical (pointer-equal) string */
-uint32_t jacl_str_len(JaclVal v);
+uint32_t jacl_str_len(JaclVal v);          /* byte length (inline or heap) */
+uint32_t jacl_str_grapheme_len(JaclVal v); /* UAX #29 grapheme cluster count (#199) */
 void     jacl_str_bytes(JaclVal v, char *buf, uint32_t buflen);  /* NUL-terminated copy */
 bool     jacl_str_eq(JaclVal a, JaclVal b);
 uint32_t jacl_str_hash(JaclVal v);                        /* hash of string bytes (inline or heap) */
@@ -581,8 +582,8 @@ JaclVal jacl_arr_get(JaclVal a, uint32_t i);       /* raw-index get (internal us
 JaclVal jacl_index_get(JaclVal coll, JaclVal idx); /* vec OR arr element (for-each) */
 JaclVal jacl_iter_val_at(JaclVal c, JaclVal idx);  /* i-th value (vec/arr/map) */
 JaclVal jacl_iter_key_at(JaclVal c, JaclVal idx);  /* i-th key (vec/arr index; map key) */
-JaclVal jacl_str_index(JaclVal s, JaclVal idx);    /* [index STR i] -> 1-char string */
-JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b); /* [slice STR a b) substring */
+JaclVal jacl_str_index(JaclVal s, JaclVal idx);    /* [index STR i] -> i-th grapheme cluster */
+JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b); /* [slice STR a b) grapheme substring */
 JaclVal jacl_index_op(JaclVal x, JaclVal idx);     /* [index X i] string/vec/arr */
 JaclVal jacl_slice_op(JaclVal x, JaclVal a, JaclVal b); /* [slice X a b) string/vec */
 JaclVal jacl_first(JaclVal c);                     /* [first C] first element */

@@ -1,0 +1,67 @@
+## grapheme.jacl — length, index and slice count UAX #29 grapheme clusters (#199),
+## while byte-length counts UTF-8 bytes (#194).
+
+# Precomposed UTF-8 (inline, <=7 bytes): "héllo" is 5 graphemes, 6 bytes.
+assert [== [length "héllo"] 5]
+assert [== [byte-length "héllo"] 6]
+assert [== [index "héllo" 0] "h"]
+assert [== [index "héllo" 1] "é"]
+assert [== [index "héllo" 2] "l"]
+assert [== [index "héllo" 4] "o"]
+assert [error? [index "héllo" 5]]
+assert [error? [index "héllo" -1]]
+assert [== [slice "héllo" 1 4] "éll"]
+assert [== [slice "héllo" 2] "llo"]
+assert [== [slice "héllo" -2 2] "hé"]
+assert [== [slice "héllo" 3 99] "lo"]
+assert [== [slice "héllo" 5 10] ""]
+assert [== [slice "héllo" 3 2] ""]
+
+# Combining mark (e + U+0301): 1 grapheme, 3 bytes.
+def comb "éx"
+assert [== [length $comb] 2]
+assert [== [byte-length $comb] 4]
+assert [== [index $comb 0] "é"]
+assert [== [index $comb 1] "x"]
+assert [== [slice $comb 0 1] "é"]
+assert [== [slice $comb 1 2] "x"]
+
+# CRLF (GB3): \r\n is 1 grapheme, 2 bytes.
+def crlf "a\r\nb"
+assert [== [length $crlf] 3]
+assert [== [byte-length $crlf] 4]
+assert [== [index $crlf 0] "a"]
+assert [== [index $crlf 1] "\r\n"]
+assert [== [index $crlf 2] "b"]
+assert [== [slice $crlf 1 2] "\r\n"]
+assert [== [slice $crlf 2] "b"]
+
+# Regional indicator pair (heap string, 9 bytes -> 2 graphemes).
+def flag "🇺🇸!"
+assert [== [length $flag] 2]
+assert [== [byte-length $flag] 9]
+assert [== [index $flag 0] "🇺🇸"]
+assert [== [index $flag 1] "!"]
+assert [== [slice $flag 0 1] "🇺🇸"]
+
+# ZWJ emoji sequence (heap string, 26 bytes; indexed grapheme is itself >7 bytes).
+def fam "👨‍👩‍👧‍👦a"
+assert [== [length $fam] 2]
+assert [== [byte-length $fam] 26]
+assert [== [index $fam 0] "👨‍👩‍👧‍👦"]
+assert [== [index $fam 1] "a"]
+assert [== [slice $fam 0 1] "👨‍👩‍👧‍👦"]
+assert [== [slice $fam 1] "a"]
+
+# Empty and ASCII fast path.
+assert [== [length ""] 0]
+assert [error? [index "" 0]]
+assert [== [slice "" 0 1] ""]
+assert [== [length "hello"] 5]
+assert [== [index "hello" 4] "o"]
+assert [== [slice "hello" 1 4] "ell"]
+
+print [length "héllo"]
+print [byte-length "héllo"]
+print [index "héllo" 1]
+print [slice "héllo" 1 4]

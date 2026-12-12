@@ -1732,6 +1732,16 @@ fn byte_length_counts_a_strings_bytes() {
     assert_eq!(String::from_utf8_lossy(&stdout), "5\n6\n0\ntrue\n");
 }
 
+const GRAPHEME_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/grapheme.jacl");
+
+#[test]
+fn grapheme_length_index_and_slice() {
+    // #199: length, index and slice count UAX #29 grapheme clusters while byte-length counts bytes.
+    let (ret, stdout) = run_jacl_file(GRAPHEME_JACL);
+    assert!(!is_jacl_error(ret), "grapheme.jacl failed (0x{:016x})", ret as u64);
+    assert_eq!(String::from_utf8_lossy(&stdout), "5\n6\né\néll\n");
+}
+
 const CONCAT_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/concat.jacl");
 
 #[test]

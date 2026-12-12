@@ -11,6 +11,7 @@
  *   table refers — is a later refinement.)
  */
 #include "jaclrt.h"
+#include "../lib/unicode/unicode.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -103,35 +104,85 @@ JaclVal jacl_str_intern(const char *s, uint32_t len) {
   return jacl_str_new(s, len);                            /* table full (shouldn't happen in P1) */
 }
 
-/* a ++ b. Inline if the result is <=7 bytes, else a fresh heap string. */
-/* `[index STR i]` on a string — the 1-byte substring at byte i (ASCII char access). */
 /* The bytes of string `v`: an inline one's copied into `buf`, a heap one's in place. */
 static const char *str_bytes_at(JaclVal v, char buf[8]) {
   if (!jaclrt_is_inline_string(v)) return str_data(v);
   jaclrt_inline_get(v, buf, 8);
   return buf;
 }
+/* True when every byte is < 0x80 and not '\r': under UAX #29, CR×LF is the only ASCII
+ * non-break rule, so a string satisfying this has 1 byte == 1 grapheme cluster. */
+static int str_is_plain_ascii(const uint8_t *p, uint32_t n) {
+  uint8_t hi = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    uint8_t b = p[i];
+    if (b == '\r') return 0;
+    hi |= b;
+  }
+  return (hi & 0x80u) == 0;
+}
+uint32_t jacl_str_grapheme_len(JaclVal v) {
+  uint32_t n = jacl_str_len(v);
+  if (n == 0) return 0;
+  char buf[8];
+  const uint8_t *p = (const uint8_t *)str_bytes_at(v, buf);
+  if (str_is_plain_ascii(p, n)) return n;
+  return (uint32_t)unicode_grapheme_count(p, n);
+}
+/* `[index STR i]` on a string — the i-th UAX #29 grapheme cluster (#199). */
 JaclVal jacl_str_index(JaclVal s, JaclVal idx) {
   if (jaclrt_is_error(s)) return s;
   if (!jaclrt_is_i32(idx)) return jaclrt_error();
   int32_t i = jaclrt_as_i32(idx);
+  if (i < 0) return jaclrt_error();
   uint32_t n = jacl_str_len(s);
-  if (i < 0 || (uint32_t)i >= n) return jaclrt_error();
   char buf[8];
-  return jacl_str_new(str_bytes_at(s, buf) + i, 1);
+  const uint8_t *p = (const uint8_t *)str_bytes_at(s, buf);
+  size_t start, end;
+  if (str_is_plain_ascii(p, n)) {
+    if ((uint32_t)i >= n) return jaclrt_error();
+    start = (size_t)i;
+    end = start + 1;
+  } else {
+    size_t pos = 0;
+    for (int32_t k = 0; k < i && pos < n; k++)
+      pos = unicode_grapheme_next(p, n, pos);
+    if (pos >= n) return jaclrt_error();
+    start = pos;
+    end = unicode_grapheme_next(p, n, pos);
+  }
+  JACL_ROOTS_1(s);
+  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start));
+  JACL_ROOTS_END();
+  return res;
 }
-/* `[slice STR a b]` on a string — the substring [a, b) (clamped to the string). */
+/* `[slice STR a b]` on a string — grapheme clusters [a, b) clamped to the string (#199). */
 JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b) {
   if (jaclrt_is_error(s)) return s;
   if (!jaclrt_is_i32(a) || !jaclrt_is_i32(b)) return jaclrt_error();
-  uint32_t n = jacl_str_len(s);
   int32_t lo = jaclrt_as_i32(a), hi = jaclrt_as_i32(b);
   if (lo < 0) lo = 0;
-  if (hi > (int32_t)n) hi = (int32_t)n;
   if (lo >= hi) return jacl_str_new("", 0);
-  JACL_ROOTS_1(s);
+  uint32_t n = jacl_str_len(s);
   char buf[8];
-  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + lo, (uint32_t)(hi - lo));
+  const uint8_t *p = (const uint8_t *)str_bytes_at(s, buf);
+  size_t start, end;
+  if (str_is_plain_ascii(p, n)) {
+    if (hi > (int32_t)n) hi = (int32_t)n;
+    if (lo >= hi) return jacl_str_new("", 0);
+    start = (size_t)lo;
+    end = (size_t)hi;
+  } else {
+    size_t pos = 0;
+    int32_t k = 0;
+    while (k < lo && pos < n) { pos = unicode_grapheme_next(p, n, pos); k++; }
+    start = pos;
+    while (k < hi && pos < n) { pos = unicode_grapheme_next(p, n, pos); k++; }
+    end = pos;
+    if (start >= end) return jacl_str_new("", 0);
+  }
+  JACL_ROOTS_1(s);
+  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start));
   JACL_ROOTS_END();
   return res;
 }
