@@ -3,7 +3,7 @@ use jacl_runtime_harness::run_test;
 
 #[test]
 fn vec() {
-    for n in [1, 5, 33, 100] {
+    for n in [1, 5, 33, 100, 5000] {
         assert_eq!(run_test("test_vec.c", n), 333, "vector build/get/persistence n={n}");
     }
 }

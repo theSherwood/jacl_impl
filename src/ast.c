@@ -198,6 +198,12 @@ typedef enum {
   HEAD_TRANSCRIPT_LINE_FULL, HEAD_TRANSCRIPT_OVERLAY, HEAD_TRANSCRIPT_JOB_BLOCK,
   HEAD_REPL_ANALYZE, HEAD_REPL_ENV,
 
+  /* Unir immediate-mode TUI builtins (runtime/tui_unir.c; jacl_impl#233) */
+  HEAD_TUI_NEW, HEAD_TUI_FREE, HEAD_TUI_EVENT, HEAD_TUI_PENDING,
+  HEAD_TUI_BEGIN, HEAD_TUI_SPLIT, HEAD_TUI_PUT, HEAD_TUI_FILL,
+  HEAD_TUI_TEXT, HEAD_TUI_LIST, HEAD_TUI_TABLE, HEAD_TUI_INPUT,
+  HEAD_TUI_BUTTON, HEAD_TUI_KEY, HEAD_TUI_PRESENT,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -332,6 +338,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "map-set", 7) == 0) return HEAD_MAP_SET;
       if (memcmp(s, "future?", 7) == 0) return HEAD_FUTURE_Q;
       if (memcmp(s, "collect", 7) == 0) return HEAD_COLLECT;
+      if (memcmp(s, "tui-new", 7) == 0) return HEAD_TUI_NEW;
+      if (memcmp(s, "tui-put", 7) == 0) return HEAD_TUI_PUT;
+      if (memcmp(s, "tui-key", 7) == 0) return HEAD_TUI_KEY;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -353,6 +362,10 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mux-send", 8) == 0) return HEAD_MUX_SEND;
       if (memcmp(s, "mux-recv", 8) == 0) return HEAD_MUX_RECV;
       if (memcmp(s, "repl-env", 8) == 0) return HEAD_REPL_ENV;
+      if (memcmp(s, "tui-free", 8) == 0) return HEAD_TUI_FREE;
+      if (memcmp(s, "tui-fill", 8) == 0) return HEAD_TUI_FILL;
+      if (memcmp(s, "tui-text", 8) == 0) return HEAD_TUI_TEXT;
+      if (memcmp(s, "tui-list", 8) == 0) return HEAD_TUI_LIST;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -372,6 +385,11 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "host-call", 9) == 0) return HEAD_HOST_CALL;
       if (memcmp(s, "mux-reset", 9) == 0) return HEAD_MUX_RESET;
       if (memcmp(s, "mux-close", 9) == 0) return HEAD_MUX_CLOSE;
+      if (memcmp(s, "tui-event", 9) == 0) return HEAD_TUI_EVENT;
+      if (memcmp(s, "tui-begin", 9) == 0) return HEAD_TUI_BEGIN;
+      if (memcmp(s, "tui-split", 9) == 0) return HEAD_TUI_SPLIT;
+      if (memcmp(s, "tui-table", 9) == 0) return HEAD_TUI_TABLE;
+      if (memcmp(s, "tui-input", 9) == 0) return HEAD_TUI_INPUT;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -387,6 +405,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mux-stream", 10) == 0) return HEAD_MUX_STREAM;
       if (memcmp(s, "mux-accept", 10) == 0) return HEAD_MUX_ACCEPT;
       if (memcmp(s, "mux-finish", 10) == 0) return HEAD_MUX_FINISH;
+      if (memcmp(s, "tui-button", 10) == 0) return HEAD_TUI_BUTTON;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -403,6 +422,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "region-next", 11) == 0) return HEAD_REGION_NEXT;
       if (memcmp(s, "full-screen", 11) == 0) return HEAD_FULL_SCREEN;
       if (memcmp(s, "embed-reply", 11) == 0) return HEAD_EMBED_REPLY;
+      if (memcmp(s, "tui-pending", 11) == 0) return HEAD_TUI_PENDING;
+      if (memcmp(s, "tui-present", 11) == 0) return HEAD_TUI_PRESENT;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;

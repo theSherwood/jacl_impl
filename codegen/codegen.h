@@ -43,6 +43,9 @@ IrModule *temen_codegen_program(struct AstNode **nodes, uint32_t count, int modu
 typedef struct TemenReplEnv {
   const char **globals; const uint32_t *global_lens; uint32_t nglobals;
   struct AstNode **structs; uint32_t nstructs;
+  /* Optional O(1) FNV-1a open-addressing index over `globals` (1-based indices, 0 = empty;
+   * NULL/0 falls back to linear scan so existing brace initializers stay valid). */
+  const uint32_t *global_ht; uint32_t global_ht_mask;
 } TemenReplEnv;
 
 /* Compile one REPL line to a unit the shell installs (temen §22 `install`) and calls on its own

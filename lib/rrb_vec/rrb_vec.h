@@ -343,7 +343,11 @@ static inline RV_NODE* RV_PUSH_TAIL(uint32_t level, uint32_t count, RV_NODE* nod
   }
   new_node->child_count = old->child_count;
 
-  uint32_t subidx = ((count - 1) >> level) & RV_MASK;
+  /* `count` is the tree's element count before inserting `tail_node`, i.e. the starting
+   * index of `tail_node` (a multiple of RV_BRANCH). Using `count - 1` landed in the previous
+   * full subtree whenever `count` was a multiple of `1 << level` (2048, 3072, 32768, …),
+   * overflowing `children[RV_BRANCH]`. */
+  uint32_t subidx = (count >> level) & RV_MASK;
   if (subidx < old->child_count) {
     /* Recurse into existing subtree */
     RV_NODE* new_child = RV_PUSH_TAIL(level - RV_BITS, count, old->children[subidx], tail_node);

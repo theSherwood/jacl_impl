@@ -435,6 +435,24 @@ JaclVal jacl_region_present(JaclVal r, JaclVal cells, JaclVal rows, JaclVal cols
                             JaclVal ccol);        /* [region-present R CELLS ROWS COLS CROW CCOL] */
 JaclVal jacl_region_next(JaclVal r, JaclVal buf); /* [region-next R BUF]: the event into BUF, its kind */
 JaclVal jacl_region_close(JaclVal r);             /* [region-close R]: its last frame reported */
+#ifdef JACL_UNIR
+JaclVal jacl_tui_new(void);
+JaclVal jacl_tui_free(JaclVal t);
+JaclVal jacl_tui_event(JaclVal t, JaclVal ev);
+JaclVal jacl_tui_pending(JaclVal t);
+JaclVal jacl_tui_begin(JaclVal t);
+JaclVal jacl_tui_split(JaclVal rect, JaclVal across, JaclVal parts);
+JaclVal jacl_tui_put(JaclVal t, JaclVal row, JaclVal col, JaclVal cell);
+JaclVal jacl_tui_fill(JaclVal t, JaclVal rect, JaclVal cell);
+JaclVal jacl_tui_text(JaclVal t, JaclVal rect, JaclVal text, JaclVal style);
+JaclVal jacl_tui_list(JaclVal t, JaclVal id, JaclVal rect, JaclVal items, JaclVal state);
+JaclVal jacl_tui_table(JaclVal t, JaclVal id, JaclVal rect, JaclVal headers, JaclVal widths,
+                       JaclVal rows, JaclVal state);
+JaclVal jacl_tui_input(JaclVal t, JaclVal id, JaclVal rect, JaclVal buf, JaclVal state);
+JaclVal jacl_tui_button(JaclVal t, JaclVal id, JaclVal rect, JaclVal label);
+JaclVal jacl_tui_key(JaclVal t);
+JaclVal jacl_tui_present(JaclVal t, JaclVal region);
+#endif
 JaclVal jacl_schema(JaclVal desc);                 /* [schema DESC]: a connection schema, by structure */
 JaclVal jacl_transcript(JaclVal name, JaclVal t, JaclVal line); /* [transcript NAME T L]: a writer */
 JaclVal jacl_transcript_line(JaclVal t, JaclVal text);

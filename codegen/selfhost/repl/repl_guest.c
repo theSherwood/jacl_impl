@@ -19,6 +19,7 @@ extern long __vm_jit_compile_linked(void *ir, long ir_len, void *symtab, long sy
 extern long __vm_jit_install(long code);
 extern long __vm_jit_release(long code);
 extern long __vm_jit_uninstall(long slot);
+extern long __vm_jit_compact(void);
 extern long __vm_fiber_new(long (*f)(long), void *stack);
 extern long __vm_fiber_resume(long k, long arg, int *done);
 extern long __vm_fiber_suspend(long v);
@@ -50,10 +51,6 @@ static JaclVal repl_error(const char *msg) {
   return jacl_error_new(jacl_str_new(msg, (uint32_t)strlen(msg)));
 }
 
-#define REPL_MAX_GLOBALS 1024
-#define REPL_MAX_STRUCTS 32
-#define REPL_MAX_ENV     2048
-
 typedef struct {
   const char *name;
   uint32_t name_len;
@@ -62,26 +59,45 @@ typedef struct {
 } ReplEnvItem;
 
 static arena_t repl_arena;   /* the names lines define, for the session (each line's own arena is freed) */
-static const char *repl_globals[REPL_MAX_GLOBALS];
-static uint32_t repl_global_lens[REPL_MAX_GLOBALS];
-static uint32_t repl_nglobals;
-static AstNode *repl_structs[REPL_MAX_STRUCTS];
-static uint32_t repl_nstructs;
-static ReplEnvItem repl_env_items[REPL_MAX_ENV];
-static uint32_t repl_nenv;
+/* #260: growable tables (no silent drop past fixed limits) with open-addressing FNV-1a hash
+ * indexes so defining thousands of globals and structs stays O(1) per line. */
+static const char **repl_globals;
+static uint32_t *repl_global_lens;
+static uint32_t repl_nglobals, repl_cap_globals;
+static uint32_t *repl_global_ht;     /* 1-based index into repl_globals; 0 = empty */
+static uint32_t repl_global_ht_cap;  /* power of two */
+
+static AstNode **repl_structs;
+static uint32_t repl_nstructs, repl_cap_structs;
+
+static ReplEnvItem *repl_env_items;
+static uint32_t repl_nenv, repl_cap_env;
+static uint32_t *repl_env_ht;        /* 1-based index into repl_env_items; 0 = empty */
+static uint32_t repl_env_ht_cap;     /* power of two */
+
 static unsigned char *repl_symtab;
 static size_t repl_symtab_len;
 static uint8_t repl_log2;
 
-/* #215: a unit that names its own functions (not a leaf), and its slots: one for each function,
- * which the unit fills as it compiles (temen §22 unit-own funcrefs) and its entry hands over as it
- * starts (temen_codegen_repl's `reg`), and the one its install takes. They go back to the table
- * once nothing can reach the unit's code: its line has returned, and no closure or generator a
- * collection keeps holds one of its slots. A frame of its code then is not live either: each lies
- * above its line's entry or above one that holds a closure of the unit (codegen.c,
- * emit_keep_self). A unit without a record, past REPL_MAX_UNITS, keeps its slots for the session.
- * Records are made and freed only while a line compiles, so one at a time. */
-#define REPL_MAX_UNITS 4096
+/* Recompact dead JIT units once this many units have been uninstalled since the last compaction
+ * (#260). Keeps JIT code bounded across long-lived sessions (100,000+ lines). */
+#define REPL_COMPACT_WATERMARK 64u
+static uint32_t repl_uninstalled_since_compact;
+
+static uint32_t repl_fnv1a(const char *s, uint32_t n) {
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 16777619u; }
+  return h;
+}
+
+/* #215/#260: a unit that names its own functions (not a leaf), and its slots: one for each
+ * function, which the unit fills as it compiles (temen §22 unit-own funcrefs) and its entry hands
+ * over as it starts (temen_codegen_repl's `reg`), and the one its install takes. They go back to
+ * the table once nothing can reach the unit's code: its line has returned, and no closure or
+ * generator a collection keeps holds one of its slots. A frame of its code then is not live
+ * either: each lies above its line's entry or above one that holds a closure of the unit
+ * (codegen.c, emit_keep_self). Records are made and freed only while a line compiles, so one at a
+ * time. */
 typedef struct {
   long install;      /* its install's slot; 0 for a free record */
   long *slots;       /* its functions' */
@@ -90,24 +106,37 @@ typedef struct {
   int partial;       /* a slot went unrecorded: kept for the session */
   int candidate;     /* repl_reclaim: its line had returned before the collection */
 } ReplUnit;
-static ReplUnit repl_units[REPL_MAX_UNITS];
+static ReplUnit *repl_units;
+static uint32_t repl_units_cap;
 
 static long repl_unit_new(long install) {
-  for (long i = 0; i < REPL_MAX_UNITS; i++)
+  for (uint32_t i = 0; i < repl_units_cap; i++)
     if (!repl_units[i].install) {
       ReplUnit *u = &repl_units[i];
       u->install = install;
       u->nslots = 0;
       u->running = 1;
       u->partial = 0;
-      return i + 1;
+      return (long)(i + 1);
     }
-  return 0;
+  uint32_t ncap = repl_units_cap ? repl_units_cap * 2 : 64;
+  ReplUnit *nu = (ReplUnit *)realloc(repl_units, (size_t)ncap * sizeof *nu);
+  if (!nu) return 0;
+  memset(nu + repl_units_cap, 0, (size_t)(ncap - repl_units_cap) * sizeof *nu);
+  repl_units = nu;
+  uint32_t idx = repl_units_cap;
+  repl_units_cap = ncap;
+  ReplUnit *u = &repl_units[idx];
+  u->install = install;
+  u->nslots = 0;
+  u->running = 1;
+  u->partial = 0;
+  return (long)(idx + 1);
 }
 
 /* `reg`'s call, from the unit's entry as its line starts: one of the unit's slots. */
 JaclVal jacl_repl_unit_slot(long unit, long slot) {
-  if (unit <= 0 || unit > REPL_MAX_UNITS) return 0;
+  if (unit <= 0 || (uint32_t)unit > repl_units_cap) return 0;
   ReplUnit *u = &repl_units[unit - 1];
   if (u->nslots == u->cap) {
     uint32_t cap = u->cap ? 2 * u->cap : 8;
@@ -125,7 +154,7 @@ JaclVal jacl_repl_unit_slot(long unit, long slot) {
  * collection keeps, since none of its frames can make one. Returns how many it freed. */
 static int repl_reclaim(void) {
   uint32_t n = 0, any = 0;
-  for (int i = 0; i < REPL_MAX_UNITS; i++) {
+  for (uint32_t i = 0; i < repl_units_cap; i++) {
     ReplUnit *u = &repl_units[i];
     u->candidate = u->install && !u->partial && !__vm_atomic_load32(&u->running);
     if (!u->candidate) continue;
@@ -138,7 +167,7 @@ static int repl_reclaim(void) {
   if (!seen) return 0;
   (void)jacl_gc_collect_noting(seen, n);
   int freed = 0;
-  for (int i = 0; i < REPL_MAX_UNITS; i++) {
+  for (uint32_t i = 0; i < repl_units_cap; i++) {
     ReplUnit *u = &repl_units[i];
     if (!u->candidate) continue;
     uint32_t k = 0;
@@ -153,6 +182,7 @@ static int repl_reclaim(void) {
     freed++;
   }
   free(seen);
+  if (freed > 0) repl_uninstalled_since_compact += (uint32_t)freed;
   return freed;
 }
 
@@ -164,48 +194,158 @@ static char *repl_arena_strdup(const char *s, uint32_t n) {
   return c;
 }
 
-static void repl_note_env(const char *s, uint32_t n, const char *kind, const char *detail) {
-  if (!s || n == 0) return;
+static int repl_env_rehash(uint32_t new_cap) {
+  uint32_t *ht = (uint32_t *)calloc(new_cap, sizeof *ht);
+  if (!ht) return 0;
+  uint32_t mask = new_cap - 1;
   for (uint32_t i = 0; i < repl_nenv; i++) {
-    if (repl_env_items[i].name_len == n && memcmp(repl_env_items[i].name, s, n) == 0 &&
-        strcmp(repl_env_items[i].kind, kind) == 0) {
-      repl_env_items[i].detail = detail;
-      return;
+    uint32_t idx = repl_fnv1a(repl_env_items[i].name, repl_env_items[i].name_len) & mask;
+    while (ht[idx]) idx = (idx + 1) & mask;
+    ht[idx] = i + 1;
+  }
+  free(repl_env_ht);
+  repl_env_ht = ht;
+  repl_env_ht_cap = new_cap;
+  return 1;
+}
+
+static int repl_note_env(const char *s, uint32_t n, const char *kind, const char *detail) {
+  if (!s || n == 0) return 1;
+  if (repl_env_ht_cap > 0) {
+    uint32_t mask = repl_env_ht_cap - 1;
+    uint32_t idx = repl_fnv1a(s, n) & mask;
+    for (;;) {
+      uint32_t slot = repl_env_ht[idx];
+      if (!slot) break;
+      ReplEnvItem *e = &repl_env_items[slot - 1];
+      if (e->name_len == n && memcmp(e->name, s, n) == 0 && strcmp(e->kind, kind) == 0) {
+        e->detail = detail;
+        return 1;
+      }
+      idx = (idx + 1) & mask;
     }
   }
-  if (repl_nenv < REPL_MAX_ENV) {
-    char *copy = repl_arena_strdup(s, n);
-    if (!copy) return;
-    repl_env_items[repl_nenv++] = (ReplEnvItem){copy, n, kind, detail};
+  if (repl_nenv == repl_cap_env) {
+    uint32_t ncap = repl_cap_env ? repl_cap_env * 2 : 128;
+    ReplEnvItem *ni = (ReplEnvItem *)realloc(repl_env_items, (size_t)ncap * sizeof *ni);
+    if (!ni) return 0;
+    repl_env_items = ni;
+    repl_cap_env = ncap;
   }
+  if (repl_env_ht_cap == 0 || (repl_nenv + 1) * 2 > repl_env_ht_cap) {
+    uint32_t hcap = repl_env_ht_cap ? repl_env_ht_cap * 2 : 256;
+    if (!repl_env_rehash(hcap)) return 0;
+  }
+  char *copy = repl_arena_strdup(s, n);
+  if (!copy) return 0;
+  uint32_t pos = repl_nenv++;
+  repl_env_items[pos] = (ReplEnvItem){copy, n, kind, detail};
+  uint32_t mask = repl_env_ht_cap - 1;
+  uint32_t idx = repl_fnv1a(copy, n) & mask;
+  while (repl_env_ht[idx]) idx = (idx + 1) & mask;
+  repl_env_ht[idx] = pos + 1;
+  return 1;
 }
 
 static int repl_env_known(const char *s, uint32_t n) {
-  for (uint32_t i = 0; i < repl_nenv; i++)
-    if (repl_env_items[i].name_len == n && memcmp(repl_env_items[i].name, s, n) == 0) return 1;
-  return 0;
-}
-
-static void repl_note_global(const char *s, uint32_t n) {
-  for (uint32_t i = 0; i < repl_nglobals; i++)
-    if (repl_global_lens[i] == n && memcmp(repl_globals[i], s, n) == 0) return;
-  if (repl_nglobals < REPL_MAX_GLOBALS) {
-    char *c = (char *)arena_alloc(&repl_arena, n ? n : 1);
-    if (!c) return;
-    memcpy(c, s, n);
-    repl_globals[repl_nglobals] = c;
-    repl_global_lens[repl_nglobals++] = n;
+  if (!repl_env_ht_cap) return 0;
+  uint32_t mask = repl_env_ht_cap - 1;
+  uint32_t idx = repl_fnv1a(s, n) & mask;
+  for (;;) {
+    uint32_t slot = repl_env_ht[idx];
+    if (!slot) return 0;
+    ReplEnvItem *e = &repl_env_items[slot - 1];
+    if (e->name_len == n && memcmp(e->name, s, n) == 0) return 1;
+    idx = (idx + 1) & mask;
   }
 }
 
+static int repl_global_rehash(uint32_t new_cap) {
+  uint32_t *ht = (uint32_t *)calloc(new_cap, sizeof *ht);
+  if (!ht) return 0;
+  uint32_t mask = new_cap - 1;
+  for (uint32_t i = 0; i < repl_nglobals; i++) {
+    uint32_t idx = repl_fnv1a(repl_globals[i], repl_global_lens[i]) & mask;
+    while (ht[idx]) idx = (idx + 1) & mask;
+    ht[idx] = i + 1;
+  }
+  free(repl_global_ht);
+  repl_global_ht = ht;
+  repl_global_ht_cap = new_cap;
+  return 1;
+}
+
+static int repl_note_global(const char *s, uint32_t n) {
+  if (repl_global_ht_cap > 0) {
+    uint32_t mask = repl_global_ht_cap - 1;
+    uint32_t idx = repl_fnv1a(s, n) & mask;
+    for (;;) {
+      uint32_t slot = repl_global_ht[idx];
+      if (!slot) break;
+      uint32_t gi = slot - 1;
+      if (repl_global_lens[gi] == n && memcmp(repl_globals[gi], s, n) == 0) return 1;
+      idx = (idx + 1) & mask;
+    }
+  }
+  if (repl_nglobals == repl_cap_globals) {
+    uint32_t ncap = repl_cap_globals ? repl_cap_globals * 2 : 128;
+    const char **ng = (const char **)realloc(repl_globals, (size_t)ncap * sizeof *ng);
+    uint32_t *nl = (uint32_t *)realloc(repl_global_lens, (size_t)ncap * sizeof *nl);
+    if (!ng || !nl) {
+      if (ng) repl_globals = ng;
+      if (nl) repl_global_lens = nl;
+      return 0;
+    }
+    repl_globals = ng;
+    repl_global_lens = nl;
+    repl_cap_globals = ncap;
+  }
+  if (repl_global_ht_cap == 0 || (repl_nglobals + 1) * 2 > repl_global_ht_cap) {
+    uint32_t hcap = repl_global_ht_cap ? repl_global_ht_cap * 2 : 256;
+    if (!repl_global_rehash(hcap)) return 0;
+  }
+  char *c = (char *)arena_alloc(&repl_arena, n ? n : 1);
+  if (!c) return 0;
+  if (n) memcpy(c, s, n);
+  uint32_t pos = repl_nglobals++;
+  repl_globals[pos] = c;
+  repl_global_lens[pos] = n;
+  uint32_t mask = repl_global_ht_cap - 1;
+  uint32_t idx = repl_fnv1a(c, n) & mask;
+  while (repl_global_ht[idx]) idx = (idx + 1) & mask;
+  repl_global_ht[idx] = pos + 1;
+  return 1;
+}
+
+static int repl_note_struct(AstNode *n) {
+  for (uint32_t i = 0; i < repl_nstructs; i++) {
+    AstNode *cur = repl_structs[i];
+    if (cur->data.defstruct.name_len == n->data.defstruct.name_len &&
+        memcmp(cur->data.defstruct.name, n->data.defstruct.name, cur->data.defstruct.name_len) == 0) {
+      repl_structs[i] = n;
+      return 1;
+    }
+  }
+  if (repl_nstructs == repl_cap_structs) {
+    uint32_t ncap = repl_cap_structs ? repl_cap_structs * 2 : 32;
+    AstNode **ns = (AstNode **)realloc(repl_structs, (size_t)ncap * sizeof *ns);
+    if (!ns) return 0;
+    repl_structs = ns;
+    repl_cap_structs = ncap;
+  }
+  repl_structs[repl_nstructs++] = n;
+  return 1;
+}
+
 /* What a line defined, for the lines after it: each top-level `def`/`mut`/`proc` name, its
- * structs (and fields), and its macros (#232). */
-static void repl_note(AstNode **nodes, uint32_t count) {
+ * structs (and fields), and its macros (#232, #260). Returns 1 on success, 0 on OOM. */
+static int repl_note(AstNode **nodes, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     AstNode *n = nodes[i];
     if (n->type == AST_DEFSTRUCT) {
-      if (repl_nstructs < REPL_MAX_STRUCTS) repl_structs[repl_nstructs++] = n;
-      repl_note_env(n->data.defstruct.name, n->data.defstruct.name_len, "struct", "struct");
+      if (!repl_note_struct(n)) return 0;
+      if (!repl_note_env(n->data.defstruct.name, n->data.defstruct.name_len, "struct", "struct"))
+        return 0;
       for (uint32_t f = 0; f < n->data.defstruct.field_count; f++) {
         char det[128];
         uint32_t pos = 0;
@@ -225,13 +365,15 @@ static void repl_note(AstNode **nodes, uint32_t count) {
         }
         det[pos] = 0;
         char *dcopy = repl_arena_strdup(det, pos);
-        repl_note_env(n->data.defstruct.field_names[f], n->data.defstruct.field_name_lens[f],
-                      "field", dcopy ? dcopy : "field");
+        if (!repl_note_env(n->data.defstruct.field_names[f], n->data.defstruct.field_name_lens[f],
+                           "field", dcopy ? dcopy : "field"))
+          return 0;
       }
       continue;
     }
     if (n->type == AST_DEFMACRO) {
-      repl_note_env(n->data.defmacro.name, n->data.defmacro.name_len, "macro", "macro");
+      if (!repl_note_env(n->data.defmacro.name, n->data.defmacro.name_len, "macro", "macro"))
+        return 0;
       continue;
     }
     if (n->type != AST_COMMAND) continue;
@@ -239,23 +381,26 @@ static void repl_note(AstNode **nodes, uint32_t count) {
     AstNode **a = n->data.command.args;
     uint32_t ac = n->data.command.arg_count;
     if (hid == HEAD_PROC && ac >= 1 && a[0]->type == AST_LIT_STRING) {
-      repl_note_global(a[0]->data.lit_string.value, a[0]->data.lit_string.length);
-      repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "proc");
+      if (!repl_note_global(a[0]->data.lit_string.value, a[0]->data.lit_string.length)) return 0;
+      if (!repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "proc"))
+        return 0;
     } else if ((hid == HEAD_DEF || hid == HEAD_MUT) && ac >= 2) {
       /* a leading type annotation (`def i64 x V`) puts the name second */
       int typed = (ac >= 3 && a[0]->type == AST_LIT_STRING && a[1]->type == AST_LIT_STRING);
       AstNode *nm = typed ? a[1] : a[0];
       if (nm->type == AST_LIT_STRING) {
-        repl_note_global(nm->data.lit_string.value, nm->data.lit_string.length);
+        if (!repl_note_global(nm->data.lit_string.value, nm->data.lit_string.length)) return 0;
         const char *det = (hid == HEAD_MUT) ? "mut" : "def";
         if (typed) {
           char *tc = repl_arena_strdup(a[0]->data.lit_string.value, a[0]->data.lit_string.length);
           if (tc) det = tc;
         }
-        repl_note_env(nm->data.lit_string.value, nm->data.lit_string.length, "var", det);
+        if (!repl_note_env(nm->data.lit_string.value, nm->data.lit_string.length, "var", det))
+          return 0;
       }
     }
   }
+  return 1;
 }
 
 /* Writes newline-separated `name\tkind\tdetail` lines for every REPL-defined symbol (#232). */
@@ -539,7 +684,10 @@ static long repl_compile(long arg) {
   if (merr) { ln->why = merr; return 0; }
   typer_infer(parse.nodes, parse.count, NULL, NULL, 0, NULL, 0);
 
-  TemenReplEnv env = {repl_globals, repl_global_lens, repl_nglobals, repl_structs, repl_nstructs};
+  TemenReplEnv env = {
+      repl_globals, repl_global_lens, repl_nglobals, repl_structs, repl_nstructs,
+      repl_global_ht, repl_global_ht_cap ? repl_global_ht_cap - 1 : 0,
+  };
   IrModule *m = temen_codegen_repl(parse.nodes, parse.count, &env, ln->err, sizeof ln->err);
   if (!m) { ln->why = ln->err[0] ? ln->err : "repl-eval: the line does not compile"; return 0; }
   irb_set_memory(m, (uint8_t)l);
@@ -550,21 +698,38 @@ static long repl_compile(long arg) {
   if (!bytes) { ln->why = "repl-eval: the unit does not encode"; return 0; }
 
   /* A unit that names its own functions takes a slot for each as it compiles, and its install takes
-   * one more: on a full table, free the units nothing reaches any more, and try again (#215). */
+   * one more: on a full table or code quota, free unreachable units, compact dead JIT code, and
+   * retry (#215, #260). */
   long code = __vm_jit_compile_linked(bytes, (long)len, repl_symtab, (long)repl_symtab_len);
-  if (code < 0 && repl_reclaim())
-    code = __vm_jit_compile_linked(bytes, (long)len, repl_symtab, (long)repl_symtab_len);
+  if (code < 0) {
+    int freed = repl_reclaim();
+    long compacted = (freed > 0 || repl_uninstalled_since_compact > 0) ? __vm_jit_compact() : 0;
+    if (compacted > 0) repl_uninstalled_since_compact = 0;
+    if (freed > 0 || compacted > 0)
+      code = __vm_jit_compile_linked(bytes, (long)len, repl_symtab, (long)repl_symtab_len);
+  }
   free(bytes);
   if (code < 0) { ln->why = "repl-eval: the Jit capability refused the unit"; return 0; }
   ln->slot = __vm_jit_install(code);
-  if (ln->slot < 0 && repl_reclaim()) ln->slot = __vm_jit_install(code);
+  if (ln->slot < 0) {
+    int freed = repl_reclaim();
+    long compacted = (freed > 0 || repl_uninstalled_since_compact > 0) ? __vm_jit_compact() : 0;
+    if (compacted > 0) repl_uninstalled_since_compact = 0;
+    if (freed > 0 || compacted > 0) ln->slot = __vm_jit_install(code);
+  }
   /* The installed unit lives on in its slot. Its handle is a capability, which the line never
    * needs again, and the table holds 256 (temen §22): kept, they would end a session at about
    * that many lines. */
   (void)__vm_jit_release(code);
   if (ln->slot < 0) { ln->why = "repl-eval: no slot to install the unit in"; return 0; }
+  if (!repl_note(parse.nodes, parse.count)) {
+    (void)__vm_jit_uninstall(ln->slot);
+    repl_uninstalled_since_compact++;
+    ln->slot = 0;
+    ln->why = "repl-eval: out of memory recording definitions";
+    return 0;
+  }
   if (!ln->leaf) ln->unit = repl_unit_new(ln->slot);
-  repl_note(parse.nodes, parse.count);
   return 0;
 }
 
@@ -604,8 +769,15 @@ JaclVal jacl_repl_eval_impl(JaclVal src) {
   JaclVal v = (JaclVal)line(ln.unit);
   /* A leaf line has returned, and nothing it made refers to its code: its slot goes back to the
    * table, so a session runs as many such lines as it likes. Another line's unit keeps its slots
-   * until nothing reaches it (repl_reclaim). */
+   * until nothing reaches it (repl_reclaim). Once enough uninstalled units accumulate, recompact
+   * dead JIT code at this quiescent point between lines (#260). */
   if (ln.unit) (void)__vm_atomic_add32(&repl_units[ln.unit - 1].running, -1);
-  if (ln.leaf) (void)__vm_jit_uninstall(ln.slot);
+  if (ln.leaf) {
+    (void)__vm_jit_uninstall(ln.slot);
+    repl_uninstalled_since_compact++;
+  }
+  if (repl_uninstalled_since_compact >= REPL_COMPACT_WATERMARK) {
+    if (__vm_jit_compact() > 0) repl_uninstalled_since_compact = 0;
+  }
   return v;
 }

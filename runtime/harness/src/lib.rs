@@ -373,6 +373,7 @@ pub fn program_uses_unir(program: &temen_ir::Module) -> bool {
         "jacl_args",
         "jacl_collect",
         "jacl_unir_",
+        "jacl_tui_",
         "jacl_exec",
         "jacl_stage_",
         "jacl_embed_",
