@@ -567,3 +567,140 @@ fn the_shell_completes_from_env_and_bins_and_shows_block_overlays() {
     );
 }
 
+#[test]
+fn repl_eval_scales_past_1024_globals_and_32_structs() {
+    // jacl_impl#260 acceptance 1: 10,000 lines defining 5,000 globals and 100 structs, and every
+    // later line sees them all (no silent drop past old fixed limits).
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/services/repl_scale.jacl"
+    );
+    let (image, _) =
+        jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("the image");
+    let inst = temen_run::instantiate(image).expect("instantiate");
+    let run = inst
+        .run(temen_run::Backend::Jit, &temen_run::RunConfig::default())
+        .expect("run");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "4900\n8523\n2121\n",
+        "{:?}",
+        run.outcome
+    );
+}
+
+#[test]
+fn repl_eval_reclaims_jit_code_across_100000_lines() {
+    // jacl_impl#260 acceptance 2: 100,000 one-line commands that leave nothing behind keep JIT
+    // code within a fixed bound (`max_units = 256`, `max_bytes = 4 MiB`), succeeding only because
+    // guest-driven `__vm_jit_compact` reclaims dead units between lines.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/services/repl_compact.jacl"
+    );
+    let (image, _) =
+        jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("the image");
+    let image_arc = std::sync::Arc::new(image.clone());
+    let caps = [(
+        "jit",
+        temen_run::HostCap::jit(image_arc, 10, 256, 4 * 1024 * 1024),
+    )];
+    let inst = temen_run::instantiate(image).expect("instantiate");
+    let run = inst
+        .run_with_caps(
+            temen_run::Backend::Jit,
+            &temen_run::RunConfig::default(),
+            &caps,
+        )
+        .expect("run");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "100000\n",
+        "{:?}",
+        run.outcome
+    );
+}
+
+const TUI_WIDGETS_JACL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/services/tui_widgets.jacl"
+);
+
+/// Scripted terminal for jacl_impl#233: runs `tui_widgets.jacl` as a full-screen job in the
+/// session's grid block, navigates list -> table -> input -> button with Tab and typing, and
+/// confirms the rendered frame becomes the job's transcript block.
+const TUI_WIDGETS_SCRIPT: &[(&str, &str, usize)] = &[
+    (
+        "full-screen \"bin.tui_widgets\" \"\" 10000000000 1073741824; print [concat \"tui \" \"done\"]\r",
+        "$ ",
+        1,
+    ),
+    // Wait for list + table + button to render, then Down in list, Tab to table, Tab to input,
+    // type "hi", then wait for "hi" to appear and press Tab + Enter to activate [Send].
+    ("\x1b[B\t\thi", "TUI Demo", 1),
+    ("\t\r", "hi", 1),
+    ("quit\r", "tui done", 1),
+];
+
+#[test]
+fn a_tui_program_draws_list_table_and_input_in_a_grid_block() {
+    // jacl_impl#233 acceptance 1: a JACL program draws a list, a table, an input, and a button in
+    // a session's grid block on all available TEMEN engines (Bytecode and Jit).
+    let (image, _) = jacl_runtime_harness::child_image(Path::new(TUI_WIDGETS_JACL))
+        .unwrap_or_else(|e| panic!("tui_widgets.jacl: {e}"));
+    shell_sessions(
+        vec![("tui_widgets", image)],
+        TUI_WIDGETS_SCRIPT,
+        |backend, out| {
+            for want in ["TUI Demo", "alpha", "Name", "alice", "hi", "[Send]", "tui done"] {
+                assert!(
+                    out.contains(want),
+                    "{backend:?}: missing {want:?} in TUI output: {out:?}"
+                );
+            }
+            // Its last frame becomes the job's grid block in the transcript (shown >= 2 times).
+            let shown = out.matches("TUI Demo").count();
+            assert!(
+                shown >= 2,
+                "{backend:?}: TUI frame shown {shown} times (expected live + block): {out:?}"
+            );
+        },
+    );
+}
+
+#[test]
+fn a_runtime_built_without_unir_has_no_tui_builtins() {
+    // jacl_impl#233 acceptance 2: the TUI builtins belong to JACL's unir layer; the core runtime
+    // built without `-DJACL_UNIR` exports none of them and refuses linking a TUI program.
+    let core = jacl_runtime_harness::translate_runtime_core();
+    let leaked: Vec<&str> = core
+        .exports
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| name.starts_with("jacl_tui_"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "non-unir runtime must not export TUI builtins: {leaked:?}"
+    );
+    let prog =
+        jacl_runtime_harness::emit_program(Path::new(TUI_WIDGETS_JACL)).expect("emit tui_widgets");
+    let link_res = temen_ir::link(&[
+        temen_ir::LinkUnit {
+            module: prog,
+            exports: Vec::new(),
+            data_exports: Vec::new(),
+        },
+        temen_ir::LinkUnit {
+            module: core.module,
+            exports: core.exports,
+            data_exports: Vec::new(),
+        },
+    ]);
+    assert!(
+        link_res.is_err(),
+        "linking a TUI program against the non-unir runtime must fail"
+    );
+}
+
+

@@ -273,6 +273,7 @@ JaclVal jacl_chan_close(JaclVal ch) {
 #include "value.c"
 #include "service_unir.c"
 #include "job_unir.c"
+#include "tui_unir.c"
 #include "transcript_unir.c"
 #include "pipe_unir.c"
 #else

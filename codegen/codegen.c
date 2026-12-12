@@ -204,8 +204,8 @@ typedef struct {
     int nf;
     uint32_t tidx;   /* the typer's index for it, which its declaration carries; UINT32_MAX for
                       * one an earlier REPL line declared (this line's typer never saw it) */
-  } sdefs[32];
-  int nsdefs;
+  } *sdefs;
+  int nsdefs, cap_sdefs;
 
   /* extern (FFI) declarations: name -> C-ABI signature. Each param and the result cross in their
    * declared C width (an `ExternKind`); a pointer param ([Ptr T]/[Buf N T]) decays to a raw i64
@@ -220,10 +220,11 @@ typedef struct {
 
   /* module globals — names bound at top level, visible from any proc/closure via the
    * runtime global map (jacl_global_get/set). Populated by a pre-scan of the top-level forms. */
-  const char *globals[CG_MAX_GLOBALS]; uint32_t globalslen[CG_MAX_GLOBALS]; int nglobals;
+  const char **globals; uint32_t *globalslen; int nglobals, cap_globals;
   /* A top-level `mut` that some proc reads or sets (jacl #168): it lives in the global map only —
    * no top-level local or cell — so top-level code, its closures and every proc see one value. */
-  uint8_t global_shared[CG_MAX_GLOBALS];
+  uint8_t *global_shared;
+  const TemenReplEnv *repl_env;   /* earlier REPL lines' globals & structs (#260) */
   int at_top_level;   /* compiling the top-level forms → def/mut also mirror into the global map */
   int wants_trace;    /* program uses `[stack-trace]` → emit call-stack instrumentation */
   const char *cur_proc; uint32_t cur_proc_len;  /* name of the proc being compiled (for traces) */
@@ -240,23 +241,74 @@ typedef struct {
 } Cx;
 typedef struct SDef SDef;
 
+static void cx_fail(Cx *cx, const char *msg); /* fwd */
+
+static uint32_t cg_fnv1a(const char *s, uint32_t l) {
+  uint32_t h = 2166136261u;
+  for (uint32_t i = 0; i < l; i++) { h ^= (uint8_t)s[i]; h *= 16777619u; }
+  return h;
+}
+
+static int repl_env_has_global(const TemenReplEnv *env, const char *s, uint32_t l) {
+  if (!env || env->nglobals == 0) return 0;
+  if (env->global_ht && env->global_ht_mask) {
+    uint32_t idx = cg_fnv1a(s, l) & env->global_ht_mask;
+    for (;;) {
+      uint32_t slot = env->global_ht[idx];
+      if (!slot) return 0;
+      uint32_t gi = slot - 1;
+      if (env->global_lens[gi] == l && memcmp(env->globals[gi], s, l) == 0) return 1;
+      idx = (idx + 1) & env->global_ht_mask;
+    }
+  }
+  for (uint32_t i = 0; i < env->nglobals; i++)
+    if (env->global_lens[i] == l && memcmp(env->globals[i], s, l) == 0) return 1;
+  return 0;
+}
+
 static int is_global_name(Cx *cx, const char *s, uint32_t l) {
   for (int i = 0; i < cx->nglobals; i++)
     if (cx->globalslen[i] == l && memcmp(cx->globals[i], s, l) == 0) return 1;
-  return 0;
+  return repl_env_has_global(cx->repl_env, s, l);
 }
 static void global_add(Cx *cx, const char *s, uint32_t l) {
-  if (is_global_name(cx, s, l) || cx->nglobals >= CG_MAX_GLOBALS) return;
+  if (is_global_name(cx, s, l)) return;
+  if (cx->nglobals == cx->cap_globals) {
+    int cap = cx->cap_globals ? cx->cap_globals * 2 : 32;
+    const char **g = realloc(cx->globals, (size_t)cap * sizeof *g);
+    uint32_t *gl = realloc(cx->globalslen, (size_t)cap * sizeof *gl);
+    uint8_t *gs = realloc(cx->global_shared, (size_t)cap * sizeof *gs);
+    if (!g || !gl || !gs) {
+      if (g) cx->globals = g;
+      if (gl) cx->globalslen = gl;
+      if (gs) cx->global_shared = gs;
+      cx_fail(cx, "out of memory");
+      return;
+    }
+    cx->globals = g; cx->globalslen = gl; cx->global_shared = gs;
+    cx->cap_globals = cap;
+  }
   cx->globals[cx->nglobals] = s; cx->globalslen[cx->nglobals] = l; cx->global_shared[cx->nglobals] = 0;
   cx->nglobals++;
 }
 static int is_shared_global(Cx *cx, const char *s, uint32_t l) {
+  if (cx->repl) return is_global_name(cx, s, l);
   for (int i = 0; i < cx->nglobals; i++)
     if (cx->globalslen[i] == l && memcmp(cx->globals[i], s, l) == 0) return cx->global_shared[i];
   return 0;
 }
 
-static void cx_fail(Cx *cx, const char *msg); /* fwd */
+static void cx_free(Cx *cx) {
+  free(cx->locals);
+  free(cx->marks);
+  free(cx->procs);
+  free(cx->pending);
+  free(cx->sdefs);
+  free(cx->globals);
+  free(cx->globalslen);
+  free(cx->global_shared);
+}
+
 typedef struct EDef EDef;
 
 static EDef *edef_lookup(Cx *cx, const char *name, uint32_t len) {
@@ -265,14 +317,14 @@ static EDef *edef_lookup(Cx *cx, const char *name, uint32_t len) {
   return NULL;
 }
 
-static SDef *sdef_lookup(Cx *cx, const char *name, uint32_t len) {
-  for (int i = 0; i < cx->nsdefs; i++)
-    if (cx->sdefs[i].len == len && memcmp(cx->sdefs[i].name, name, len) == 0) return &cx->sdefs[i];
-  return NULL;
-}
-static void sdef_register(Cx *cx, AstNode *node, uint32_t tidx) {
-  if (sdef_lookup(cx, node->data.defstruct.name, node->data.defstruct.name_len)) return;
-  if (cx->nsdefs >= 32) { cx_fail(cx, "too many struct declarations"); return; }
+static SDef *sdef_push(Cx *cx, AstNode *node, uint32_t tidx) {
+  if (cx->nsdefs == cx->cap_sdefs) {
+    int cap = cx->cap_sdefs ? cx->cap_sdefs * 2 : 32;
+    SDef *p = realloc(cx->sdefs, (size_t)cap * sizeof *p);
+    if (!p) { cx_fail(cx, "out of memory"); return NULL; }
+    cx->sdefs = p;
+    cx->cap_sdefs = cap;
+  }
   SDef *sd = &cx->sdefs[cx->nsdefs++];
   sd->name = node->data.defstruct.name;
   sd->len = node->data.defstruct.name_len;
@@ -285,6 +337,26 @@ static void sdef_register(Cx *cx, AstNode *node, uint32_t tidx) {
     sd->ftl[sd->nf] = node->data.defstruct.field_type_lens ? node->data.defstruct.field_type_lens[k] : 0;
     sd->nf++;
   }
+  return sd;
+}
+static SDef *sdef_lookup(Cx *cx, const char *name, uint32_t len) {
+  for (int i = 0; i < cx->nsdefs; i++)
+    if (cx->sdefs[i].len == len && memcmp(cx->sdefs[i].name, name, len) == 0) return &cx->sdefs[i];
+  if (cx->repl_env) {
+    for (uint32_t i = cx->repl_env->nstructs; i > 0; i--) {
+      AstNode *n = cx->repl_env->structs[i - 1];
+      if (n->data.defstruct.name_len == len && memcmp(n->data.defstruct.name, name, len) == 0)
+        return sdef_push(cx, n, UINT32_MAX);
+    }
+  }
+  return NULL;
+}
+static void sdef_register(Cx *cx, AstNode *node, uint32_t tidx) {
+  for (int i = 0; i < cx->nsdefs; i++)
+    if (cx->sdefs[i].len == node->data.defstruct.name_len &&
+        memcmp(cx->sdefs[i].name, node->data.defstruct.name, node->data.defstruct.name_len) == 0)
+      return;
+  (void)sdef_push(cx, node, tidx);
 }
 
 static void cx_fail(Cx *cx, const char *msg) {
@@ -5899,6 +5971,21 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_EMBED_REQ,  "jacl_embed_req",  0},
       {HEAD_EMBED_REPLY,"jacl_embed_reply",1},
       {HEAD_HOST_CALL,  "jacl_host_call",  2},
+      {HEAD_TUI_NEW,    "jacl_tui_new",    0},
+      {HEAD_TUI_FREE,   "jacl_tui_free",   1},
+      {HEAD_TUI_EVENT,  "jacl_tui_event",  2},
+      {HEAD_TUI_PENDING,"jacl_tui_pending",1},
+      {HEAD_TUI_BEGIN,  "jacl_tui_begin",  1},
+      {HEAD_TUI_SPLIT,  "jacl_tui_split",  3},
+      {HEAD_TUI_PUT,    "jacl_tui_put",    4},
+      {HEAD_TUI_FILL,   "jacl_tui_fill",   3},
+      {HEAD_TUI_TEXT,   "jacl_tui_text",   4},
+      {HEAD_TUI_LIST,   "jacl_tui_list",   5},
+      {HEAD_TUI_TABLE,  "jacl_tui_table",  7},
+      {HEAD_TUI_INPUT,  "jacl_tui_input",  5},
+      {HEAD_TUI_BUTTON, "jacl_tui_button", 4},
+      {HEAD_TUI_KEY,    "jacl_tui_key",    1},
+      {HEAD_TUI_PRESENT,"jacl_tui_present",2},
     };
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&
@@ -6011,7 +6098,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
         cx_fail(cx, msg);
         return 0;
       }
-      IrVal a[1 + 4];
+      IrVal a[1 + 8];
       int bpm = pin_mark(cx);
       for (uint32_t i = 0; i < BI[bi].arity; i++) {
         AstNode *an = node->data.command.args[i];
@@ -6978,10 +7065,7 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
   if (!cx.failed) compile_pending_closures(&cx); /* closure bodies (incl. nested) */
 
   int failed = cx.failed;
-  free(cx.locals);
-  free(cx.marks);
-  free(cx.procs);
-  free(cx.pending);
+  cx_free(&cx);
   if (failed) { irb_module_free(m); return NULL; }
   irb_instrument_roots(m);
   return m;
@@ -6997,6 +7081,7 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
   Cx cx;
   memset(&cx, 0, sizeof cx);
   cx.repl = 1;
+  cx.repl_env = env;
   cx.data_free = 1;   /* a unit carries no data segment (temen §22) */
   cx.err = err; cx.errcap = errcap;
 
@@ -7011,11 +7096,9 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
    * unit names one of them (a slot each, temen §22 unit-own funcrefs); in a leaf it does nothing. */
   IrFunc *reg = irb_func_new(m, i64_2, 2, r1, 1);
 
-  for (uint32_t i = 0; i < env->nstructs; i++) sdef_register(&cx, env->structs[i], UINT32_MAX);
   for (uint32_t i = 0; i < count; i++)
     if (nodes[i]->type == AST_DEFSTRUCT) sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
   register_externs(&cx, nodes, count);
-  for (uint32_t i = 0; i < env->nglobals; i++) global_add(&cx, env->globals[i], env->global_lens[i]);
   scan_top_globals(&cx, nodes, count);
   for (int i = 0; i < cx.nglobals; i++) cx.global_shared[i] = 1;
   for (uint32_t i = 0; i < count && !cx.wants_trace; i++)
@@ -7073,10 +7156,7 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
   }
 
   int failed = cx.failed;
-  free(cx.locals);
-  free(cx.marks);
-  free(cx.procs);
-  free(cx.pending);
+  cx_free(&cx);
   if (failed) { irb_module_free(m); return NULL; }
   irb_instrument_roots(m);
   return m;
@@ -7123,10 +7203,7 @@ IrModule *temen_codegen_macro_body(const char **names, const uint32_t *lens, uin
   if (!cx.failed) compile_pending_closures(&cx);   /* if the body defines closures */
 
   int failed = cx.failed;
-  free(cx.locals);
-  free(cx.marks);
-  free(cx.procs);
-  free(cx.pending);
+  cx_free(&cx);
   if (failed) { irb_module_free(m); return NULL; }
   irb_instrument_roots(m);
   return m;
@@ -7245,10 +7322,7 @@ IrModule *temen_codegen_staged_macro(const char **names, const uint32_t *lens, u
   if (!cx.failed) compile_pending_closures(&cx);
 
   int failed = cx.failed;
-  free(cx.locals);
-  free(cx.marks);
-  free(cx.procs);
-  free(cx.pending);
+  cx_free(&cx);
   if (failed) { irb_module_free(m); return NULL; }
   irb_instrument_roots(m);
   return m;

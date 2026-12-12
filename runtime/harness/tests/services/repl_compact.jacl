@@ -1,0 +1,9 @@
+## jacl_impl#260 acceptance 2: 100,000 one-line commands that leave nothing behind;
+## JIT code stays within a fixed bound via guest-driven compaction (`__vm_jit_compact`).
+mut ok 0
+for [range 0 100000] i {
+  def v [repl-eval "+ 1 2"]
+  assert [== $v 3]
+  set ok [+ $ok 1]
+}
+print $ok

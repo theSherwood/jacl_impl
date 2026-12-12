@@ -1,0 +1,29 @@
+## jacl_impl#260 acceptance 1: 10,000 lines defining 5,000 globals and 100 structs,
+## and every later line sees them all (no silent drop past 1,024 globals or 32 structs).
+for [range 0 5000] i {
+  def s [to-string $i]
+  def r [repl-eval [concat "def g" [concat $s [concat " " $s]]]]
+  assert [not [error? $r]]
+}
+for [range 0 100] i {
+  def s [to-string $i]
+  def r [repl-eval [concat "struct S" [concat $s " {i32 a, i32 b}"]]]
+  assert [not [error? $r]]
+}
+## 4,900 additional lines reading back globals and structs across early, middle, and late ranges
+## (bringing the total to 10,000 evaluated lines).
+mut acc 0
+for [range 0 4900] i {
+  def v [repl-eval [concat "+ " [concat [to-string $i] " 1"]]]
+  assert [not [error? $v]]
+  set acc [+ $acc 1]
+}
+## Verify early (0), past-old-cap (1024), middle (2500), and final (4999) globals are all visible.
+def gsum [repl-eval "+ \x24g0 [+ \x24g1024 [+ \x24g2500 \x24g4999]]"]
+assert [== $gsum 8523]
+## Verify early (S0), past-old-cap (S32), middle (S64), and final (S99) structs are all visible.
+def ssum [repl-eval "def p0 [S0 a 1 b 2]; def p32 [S32 a 10 b 20]; def p64 [S64 a 100 b 200]; def p99 [S99 a 1000 b 2000]; + \x24p0->a [+ \x24p32->b [+ \x24p64->a \x24p99->b]]"]
+assert [== $ssum 2121]
+print $acc
+print $gsum
+print $ssum

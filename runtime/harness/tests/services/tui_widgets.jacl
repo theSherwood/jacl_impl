@@ -1,0 +1,114 @@
+##
+## tui_widgets — jacl_impl#233 acceptance program: runs as a full-screen job in a session's grid
+## block and draws a list, a table, an input, and a button using typed JACL structs mirroring
+## unir.h's C layouts (`Part`, `Cell`, `Style`, `ListState`, `InputState`) plus a typed `[Buf 64 u8]`
+## buffer. Exits when `q` (unhandled key) or the Send button is pressed.
+##
+
+struct Part {i32 kind, i32 n, i32 d}
+struct Cell {i32 c, i32 fg, i32 bg, i32 style}
+struct Style {i32 style, i32 fg, i32 bg}
+struct ListState {i32 selected}
+struct InputState {i32 len}
+
+proc main {} {
+  def r [region "region" "n"]
+  if [error? $r] { return $r }
+  def t [tui-new]
+  if [error? $t] { return $t }
+
+  def [Buf 32 u32] ev
+  ## Wait for the initial UNIR_EVENT_SIZE (kind 1).
+  mut k [region-next $r $ev]
+  while [!= $k 1] {
+    if [error? $k] { return $k }
+    if [== $k $nil] { job-wait 10000000000 }
+    set k [region-next $r $ev]
+  }
+  def e0 [tui-event $t $ev]
+  if [error? $e0] { return $e0 }
+
+  def items [vec "alpha" "beta" "gamma"]
+  def headers [vec "Name" "Role"]
+  def col_widths [vec [Part kind 0 n 12 d 0] [Part kind 2 n 8 d 0]]
+  def tbl_rows [vec [vec "alice" "admin"] [vec "bob" "user"]]
+  def lstate [ListState selected 0]
+  def tstate [ListState selected 0]
+  def [Buf 64 u8] ibuf
+  def istate [InputState len 0]
+  def hdr_style [Style style 1 fg 0 bg 0]
+  def star_cell [Cell c 42 fg 0 bg 0 style 1]
+  def layout [vec [Part kind 0 n 1 d 0] [Part kind 0 n 3 d 0] [Part kind 0 n 4 d 0] [Part kind 0 n 1 d 0] [Part kind 0 n 1 d 0]]
+
+  mut done $false
+  mut need_draw $true
+  while [not $done] {
+    if $need_draw {
+      def area [tui-begin $t]
+      if [error? $area] { return $area }
+      def rects [tui-split $area $false $layout]
+      if [error? $rects] { return $rects }
+      if [!= [length $rects] 5] { return [error "rects len != 5"] }
+
+      def r0 [index $rects 0]
+      def r1 [index $rects 1]
+      def r2 [index $rects 2]
+      def r3 [index $rects 3]
+      def r4 [index $rects 4]
+
+      def rows_w [tui-text $t $r0 "TUI Demo" $hdr_style]
+      if [error? $rows_w] { return $rows_w }
+      if [!= $rows_w 1] { return [error "rows_w != 1"] }
+      def put_r [tui-put $t 0 10 $star_cell]
+      if [error? $put_r] { return $put_r }
+
+      def _lc [tui-list $t "items" $r1 $items $lstate]
+      if [error? $_lc] { return $_lc }
+      def _tc [tui-table $t "tbl" $r2 $headers $col_widths $tbl_rows $tstate]
+      if [error? $_tc] { return $_tc }
+      def _ic [tui-input $t "prompt" $r3 $ibuf $istate]
+      if [error? $_ic] { return $_ic }
+      def btn_r [tui-button $t "send" $r4 "Send"]
+      if [error? $btn_r] { return $btn_r }
+      if $btn_r { set done $true }
+
+      mut key [tui-key $t]
+      while [!= $key $nil] {
+        if [error? $key] { return $key }
+        if [== $key->key 113] { set done $true }
+        set key [tui-key $t]
+      }
+
+      def pr [tui-present $t $r]
+      if [error? $pr] { return $pr }
+      set need_draw [tui-pending $t]
+    }
+    if [not $done] {
+      if [not $need_draw] {
+        set k [region-next $r $ev]
+        while [== $k $nil] {
+          job-wait 10000000000
+          set k [region-next $r $ev]
+        }
+        if [error? $k] { return $k }
+        def e1 [tui-event $t $ev]
+        if [error? $e1] { return $e1 }
+        set k [region-next $r $ev]
+        while [!= $k $nil] {
+          if [error? $k] { return $k }
+          def e2 [tui-event $t $ev]
+          if [error? $e2] { return $e2 }
+          set k [region-next $r $ev]
+        }
+        set need_draw $true
+      }
+    }
+  }
+
+  def fr [tui-free $t]
+  if [error? $fr] { return $fr }
+  region-close $r
+  0
+}
+
+main
