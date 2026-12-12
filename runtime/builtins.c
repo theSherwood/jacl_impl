@@ -534,7 +534,7 @@ JaclVal jacl_typeof(JaclVal v) {
 }
 JaclVal jacl_len(JaclVal v) {
   if (jaclrt_is_error(v)) return v;
-  if (jaclrt_is_string(v)) return jaclrt_i32((int32_t)jacl_str_len(v));
+  if (jaclrt_is_string(v)) return jaclrt_i32((int32_t)jacl_str_grapheme_len(v));
   uint32_t t = jaclrt_type_index(v);
   if (t == 0x06 || t == 0x1B) return jaclrt_i32((int32_t)jacl_vec_count(v));  /* VECTOR / typed vec */
   if (t == 0x07) return jaclrt_i32((int32_t)jacl_map_count(v));   /* MAP    */
