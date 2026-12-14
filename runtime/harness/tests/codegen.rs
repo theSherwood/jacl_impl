@@ -80,13 +80,37 @@ fn i32_val(x: i32) -> i64 {
     ((0x02u64 << 56) | (x as u32 as u64)) as i64
 }
 
+/// Shared JIT code cache for `codegen.rs` tests so Cranelift does not recompile identical modules
+/// across cases within a process.
+fn shared_jit_code() -> temen_run::JitCodeCache {
+    static CACHE: OnceLock<temen_run::JitCodeCache> = OnceLock::new();
+    CACHE.get_or_init(temen_run::JitCodeCache::default).clone()
+}
+
+/// Default backend for bulk language/stdlib codegen cases (#319): runs on the Cranelift JIT alone
+/// (since `temen` owns engine-to-engine equivalence, matching `unir` decision #592.1) unless
+/// `JACL_DIFF_ALL=1` is set to force bytecode + JIT differential execution on every case.
+/// Concurrency/MT cases (`run_case_with`) and `codegen_differential_smoke` always run both engines.
+fn default_codegen_backend() -> Option<temen_run::Backend> {
+    if std::env::var("JACL_DIFF_ALL").as_deref() == Ok("1") {
+        None
+    } else {
+        Some(temen_run::Backend::Jit)
+    }
+}
+
 /// Compile `case`, link it against the runtime, wrap it with temen's powerbox entry
-/// (`synth_manifest_start`), instantiate, and run the powerbox entry on interp + JIT
-/// (`run_diff` enforces they agree). Returns the program's returned JaclVal and captured
-/// stdout. This is the uniform powerbox entry: every program runs through the reactor, so a
-/// `[print …]` program's host I/O works the same way a pure-compute one returns a value.
+/// (`synth_manifest_start`), instantiate, and run the powerbox entry on [`default_codegen_backend`].
+/// Returns the program's returned JaclVal and captured stdout. This is the uniform powerbox entry:
+/// every program runs through the reactor, so a `[print …]` program's host I/O works the same way
+/// a pure-compute one returns a value.
 fn run_case_full(case: &str) -> (i64, Vec<u8>) {
-    run_case_with(case, &temen_run::RunConfig::default(), None).unwrap_or_else(|e| panic!("run {case}: {e}"))
+    let cfg = temen_run::RunConfig {
+        jit_code: Some(shared_jit_code()),
+        ..temen_run::RunConfig::default()
+    };
+    run_case_with(case, &cfg, default_codegen_backend())
+        .unwrap_or_else(|e| panic!("run {case}: {e}"))
 }
 
 /// [`run_case_full`] under an explicit [`temen_run::RunConfig`] (environment, limits), with the
@@ -167,6 +191,25 @@ fn run_program_on(
 fn run_case(case: &str, want: i64) {
     let (iv, _) = run_case_full(case);
     assert_eq!(iv, want, "{case}");
+}
+
+#[test]
+fn codegen_differential_smoke_bytecode_matches_jit() {
+    // Focused differential pin across core codegen features (arithmetic, mutable state,
+    // destructuring) even when bulk codegen cases default to JIT-only (#319).
+    let cfg = temen_run::RunConfig {
+        jit_code: Some(shared_jit_code()),
+        ..temen_run::RunConfig::default()
+    };
+    for (case, want) in [
+        ("add", i32_val(3)),
+        ("mutate", i32_val(42)),
+        ("destr_vec", i32_val(6)),
+    ] {
+        let (iv, _) = run_case_with(case, &cfg, None)
+            .unwrap_or_else(|e| panic!("diff {case}: {e}"));
+        assert_eq!(iv, want, "diff {case}");
+    }
 }
 
 #[test]

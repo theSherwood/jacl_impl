@@ -56,8 +56,12 @@ jobs:
         run: bash codegen/tests/sanitize_corpus.sh
 
   harness:
-    name: Runtime harness (differential interp vs JIT)
+    name: Runtime harness · shard ${{ matrix.part }}/4
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -75,28 +79,29 @@ jobs:
             vendor/temen
             vendor/temen/crates/temen-llvm
 
-      - name: Install clang/LLVM 18 (temen-llvm translates the runtime bitcode)
+      - name: Install clang/LLVM 18 and mold (temen-llvm translates the runtime bitcode)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18-dev libclang-18-dev
+          sudo apt-get install -y clang-18 llvm-18-dev libclang-18-dev mold
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
 
-      # This job exists because of jacl #141. The `test` job above runs `./build.sh`, which is
-      # the *reference VM*'s unit suite; the Rust harness — which owns the differential
-      # interp-vs-JIT check AGENTS.md names as the way the backend is verified — ran in no job
-      # at all. Three `mt.rs` tests had been failing with `MemoryFault` on **both** backends,
-      # and nothing said so, because nothing ran them. The same shape as #134: coverage that
-      # exists but runs somewhere nobody looks.
-      #
-      # The outer `timeout` matters here in a way it does not for build.sh: the temen
-      # interpreter multiplexes every `thread.spawn`ed vCPU onto one OS thread, so a
-      # multi-worker scheduler test can livelock rather than fail. A hang must surface as a CI
-      # failure, not as a 6-hour job. (`par_gc` and `job_gc` used to be JIT-only on that
-      # theory; the livelock was actually jacl #142 in our own GC barrier, and with that fixed
-      # every mt.rs test is differential again. The timeout stays — it is the guard that would
-      # have turned #142 into a red job instead of a hang in the first place.)
-      - name: Harness tests
-        run: ( cd runtime/harness && timeout 1800 cargo test --release )
+      - name: Cache cargo-nextest archive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/temen-ci/nextest
+          key: nextest-${{ runner.os }}-${{ hashFiles('vendor/temen/scripts/ci/install-nextest.sh') }}
+
+      - name: Install cargo-nextest
+        run: bash vendor/temen/scripts/ci/install-nextest.sh
+
+      # This job exists because of jacl #141. Sharded 4-way via cargo-nextest (#319) so the
+      # ~14 min serial harness finishes in ~3-4 min across free public runners. Core runtime
+      # ABI/GC/MT tests remain differential; bulk codegen tests default to JIT-only (JACL_DIFF_ALL=1
+      # opts back into full differential execution).
+      - name: Harness tests (shard ${{ matrix.part }}/4)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: ( cd runtime/harness && timeout 1200 cargo nextest run --release --partition count:${{ matrix.part }}/4 )
 
   app:
     name: An application links a JACL program (nimony and temen-link)
