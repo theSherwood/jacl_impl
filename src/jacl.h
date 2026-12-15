@@ -33,7 +33,10 @@
 #include "../lib/platform/platform.h"
 
 /* Runtime tagged value word (used by guest REPL / codegen bridges). */
+#ifndef JACL_VAL_TYPEDEF
+#define JACL_VAL_TYPEDEF
 typedef uint64_t JaclVal;
+#endif
 
 /* ========================================================================
  * Types — lexer.c

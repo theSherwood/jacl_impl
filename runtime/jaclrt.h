@@ -15,7 +15,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#ifndef JACL_VAL_TYPEDEF
+#define JACL_VAL_TYPEDEF
 typedef uint64_t JaclVal;
+#endif
 
 #define JACL_TAG_SHIFT     56
 #define JACL_TAG_MASK      ((uint64_t)0xFF << JACL_TAG_SHIFT)
