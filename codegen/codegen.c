@@ -66,7 +66,7 @@ static const char *binary_runtime_fn(uint8_t head_id) {
  * binding back to a tagged JaclVal, so a site that has not been taught about raw values
  * gets a correct (if slower) value instead of reading a raw word as a tag. A missed
  * coercion would be silent garbage, so the default has to be the safe one. */
-typedef enum { REP_TAGGED = 0, REP_I32, REP_I64, REP_U32, REP_U64 } BindRep;
+typedef enum { REP_TAGGED = 0, REP_I32, REP_I64, REP_U32, REP_U64, REP_F32, REP_F64 } BindRep;
 
 /* How an `extern`'s param or result crosses the C ABI (#290). A scalar crosses as the raw word of
  * its declared width, the representation a raw binding of that type holds: `i64` and `u64` as all
@@ -74,7 +74,7 @@ typedef enum { REP_TAGGED = 0, REP_I32, REP_I64, REP_U32, REP_U64 } BindRep;
  * native i32, as C passes them. A pointer param decays to a raw i64 address. */
 typedef enum {
   EXTERN_I32 = REP_I32, EXTERN_I64 = REP_I64, EXTERN_U32 = REP_U32, EXTERN_U64 = REP_U64,
-  EXTERN_PTR
+  EXTERN_PTR = 10
 } ExternKind;
 
 /* The frame is all-i64, so a raw 32-bit binding lives in the low half of its slot. The
@@ -429,27 +429,33 @@ static IrVal unbox_i32(Cx *cx, IrVal boxed);                                    
 /* The four raw reps are two independent dimensions — width and signedness — so the sites that
  * only care about one ask these rather than switching on all four. */
 static int rep_unsigned(uint8_t rep) { return rep == REP_U32 || rep == REP_U64; }
-static uint8_t rep_for_type(uint8_t t) {
-  return t == TYPE_I32 ? REP_I32 : t == TYPE_I64 ? REP_I64
-       : t == TYPE_U32 ? REP_U32 : t == TYPE_U64 ? REP_U64 : REP_TAGGED;
-}
+static int rep_float(uint8_t rep) { return rep == REP_F32 || rep == REP_F64; }
 static uint8_t type_for_rep(uint8_t rep) {
   return rep == REP_I32 ? TYPE_I32 : rep == REP_I64 ? TYPE_I64
-       : rep == REP_U32 ? TYPE_U32 : rep == REP_U64 ? TYPE_U64 : TYPE_DYN;
+       : rep == REP_U32 ? TYPE_U32 : rep == REP_U64 ? TYPE_U64
+       : rep == REP_F32 ? TYPE_F32 : rep == REP_F64 ? TYPE_F64 : TYPE_DYN;
 }
 /* The runtime's raw->tagged direction for a rep. The unsigned widths box into the **signed**
  * tower (`docs/TEMEN_NUMERICS.md`: `dyn` has no unsigned form), so a u64 past `INT64_MAX`
  * becomes a bigint — `jacl_u64_box` makes that choice. A u32 can never reach it, so the
  * cheaper signed box is exact there. */
 static const char *rep_box_fn(uint8_t rep) {
-  return rep == REP_U64 ? "jacl_u64_box" : "jacl_i64_box";
+  return rep == REP_U64 ? "jacl_u64_box"
+       : rep == REP_F64 ? "jacl_f64_box"
+       : rep == REP_F32 ? "jacl_f32_box"
+       : "jacl_i64_box";
+}
+static IrVal box_f32_bits(Cx *cx, IrVal zext_bits) {
+  IrVal tag = irb_const_i64(cx->f, cx->cur, (int64_t)((uint64_t)0x03 << 56));
+  return irb_intbin(cx->f, cx->cur, IRB_I64, IRB_OR, zext_bits, tag);
 }
 static IrVal env_value(Cx *cx, Binding *bd) {
   if (bd->is_cell) { IrVal a[] = {cx->sp, bd->value}; return emit_rt_call(cx, "jacl_cell_get", a, 2); }
-  if (bd->rep == REP_I64 || bd->rep == REP_U32 || bd->rep == REP_U64) {
+  if (bd->rep == REP_I64 || bd->rep == REP_U32 || bd->rep == REP_U64 || bd->rep == REP_F64) {
     IrVal a[] = {cx->sp, bd->value};
     return emit_rt_call(cx, rep_box_fn(bd->rep), a, 2);
   }
+  if (bd->rep == REP_F32) return box_f32_bits(cx, bd->value);
   /* i32 needs no runtime help either way: the inline tagged form *is* the payload with a tag
    * above it, so re-tagging is a narrow and an OR. No allocation, so nothing to canonicalize
    * — an i32 is already the narrowest representation of its value. */
@@ -483,6 +489,25 @@ static IrVal env_raw_uint(Cx *cx, Binding *bd, int bits) {
   else { IrVal a[] = {cx->sp, env_value(cx, bd)}; w = emit_rt_call(cx, "jacl_u64_unbox", a, 2); }
   return bits == 32 ? unbox_i32(cx, w) : w;
 }
+/* Read a binding as a native f32 or f64 SSA value (#94). */
+static IrVal env_raw_f32(Cx *cx, Binding *bd) {
+  IrVal bits;
+  if (bd->rep == REP_F32 && !bd->is_cell) bits = unbox_i32(cx, bd->value);
+  else {
+    IrVal a[] = {cx->sp, env_value(cx, bd)};
+    bits = unbox_i32(cx, emit_rt_call(cx, "jacl_f32_unbox", a, 2));
+  }
+  return irb_cast(cx->f, cx->cur, IRB_REINTERP_I32_F32, bits);
+}
+static IrVal env_raw_f64(Cx *cx, Binding *bd) {
+  IrVal bits;
+  if (bd->rep == REP_F64 && !bd->is_cell) bits = bd->value;
+  else {
+    IrVal a[] = {cx->sp, env_value(cx, bd)};
+    bits = emit_rt_call(cx, "jacl_f64_unbox", a, 2);
+  }
+  return irb_cast(cx->f, cx->cur, IRB_REINTERP_I64_F64, bits);
+}
 
 /* ---- value-level representation conversions (#94 item 2) ----
  *
@@ -498,6 +523,7 @@ static IrVal env_raw_uint(Cx *cx, Binding *bd, int bits) {
 static IrVal raw_to_tagged(Cx *cx, IrVal raw, uint8_t rep) {
   if (rep == REP_TAGGED) return raw;
   if (rep == REP_I32) return box_i32(cx, unbox_i32(cx, raw));
+  if (rep == REP_F32) return box_f32_bits(cx, raw);
   IrVal a[] = {cx->sp, raw};
   return emit_rt_call(cx, rep_box_fn(rep), a, 2);
 }
@@ -512,6 +538,8 @@ static IrVal tagged_to_raw(Cx *cx, IrVal v, uint8_t rep) {
     return irb_convert(cx->f, cx->cur, IRB_EXTEND_I32S, unbox_i32(cx, v));
   IrVal a[] = {cx->sp, v};
   if (rep == REP_I64) return emit_rt_call(cx, "jacl_i64_unbox", a, 2);
+  if (rep == REP_F32) return emit_rt_call(cx, "jacl_f32_unbox", a, 2);
+  if (rep == REP_F64) return emit_rt_call(cx, "jacl_f64_unbox", a, 2);
   IrVal w = emit_rt_call(cx, "jacl_u64_unbox", a, 2);
   if (rep == REP_U64) return w;
   return irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, unbox_i32(cx, w));
@@ -992,6 +1020,8 @@ static void emit_trace_line(Cx *cx, uint32_t line) {
   (void)emit_rt_call(cx, "jacl_trace_line", a, 2);
 }
 
+static void emit_stmt_error_check(Cx *cx, IrVal v);   /* defined in cg_control.c */
+
 #include "cg_arith.c"
 #include "cg_control.c"
 #include "cg_cmds.c"
@@ -1402,6 +1432,11 @@ static void compile_tail(Cx *cx, AstNode *node) {
     if (!cx->failed) emit_return_pair(cx, raw, irb_const_i64(cx->f, cx->cur, 0));
     return;
   }
+  if (rep_float(cx->ret_raw) && node->inferred_type == type_for_rep(cx->ret_raw)) {
+    IrVal raw = compile_float_tree_raw(cx, node, cx->ret_raw == REP_F64);
+    if (!cx->failed) emit_return_pair(cx, raw, irb_const_i64(cx->f, cx->cur, 0));
+    return;
+  }
 
   /* Fallback: compute the value normally and return it. */
   cx->move_ok = 1;   /* consumed right here, so a block move is fine */
@@ -1652,6 +1687,8 @@ static void register_procs(Cx *cx, IrModule *m, AstNode **nodes, uint32_t count)
         else if (!memcmp(ptypes_tok[k], "i64", 3)) { prep[k] = REP_I64; any = 1; }
         else if (!memcmp(ptypes_tok[k], "u32", 3)) { prep[k] = REP_U32; any = 1; }
         else if (!memcmp(ptypes_tok[k], "u64", 3)) { prep[k] = REP_U64; any = 1; }
+        else if (!memcmp(ptypes_tok[k], "f32", 3)) { prep[k] = REP_F32; any = 1; }
+        else if (!memcmp(ptypes_tok[k], "f64", 3)) { prep[k] = REP_F64; any = 1; }
       }
       /* Return annotation (#94 slice 2b): a raw-able width makes the raw entry two-result,
        * `(value, error)`. A stream return is a vector, never a raw word. */
@@ -1663,6 +1700,8 @@ static void register_procs(Cx *cx, IrModule *m, AstNode **nodes, uint32_t count)
           else if (!memcmp(t, "i64", 3)) rawret = REP_I64;
           else if (!memcmp(t, "u32", 3)) rawret = REP_U32;
           else if (!memcmp(t, "u64", 3)) rawret = REP_U64;
+          else if (!memcmp(t, "f32", 3)) rawret = REP_F32;
+          else if (!memcmp(t, "f64", 3)) rawret = REP_F64;
         }
       }
       if (any || rawret != REP_TAGGED) {

@@ -611,11 +611,18 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
                    bargs[tshift + 1]->inferred_type == TYPE_U32;
     int decl_u64 = decl_raw && memcmp(bargs[0]->data.lit_string.value, "u64", 3) == 0 &&
                    bargs[tshift + 1]->inferred_type == TYPE_U64;
+    int decl_f32 = decl_raw && memcmp(bargs[0]->data.lit_string.value, "f32", 3) == 0 &&
+                   (bargs[tshift + 1]->inferred_type == TYPE_F32 ||
+                    bargs[tshift + 1]->type == AST_LIT_FLOAT);
+    int decl_f64 = decl_raw && memcmp(bargs[0]->data.lit_string.value, "f64", 3) == 0 &&
+                   (bargs[tshift + 1]->inferred_type == TYPE_F64 ||
+                    bargs[tshift + 1]->type == AST_LIT_FLOAT);
     IrVal val;
     /* Which representation `val` arrives in — the binding's own reads dispatch on the slot's
      * `rep`, so a writer has to say what it is handing over. */
     uint8_t val_rep = decl_i64 ? REP_I64 : decl_i32 ? REP_I32
-                    : decl_u32 ? REP_U32 : decl_u64 ? REP_U64 : REP_TAGGED;
+                    : decl_u32 ? REP_U32 : decl_u64 ? REP_U64
+                    : decl_f32 ? REP_F32 : decl_f64 ? REP_F64 : REP_TAGGED;
     if (decl_i64) {
       val = compile_i64_tree(cx, bargs[tshift + 1]);
       if (cx->failed) return 0;
@@ -624,6 +631,9 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       if (cx->failed) return 0;
     } else if (decl_u32 || decl_u64) {
       val = compile_uint_tree_raw(cx, bargs[tshift + 1], decl_u32 ? 32 : 64);
+      if (cx->failed) return 0;
+    } else if (decl_f32 || decl_f64) {
+      val = compile_float_tree_raw(cx, bargs[tshift + 1], decl_f64);
       if (cx->failed) return 0;
     } else {
       cx->move_ok = 1;   /* the value goes straight into the binding */
@@ -691,10 +701,9 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       env_define_marked(cx, name, len, name_mark, cell, /*is_mut=*/1, /*is_cell=*/1);
     } else {
       env_define_marked(cx, name, len, name_mark, val, hid == HEAD_MUT, /*is_cell=*/0);
-      if ((decl_i64 || decl_i32 || decl_u32 || decl_u64) && !cx->failed) {
+      if (val_rep != REP_TAGGED && !cx->failed) {
         Binding *nb = env_lookup_marked(cx, name, len, name_mark);   /* an untagged word, not a JaclVal */
-        if (nb) nb->rep = decl_i64 ? REP_I64 : decl_i32 ? REP_I32
-                        : decl_u32 ? REP_U32 : REP_U64;
+        if (nb) nb->rep = val_rep;
       }
       /* Carry a typed-collection stamp onto the binding: from the def's own
        * annotation (`def [Arr T] a V`) or from a typed constructor value
@@ -820,6 +829,8 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       case REP_I32: val = compile_i32_tree_raw(cx, node->data.command.args[1]); break;
       case REP_U32: val = compile_uint_tree_raw(cx, node->data.command.args[1], 32); break;
       case REP_U64: val = compile_uint_tree_raw(cx, node->data.command.args[1], 64); break;
+      case REP_F32: val = compile_float_tree_raw(cx, node->data.command.args[1], 0); break;
+      case REP_F64: val = compile_float_tree_raw(cx, node->data.command.args[1], 1); break;
       default:
         cx->move_ok = 1;   /* the value goes straight into the binding */
         val = compile_expr(cx, node->data.command.args[1]);
@@ -984,6 +995,8 @@ static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint8_t hid, int *han
     /* Unary minus `[- x]` — negate via `0 - x`, so it inherits jacl_sub's full
      * numeric promotion (i32 → i64 on overflow, f64, …) instead of an i32-only path. */
     if (argc == 1 && hid == HEAD_MINUS) {
+      int is_f64 = 0;
+      if (float_arith(node, &is_f64)) return compile_float_tree(cx, node, is_f64);
       IrVal x = compile_expr(cx, args[0]);
       if (cx->failed) return 0;
       IrVal zero = irb_const_i64(cx->f, cx->cur, jaclval_i32(0));
@@ -1006,9 +1019,14 @@ static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint8_t hid, int *han
     /* ...the unsigned widths likewise, on the real unsigned opcodes (#119). */
     { int uw = uint_width(node);
       if (uw && uint_arith(node, uw)) return compile_uint_tree(cx, node, uw); }
-    /* ...and a native comparison when it proved both operands the same integer width (#94). */
+    /* ...native f32/f64 arithmetic (#94). */
+    { int is_f64 = 0;
+      if (float_arith(node, &is_f64)) return compile_float_tree(cx, node, is_f64); }
+    /* ...and a native comparison when it proved both operands the same integer or float width (#94). */
     { int uns; int cw = typed_cmp_width(node, &uns);
       if (cw) return compile_typed_cmp(cx, node, cw, uns); }
+    { int fw = float_cmp_width(node);
+      if (fw) return compile_float_cmp(cx, node, fw == 64); }
     /* Dynamic fold. The accumulator is pinned across each operand's compilation: an operand
      * (an `[if …]`, or a nested guarded binop) may leave the current block, which would
      * strand a value computed before it. With that in hand the operands inherit this node's

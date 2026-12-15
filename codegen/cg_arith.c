@@ -682,6 +682,7 @@ static IrVal compile_i32_tree_raw(Cx *cx, AstNode *node) {
  * is what lets a typed consumer skip the box entirely: the value word goes straight into the
  * arithmetic and the error word into whatever channel that consumer already has for an
  * overflow. */
+static IrVal compile_float_tree_raw(Cx *cx, AstNode *node, int is_f64); /* fwd */
 static int emit_raw_call(Cx *cx, AstNode *node, Proc *p, IrVal out[2]) {
   if (!p->rawfunc || p->is_generator || p->variadic) return 0;
   uint32_t argc = node->data.command.arg_count;
@@ -708,6 +709,8 @@ static int emit_raw_call(Cx *cx, AstNode *node, Proc *p, IrVal out[2]) {
     } else if (p->prep[i] == REP_U32 || p->prep[i] == REP_U64) {
       v = compile_uint_tree_raw(cx, node->data.command.args[i],  /* zero-extended at 32 bits */
                                 p->prep[i] == REP_U32 ? 32 : 64);
+    } else if (p->prep[i] == REP_F32 || p->prep[i] == REP_F64) {
+      v = compile_float_tree_raw(cx, node->data.command.args[i], p->prep[i] == REP_F64);
     } else {
       v = compile_expr(cx, node->data.command.args[i]);
     }
@@ -806,6 +809,178 @@ static IrVal compile_typed_cmp(Cx *cx, AstNode *node, int bits, int uns) {
   res = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_OR, res, bit);
   pin_release(cx, ovf, 1);
   return res;
+}
+
+/* ---- native unboxed f32 / f64 arithmetic & comparisons (#94) ---- */
+static int float_arith(AstNode *node, int *is_f64) {
+  if (node->type != AST_COMMAND) return 0;
+  uint8_t t = node->inferred_type;
+  if (t != TYPE_F32 && t != TYPE_F64) return 0;
+  uint8_t hid = node->data.command.head_id;
+  if (hid == HEAD_MINUS && node->data.command.arg_count == 1) {
+    *is_f64 = (t == TYPE_F64);
+    return 1;
+  }
+  if (hid != HEAD_PLUS && hid != HEAD_MINUS && hid != HEAD_STAR && hid != HEAD_SLASH) return 0;
+  if (node->data.command.arg_count < 2) return 0;
+  *is_f64 = (t == TYPE_F64);
+  return 1;
+}
+
+static int float_cmp_width(AstNode *node) {
+  if (node->type != AST_COMMAND || node->data.command.arg_count != 2) return 0;
+  uint8_t hid = node->data.command.head_id;
+  if (hid != HEAD_LT && hid != HEAD_LE && hid != HEAD_GT && hid != HEAD_GE &&
+      hid != HEAD_EQ_EQ && hid != HEAD_BANG_EQ) return 0;
+  uint8_t a = node->data.command.args[0]->inferred_type;
+  uint8_t b = node->data.command.args[1]->inferred_type;
+  if (a != b) return 0;
+  return a == TYPE_F32 ? 32 : a == TYPE_F64 ? 64 : 0;
+}
+
+static IrVal float_to_slot_bits(Cx *cx, IrVal fv, int is_f64) {
+  if (is_f64) return irb_cast(cx->f, cx->cur, IRB_REINTERP_F64_I64, fv);
+  IrVal i32b = irb_cast(cx->f, cx->cur, IRB_REINTERP_F32_I32, fv);
+  return irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, i32b);
+}
+
+static IrVal slot_bits_to_float(Cx *cx, IrVal bits, int is_f64) {
+  if (is_f64) return irb_cast(cx->f, cx->cur, IRB_REINTERP_I64_F64, bits);
+  return irb_cast(cx->f, cx->cur, IRB_REINTERP_I32_F32, unbox_i32(cx, bits));
+}
+
+static IrVal compile_float_val(Cx *cx, AstNode *node, int is_f64) {
+  IrType fty = is_f64 ? IRB_F64 : IRB_F32;
+  if (node->type == AST_LIT_FLOAT) {
+    if (is_f64) {
+      union { double d; uint64_t u; } u;
+      u.d = node->data.lit_float.value;
+      return irb_const_f64(cx->f, cx->cur, u.u);
+    } else {
+      union { float f; uint32_t u; } u;
+      u.f = (float)node->data.lit_float.value;
+      return irb_const_f32(cx->f, cx->cur, u.u);
+    }
+  }
+  if (node->type == AST_LIT_INT && !node->data.lit_int.big) {
+    if (is_f64) {
+      union { double d; uint64_t u; } u;
+      u.d = (double)node->data.lit_int.value;
+      return irb_const_f64(cx->f, cx->cur, u.u);
+    } else {
+      union { float f; uint32_t u; } u;
+      u.f = (float)node->data.lit_int.value;
+      return irb_const_f32(cx->f, cx->cur, u.u);
+    }
+  }
+  if (node->type == AST_VAR_REF) {
+    Binding *bd = env_lookup_marked(cx, node->data.var_ref.name,
+                                    node->data.var_ref.length, node->scope_mark);
+    if (bd && !bd->is_cell && bd->rep == (is_f64 ? REP_F64 : REP_F32))
+      return is_f64 ? env_raw_f64(cx, bd) : env_raw_f32(cx, bd);
+  }
+  int sub_f64 = 0;
+  if (float_arith(node, &sub_f64) && sub_f64 == is_f64) {
+    uint8_t hid = node->data.command.head_id;
+    uint32_t argc = node->data.command.arg_count;
+    AstNode **args = node->data.command.args;
+    if (hid == HEAD_MINUS && argc == 1) {
+      IrVal x = compile_float_val(cx, args[0], is_f64);
+      return cx->failed ? 0 : irb_floatun(cx->f, cx->cur, fty, IRB_FNEG, x);
+    }
+    IrFloatBinOp fop = hid == HEAD_PLUS ? IRB_FADD : hid == HEAD_MINUS ? IRB_FSUB
+                     : hid == HEAD_STAR ? IRB_FMUL : IRB_FDIV;
+    IrVal acc = compile_float_val(cx, args[0], is_f64);
+    if (cx->failed) return 0;
+    for (uint32_t i = 1; i < argc; i++) {
+      int pin = pin_push(cx, float_to_slot_bits(cx, acc, is_f64));
+      IrVal rhs = compile_float_val(cx, args[i], is_f64);
+      if (cx->failed) { pin_drop(cx, pin); return 0; }
+      acc = slot_bits_to_float(cx, pin_get(cx, pin), is_f64);
+      pin_drop(cx, pin);
+      acc = irb_floatbin(cx->f, cx->cur, fty, fop, acc, rhs);
+    }
+    return acc;
+  }
+  /* Native typed numeric -> float conversion (`[to f64 $i]`, `[to f32 $d]`, etc.) (#94). */
+  if (node->type == AST_COMMAND && node->data.command.head_id == HEAD_TO &&
+      node->data.command.arg_count == 2) {
+    AstNode *src = node->data.command.args[1];
+    uint8_t st = src->inferred_type;
+    if (st == TYPE_I32) {
+      IrVal iv = compile_i32_tree_raw(cx, src);
+      return cx->failed ? 0 : irb_itof(cx->f, cx->cur, is_f64 ? IRB_ITOF_I32_F64S : IRB_ITOF_I32_F32S, unbox_i32(cx, iv));
+    }
+    if (st == TYPE_I64) {
+      IrVal iv = compile_i64_tree(cx, src);
+      return cx->failed ? 0 : irb_itof(cx->f, cx->cur, is_f64 ? IRB_ITOF_I64_F64S : IRB_ITOF_I64_F32S, iv);
+    }
+    if (st == TYPE_U32) {
+      IrVal iv = compile_uint_tree_raw(cx, src, 32);
+      return cx->failed ? 0 : irb_itof(cx->f, cx->cur, is_f64 ? IRB_ITOF_I32_F64U : IRB_ITOF_I32_F32U, unbox_i32(cx, iv));
+    }
+    if (st == TYPE_U64) {
+      IrVal iv = compile_uint_tree_raw(cx, src, 64);
+      return cx->failed ? 0 : irb_itof(cx->f, cx->cur, is_f64 ? IRB_ITOF_I64_F64U : IRB_ITOF_I64_F32U, iv);
+    }
+    if (st == TYPE_F32) {
+      IrVal fv = compile_float_val(cx, src, 0);
+      if (cx->failed) return 0;
+      return is_f64 ? irb_cast(cx->f, cx->cur, IRB_PROMOTE, fv) : fv;
+    }
+    if (st == TYPE_F64) {
+      IrVal fv = compile_float_val(cx, src, 1);
+      if (cx->failed) return 0;
+      return is_f64 ? fv : irb_cast(cx->f, cx->cur, IRB_DEMOTE, fv);
+    }
+  }
+  /* Direct call to a proc with a raw f32/f64 return: stay unboxed! */
+  Proc *rp = tail_call_proc(cx, node);
+  if (rp && rp->rawret == (is_f64 ? REP_F64 : REP_F32)) {
+    IrVal pair[2];
+    if (emit_raw_call(cx, node, rp, pair) == 2) {
+      int p0 = pin_push(cx, pair[0]);
+      emit_stmt_error_check(cx, pair[1]);
+      IrVal bits = pin_get(cx, p0);
+      pin_drop(cx, p0);
+      return slot_bits_to_float(cx, bits, is_f64);
+    }
+  }
+  IrVal boxed = compile_expr(cx, node);
+  if (cx->failed) return 0;
+  IrVal raw = tagged_to_raw(cx, boxed, is_f64 ? REP_F64 : REP_F32);
+  return slot_bits_to_float(cx, raw, is_f64);
+}
+
+static IrVal compile_float_tree_raw(Cx *cx, AstNode *node, int is_f64) {
+  IrVal fv = compile_float_val(cx, node, is_f64);
+  if (cx->failed) return 0;
+  return float_to_slot_bits(cx, fv, is_f64);
+}
+
+static IrVal compile_float_tree(Cx *cx, AstNode *node, int is_f64) {
+  IrVal bits = compile_float_tree_raw(cx, node, is_f64);
+  if (cx->failed) return 0;
+  return raw_to_tagged(cx, bits, is_f64 ? REP_F64 : REP_F32);
+}
+
+static IrVal compile_float_cmp(Cx *cx, AstNode *node, int is_f64) {
+  AstNode **args = node->data.command.args;
+  uint8_t hid = node->data.command.head_id;
+  IrFloatCmpOp fop = hid == HEAD_LT ? IRB_FLT : hid == HEAD_LE ? IRB_FLE
+                   : hid == HEAD_GT ? IRB_FGT : hid == HEAD_GE ? IRB_FGE
+                   : hid == HEAD_EQ_EQ ? IRB_FEQ : IRB_FNE;
+  IrVal a = compile_float_val(cx, args[0], is_f64);
+  if (cx->failed) return 0;
+  int pa = pin_push(cx, float_to_slot_bits(cx, a, is_f64));
+  IrVal b = compile_float_val(cx, args[1], is_f64);
+  if (cx->failed) { pin_drop(cx, pa); return 0; }
+  a = slot_bits_to_float(cx, pin_get(cx, pa), is_f64);
+  pin_drop(cx, pa);
+  IrVal c = irb_floatcmp(cx->f, cx->cur, is_f64 ? IRB_F64 : IRB_F32, fop, a, b);
+  IrVal cz = irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, c);
+  IrVal bt = irb_const_i64(cx->f, cx->cur, JACLVAL_FALSE);
+  return irb_intbin(cx->f, cx->cur, IRB_I64, IRB_OR, cz, bt);
 }
 
 /* Compile a whole typed i32 tree to a boxed JaclVal, error-flagged if any op overflowed. */
@@ -965,6 +1140,7 @@ static IrVal emit_select_nonzero(Cx *cx, IrVal sel, IrVal when_nz, IrVal when_z)
 /* Box a raw entry's value word back into a tagged JaclVal, per the return's BindRep. */
 static IrVal emit_box_raw(Cx *cx, uint8_t rep, IrVal raw) {
   if (rep == REP_I32) return box_i32(cx, unbox_i32(cx, raw));
+  if (rep == REP_F32) return box_f32_bits(cx, raw);
   IrVal ba[] = {cx->sp, raw};
   return emit_rt_call(cx, rep_box_fn(rep), ba, 2);
 }
@@ -975,6 +1151,8 @@ static IrVal emit_box_raw(Cx *cx, uint8_t rep, IrVal raw) {
 static IrVal emit_unbox_to_rep(Cx *cx, uint8_t rep, IrVal sp, IrVal v) {
   if (rep == REP_I32) return irb_convert(cx->f, cx->cur, IRB_EXTEND_I32S, unbox_i32(cx, v));
   IrVal ua[] = {sp, v};
+  if (rep == REP_F32) return emit_rt_call(cx, "jacl_f32_unbox", ua, 2);
+  if (rep == REP_F64) return emit_rt_call(cx, "jacl_f64_unbox", ua, 2);
   IrVal w = emit_rt_call(cx, rep_unsigned(rep) ? "jacl_u64_unbox" : "jacl_i64_unbox", ua, 2);
   if (rep == REP_U32) w = irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, unbox_i32(cx, w));
   return w;
