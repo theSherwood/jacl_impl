@@ -379,7 +379,13 @@ long jacl_gc_collect_noting(uint8_t *seen, uint32_t n) {
 long jacl_gc_collect(void) {
   int w = jacl_gc_self();
   if (__vm_atomic_cas32(&jacl_gc_lock, 0, 1) != 0) {
-    jacl_gc_safepoint();
+    /* Wait until the winning collector finishes and releases jacl_gc_lock (suspending our fiber
+     * once epoch advances so STW quiesce completes promptly without burning the caller's retry
+     * budget in the window before epoch++ or after done=e). */
+    while (__vm_atomic_load32(&jacl_gc_lock) != 0) {
+      jacl_gc_safepoint();
+      jacl_gc_worker_park_if_requested();
+    }
     return -1;
   }
   __vm_atomic_store32(&jacl_gc_collector, w);
@@ -410,8 +416,8 @@ static long jacl_gc_quiesce_and_sweep(int w) {
   __vm_atomic_store32(&jacl_gc_stopped, 0);
   __vm_atomic_store32(&jacl_gc_collector, -1);
   __vm_atomic_store32(&jacl_gc_done, e);
-  __vm_notify(&jacl_gc_done, JACL_MAX_WORKERS);
   __vm_atomic_store32(&jacl_gc_lock, 0);
+  __vm_notify(&jacl_gc_done, JACL_MAX_WORKERS);
   return swept;
 }
 
@@ -500,11 +506,18 @@ void *jacl_alloc(uint32_t obj_type, uint32_t payload) {
     __vm_atomic_add32(&jacl_gc_violations, 1);
   }
   o = (JaclObj *)temen_gc_alloc(req, (uint16_t)obj_type, gc_flags | TEMEN_GC_FLAG_NO_GC);
-  for (int tries = 0; !o && tries < 64; tries++) {
+  int empty_gcs = 0;
+  while (!o) {
+    size_t prev_mapped = temen_gc_mapped_bytes();
     long r = jacl_gc_collect();
     o = (JaclObj *)temen_gc_alloc(req, (uint16_t)obj_type, gc_flags | TEMEN_GC_FLAG_NO_GC);
     if (o) break;
-    if (r == 0) break;
+    if (r < 0) continue; /* another worker collected; retry without charging OOM budget */
+    if (r == 0 && temen_gc_mapped_bytes() == prev_mapped) {
+      if (++empty_gcs >= 2) break;
+    } else {
+      empty_gcs = 0;
+    }
   }
 #endif
 
