@@ -352,7 +352,18 @@ fn check_shell_session(backend: temen_run::Backend, out: &str) {
         "{backend:?}"
     );
     // A pipeline's text is its job's output block; a program's values are a block of values.
-    assert!(at("\x1b[1m!gen hi | !upcase") < at("HI"), "{backend:?}");
+    // `!gen hi | !upcase` prints `HI` 50 times, so when the viewer coalesces frames (common on
+    // `Backend::Bytecode`) its bold header can scroll past the 24-row viewport before an
+    // intermediate frame draws it (same as `!gen hello_bin` below, jacl_impl#328). Verify `HI`
+    // appeared between the preceding line (`1764`) and the following line (`!nums 3 maps`), and
+    // assert header order whenever an intermediate frame drew it.
+    assert!(
+        at("1764") < at("HI") && at("HI") < at("\x1b[1m!nums 3 maps"),
+        "{backend:?}"
+    );
+    if let Some(hdr) = out.find("\x1b[1m!gen hi | !upcase") {
+        assert!(hdr < at("HI"), "{backend:?}");
+    }
     assert!(
         at("\x1b[1m!nums 3 maps") < at("value: I32(2)"),
         "{backend:?}"

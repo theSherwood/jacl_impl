@@ -59,13 +59,13 @@ jobs:
         run: bash codegen/tests/sanitize_corpus.sh
 
   harness:
-    name: Runtime harness · shard ${{ matrix.part }}/4
+    name: Runtime harness · shard ${{ matrix.part }}/6
     runs-on: ubuntu-latest
     container: ghcr.io/thesherwood/jacl-ci:latest
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -90,12 +90,12 @@ jobs:
             vendor/temen
             vendor/temen/crates/temen-llvm
 
-      # This job exists because of jacl #141. Sharded 4-way via cargo-nextest (#319) inside
+      # This job exists because of jacl #141. Sharded 6-way via cargo-nextest (#319, #329) inside
       # ghcr.io/thesherwood/jacl-ci (#320) so clang-18/llvm-18/mold/nextest are pre-baked.
-      - name: Harness tests (shard ${{ matrix.part }}/4)
+      - name: Harness tests (shard ${{ matrix.part }}/6)
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-        run: ( cd runtime/harness && timeout 1200 cargo nextest run --release --partition count:${{ matrix.part }}/4 )
+        run: ( cd runtime/harness && timeout 1200 cargo nextest run --release --partition count:${{ matrix.part }}/6 )
 
   app:
     name: An application links a JACL program (nimony and temen-link)
