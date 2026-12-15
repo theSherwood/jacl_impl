@@ -197,10 +197,44 @@ int run(int n) {
     jacl_str_bytes(mvs, rbuf, sizeof rbuf);
     ok &= seq(rbuf, "[vec \"ok\" [secret]]");
 
+    /* provenance label retention & clearing (#326) */
+    JaclVal orig_t = jacl_set_taint_v2(jacl_str_new("from-http", 9), jacl_str_new("http-header", 11));
+    ok &= jacl_str_eq(jacl_taint_origin_v(orig_t), jacl_str_new("http-header", 11));
+    ok &= jaclrt_is_nil(jacl_secret_origin_v(orig_t));
+    ok &= jaclrt_is_nil(jacl_taint_origin_v(jacl_clear_taint_v(orig_t)));
+
+    JaclVal orig_s = jacl_set_secret_v2(jacl_str_new("vault-tok-1234", 14), jacl_str_new("vault", 5));
+    ok &= jacl_str_eq(jacl_secret_origin_v(orig_s), jacl_str_new("vault", 5));
+    ok &= jaclrt_is_nil(jacl_taint_origin_v(orig_s));
+    ok &= jaclrt_is_nil(jacl_secret_origin_v(jacl_clear_secret_v(orig_s)));
+
     /* write-file / append-file refuse secret content */
     JaclVal path = jacl_str_new("/tmp/secret_refuse_test", 23);
     ok &= jaclrt_is_error(jacl_write_file(s, path));
     ok &= jaclrt_is_error(jacl_append_file(s, path));
+
+    /* !cmd exec refuses tainted or secret arguments (#324) */
+    JaclVal argv_sec = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), jacl_str_new("echo", 4)), s);
+    JaclVal argv_tnt = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), jacl_str_new("echo", 4)), t);
+    JaclVal err_sec = jacl_exec_capture(argv_sec);
+    JaclVal err_tnt = jacl_exec_capture(argv_tnt);
+    ok &= jaclrt_is_error(err_sec) && jaclrt_is_secret(err_sec);
+    ok &= jaclrt_is_error(err_tnt) && jaclrt_is_tainted(err_tnt);
+
+    /* GC sweep volatile-zeroes secret heap payloads and drops weak provenance (#326).
+     * Keep no root referencing the secret string (test_builtins runs with empty shadow roots),
+     * then collect and check both the zeroize counter and that the string bytes in the cell
+     * payload (past the 4-byte free-list link word) are zeroed. */
+    long z_before = jacl_gc_zeroized_count();
+    JaclVal ephem = jacl_set_secret_v2(
+        jacl_str_new("EPHEMERAL-SECRET-BYTES-XYZ", 26),
+        jacl_str_new("ephemeral", 9));
+    JaclObj *ephem_obj = (JaclObj *)jaclrt_as_ptr(ephem);
+    const volatile uint8_t *ephem_bytes = (const volatile uint8_t *)jacl_obj_payload(ephem_obj) + 4;
+    ephem = JACL_NIL;
+    (void)jacl_gc_collect();
+    ok &= (jacl_gc_zeroized_count() > z_before);
+    for (uint32_t zi = 0; zi < 26; zi++) ok &= (ephem_bytes[zi] == 0);
   }
 
   return ok ? 777 : -1;

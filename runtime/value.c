@@ -108,7 +108,7 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
     jv_put_le(e, at, jv_Value_Secret, 1);
     int prev = e->allow_secret;
     e->allow_secret = 0;
-    jv_put(e, jacl_clear_secret_v(v), jv_segment(e, u, JV_HEAD, 1), depth + 2);
+    jv_put(e, v & ~JACL_FLAG_SECRET, jv_segment(e, u, JV_HEAD, 1), depth + 2);
     e->allow_secret = prev;
     return;
   }

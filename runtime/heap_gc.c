@@ -246,8 +246,40 @@ void jacl_gc_mark_root_chain(JaclRootFrame *head) {
   }
 }
 
+static long jacl_gc_zeroized_cells;
+long jacl_gc_zeroized_count(void) { return jacl_gc_zeroized_cells; }
+
+static void jacl_zeroize_obj(JaclObj *o) {
+  volatile uint8_t *p = (volatile uint8_t *)jacl_obj_payload(o);
+  uint32_t n = o->size > (uint32_t)sizeof(JaclObj) ? o->size - (uint32_t)sizeof(JaclObj) : 0;
+  for (uint32_t i = 0; i < n; i++) p[i] = 0;
+  o->mark &= (uint8_t)~JOBJ_SECRET;
+  jacl_gc_zeroized_cells++;
+}
+
+void jacl_gc_mark_secret(JaclVal v) {
+  if (!jaclrt_is_heap(v)) return;
+  long lo = jacl_heap_lo(), hi = jacl_heap_hi();
+  long p = (long)(v & JACL_PAYLOAD_MASK);
+  if (p < lo || p >= hi) return;
+  JaclObj *o = (JaclObj *)(uintptr_t)p;
+  if (o->obj_type == JOBJ_FREE) return;
+  o->mark |= JOBJ_SECRET;
+  if (jaclrt_type_index(v) == 0x1E) {
+    /* Flat scalar buffer: also mark its backing JOBJ_BLOB data cell secret (#326). */
+    JaclVal *h = (JaclVal *)jacl_obj_payload(o);
+    long bp = (long)(h[2] & JACL_PAYLOAD_MASK);
+    if (bp >= lo && bp < hi) {
+      JaclObj *bo = (JaclObj *)(uintptr_t)bp;
+      if (bo->obj_type != JOBJ_FREE) bo->mark |= JOBJ_SECRET;
+    }
+  }
+}
+
 void __vm_vcpu_tls_set(long v);
 void jacl_heap_init(void) {
+  jacl_gc_zeroized_cells = 0;
+  jacl_prov_reset();
   /* The main vCPU is worker 0. The TLS word is the worker index everywhere (jacl_gc_self,
    * jacl_sched_self), so set it rather than trust the engine's seed: a §14 child domain's root
    * vCPU is not seeded 0 by every engine (the tree-walker numbers vCPUs across domains). */
@@ -638,8 +670,8 @@ static void mark_push_word(long word) {
   if (!startbit_test(soff)) return;
   JaclObj* o = (JaclObj*)&jacl_heap_base[soff];
   if (off >= soff + o->size) return;               /* candidate lies past this object */
-  if (o->obj_type == JOBJ_FREE || o->mark) return;
-  o->mark = 1;
+  if (o->obj_type == JOBJ_FREE || (o->mark & JOBJ_MARK)) return;
+  o->mark |= JOBJ_MARK;
   if (mark_sp < MARK_STACK_CAP) mark_stack[mark_sp++] = soff;
   else mark_overflow = 1;
 }
@@ -647,7 +679,10 @@ static void mark_push_word(long word) {
 /* Public: mark a heap-typed JaclVal as reachable. Used by jacl_mark_runtime_roots
  * (intern table, etc.) — the roots gc.roots cannot see (they are not on the stack). */
 void jacl_gc_mark(JaclVal v) {
-  if (jaclrt_is_heap(v)) mark_push_word((long)(v & JACL_PAYLOAD_MASK));
+  if (jaclrt_is_heap(v)) {
+    if (jaclrt_is_secret(v)) jacl_gc_mark_secret(v);
+    mark_push_word((long)(v & JACL_PAYLOAD_MASK));
+  }
 }
 
 /* Public: conservatively mark a raw word that may be a tagged JaclVal OR a bare heap
@@ -655,6 +690,8 @@ void jacl_gc_mark(JaclVal v) {
  * closure / heap result, or a raw JaclObj* arg). Tries both interpretations; non-heap
  * words fall outside the heap range and are ignored, exactly like a conservative root. */
 void jacl_gc_mark_word(long w) {
+  if (((uint64_t)w & JACL_FLAG_SECRET) && jaclrt_is_heap((JaclVal)w))
+    jacl_gc_mark_secret((JaclVal)w);
   mark_push_word(w & (long)JACL_PAYLOAD_MASK);
   mark_push_word(w);
 }
@@ -667,6 +704,8 @@ static inline void mark_trace(uint32_t off) {
   uint8_t* end = (uint8_t*)o + o->size;
   for (; p + 8 <= end; p += 8) {
     long w = (long)*(uint64_t*)p;
+    if (((uint64_t)w & JACL_FLAG_SECRET) && jaclrt_is_heap((JaclVal)w))
+      jacl_gc_mark_secret((JaclVal)w);
     /* heap pointers are stored as JaclVal payloads or raw cell pointers; mask off
        any tag byte so a tagged heap JaclVal resolves to its cell offset */
     mark_push_word(w & (long)JACL_PAYLOAD_MASK);
@@ -692,7 +731,7 @@ __attribute__((noinline)) static void mark_rescan(void) {
       for (uint32_t b = 0; bits && b < 8; b++) {
         if (!(bits & (1u << b))) continue;
         uint32_t off = (byte * 8 + b) * JACL_GRANULE;
-        if (!((JaclObj*)&jacl_heap_base[off])->mark) continue;
+        if (!(((JaclObj*)&jacl_heap_base[off])->mark & JOBJ_MARK)) continue;
         mark_trace(off);
         while (mark_sp) mark_trace(mark_stack[--mark_sp]);
       }
@@ -733,7 +772,7 @@ static int32_t  jacl_gc_seen_by = -1;
 static long jacl_gc_collect_stw(void) {
   uint32_t hi = jacl_region_hwm();
   uint32_t nbytes = (hi / JACL_GRANULE + 7) / 8;
-  /* 1. clear marks (walk the start bitmap) */
+  /* 1. clear marks (walk the start bitmap; preserve JOBJ_SECRET bit!) */
   for (uint32_t byte = 0; byte < nbytes; byte++) {
     uint8_t bits = jacl_startmap_base[byte];
     if (!bits) continue;
@@ -741,7 +780,7 @@ static long jacl_gc_collect_stw(void) {
       if (!(bits & (1u << b))) continue;
       uint32_t off = (byte * 8 + b) * JACL_GRANULE;
       if (off >= hi) break;
-      ((JaclObj*)&jacl_heap_base[off])->mark = 0;
+      ((JaclObj*)&jacl_heap_base[off])->mark &= (uint8_t)~JOBJ_MARK;
     }
   }
   /* 2. Walk every worker's active in-window shadow-root chain and C allocation pin stack
@@ -775,7 +814,11 @@ static long jacl_gc_collect_stw(void) {
     JaclObj* head = (JaclObj*)&jacl_heap_base[base];
     if (startbit_test(base) && head->size > JACL_REGION_BYTES) {   /* a large cell's own run */
       uint32_t span = (head->size + JACL_REGION_BYTES - 1) / JACL_REGION_BYTES;
-      if (!head->mark) { swept++; released += span; jacl_release_regions(r, span); }
+      if (!(head->mark & JOBJ_MARK)) {
+        if (head->mark & JOBJ_SECRET) jacl_zeroize_obj(head);
+        jacl_prov_drop_obj(head);
+        swept++; released += span; jacl_release_regions(r, span);
+      }
       r += span;
       continue;
     }
@@ -789,7 +832,11 @@ static long jacl_gc_collect_stw(void) {
           JaclObj* o = (JaclObj*)&jacl_heap_base[off];
           if (pass == 0) {
             if (o->obj_type == JOBJ_FREE) continue;
-            if (!o->mark) { o->obj_type = JOBJ_FREE; swept++; continue; }
+            if (!(o->mark & JOBJ_MARK)) {
+              if (o->mark & JOBJ_SECRET) jacl_zeroize_obj(o);
+              jacl_prov_drop_obj(o);
+              o->obj_type = JOBJ_FREE; swept++; continue;
+            }
             live++;
             if (seen && o->obj_type == JOBJ_FUNC) {
               uint64_t slot = *(uint64_t*)jacl_obj_payload(o);

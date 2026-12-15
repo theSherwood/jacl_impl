@@ -153,6 +153,7 @@ JaclVal jacl_str_index(JaclVal s, JaclVal idx) {
   }
   JACL_ROOTS_1(s);
   JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start)) | jaclrt_data_flags(s);
+  if (jaclrt_is_secret(res)) jacl_gc_mark_secret(res);
   JACL_ROOTS_END();
   return res;
 }
@@ -184,6 +185,7 @@ JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b) {
   }
   JACL_ROOTS_1(s);
   JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start)) | flags;
+  if (jaclrt_is_secret(res)) jacl_gc_mark_secret(res);
   JACL_ROOTS_END();
   return res;
 }
@@ -207,6 +209,7 @@ JaclVal jacl_str_concat(JaclVal a, JaclVal b) {
     return jaclrt_inline_string(tmp, n) | flags;
   }
   JaclObj *o = (JaclObj*)jacl_alloc(JOBJ_STR, (uint32_t)sizeof(JaclStr) + n + 1);
+  if (flags & JACL_FLAG_SECRET) o->mark |= JOBJ_SECRET;
   JaclStr *st = (JaclStr*)jacl_obj_payload(o);
   st->len = n;
   char *d = (char*)(st + 1);
@@ -227,9 +230,10 @@ uint32_t jacl_str_hash(JaclVal v) {
   return str_hash((const char*)(st + 1), st->len);
 }
 
-/* GC: interned strings are strong roots. */
+/* GC: interned strings and provenance metadata labels are strong roots. */
 void jacl_mark_runtime_roots(void) {
   for (uint32_t i = 0; i < INTERN_CAP; i++) {
     if (!jaclrt_is_nil(intern_tab[i])) jacl_gc_mark(intern_tab[i]);
   }
+  jacl_prov_mark_roots();
 }

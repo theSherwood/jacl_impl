@@ -167,19 +167,31 @@ JaclVal jacl_fbuf_len(JaclVal b) {
  * `collect` makes of a byte stream: how a program reads as text the bytes a channel or a service
  * gives it. */
 JaclVal jacl_fbuf_string(JaclVal b) {
+  if (jaclrt_is_error(b)) return b;
   if (jaclrt_type_index(b) != 0x1E || fb_ndims(b) != 1 || fb_code(b) > 1) return jaclrt_error();
-  return jacl_str_new((const char *)fb_data(b), (uint32_t)fb_outer(b));
+  uint64_t flags = jaclrt_data_flags(b);
+  JACL_ROOTS_1(b);
+  JaclVal res = jacl_str_new((const char *)fb_data(b), (uint32_t)fb_outer(b)) | flags;
+  if (jaclrt_is_secret(res)) jacl_gc_mark_secret(res);
+  JACL_ROOTS_END();
+  return res;
 }
 /* `$b->i` — a leaf scalar (ndims==1) or a sub-view onto the same blob (ndims>1). */
 JaclVal jacl_fbuf_get(JaclVal b, JaclVal idx) {
+  if (jaclrt_is_error(b)) return b;
   if (jaclrt_type_index(b) != 0x1E || !jaclrt_is_i32(idx)) return jaclrt_error();
+  uint64_t flags = jaclrt_data_flags(b);
   int32_t i = jaclrt_as_i32(idx), nd = fb_ndims(b), outer = fb_outer(b), code = fb_code(b);
   if (nd <= 1) {
     if (i < 0 || i >= outer) return jaclrt_nil();                /* lenient scalar read -> nil */
-    return fb_load((char *)fb_data(b) + (long)i * fb_esize(code), code);
+    JaclVal res = fb_load((char *)fb_data(b) + (long)i * fb_esize(code), code) | flags;
+    if (jaclrt_is_secret(res)) jacl_gc_mark_secret(res);
+    return res;
   }
   if (i < 0 || i >= outer) return jaclrt_error();                /* nested OOB -> error */
-  return fb_subview(b, i);
+  JaclVal res = fb_subview(b, i) | flags;
+  if (jaclrt_is_secret(res)) jacl_gc_mark_secret(res);
+  return res;
 }
 /* `set $b->i V` — writes a leaf scalar; setting a whole sub-buffer is an error. */
 JaclVal jacl_fbuf_set(JaclVal b, JaclVal idx, JaclVal v) {

@@ -165,10 +165,14 @@ enum {
                     * it keeps (jacl_gc_collect_noting, #215). */
 };
 
+/* Bit layout of JaclObj.mark (1-byte header field; avoids clobbering closure shape in _rsv). */
+#define JOBJ_MARK   ((uint8_t)0x01) /* GC reachability mark bit */
+#define JOBJ_SECRET ((uint8_t)0x80) /* volatile-zero payload on GC sweep (#326) */
+
 typedef struct JaclObj {
   uint32_t size;     /* total cell size in bytes (header + payload), granule-aligned */
   uint8_t  obj_type; /* JOBJ_* */
-  uint8_t  mark;     /* GC mark bit */
+  uint8_t  mark;     /* JOBJ_MARK | JOBJ_SECRET */
   uint16_t _rsv;
 } JaclObj;
 
@@ -393,6 +397,14 @@ JaclVal jacl_set_secret_v2(JaclVal v, JaclVal p);  /* [set-secret V PROVENANCE] 
 JaclVal jacl_clear_secret_v(JaclVal v);            /* [clear-secret V]: clear secret flag */
 JaclVal jacl_clear_secret_v2(JaclVal v, JaclVal p);/* [clear-secret V REASON] */
 JaclVal jacl_is_secret_v(JaclVal v);               /* [secret? V] -> bool */
+JaclVal jacl_taint_origin_v(JaclVal v);            /* [taint-origin V] -> str | nil (#326) */
+JaclVal jacl_secret_origin_v(JaclVal v);           /* [secret-origin V] -> str | nil (#326) */
+void    jacl_gc_mark_secret(JaclVal v);            /* tag heap cell (+ flatbuf blob) for sweep wipe */
+long    jacl_gc_zeroized_count(void);              /* number of secret heap cells zeroized on sweep */
+void    jacl_prov_mark_roots(void);                /* GC root walker for provenance labels */
+void    jacl_prov_drop_obj(JaclObj *o);            /* drop weak provenance entries for swept cell */
+void    jacl_prov_reset(void);                     /* clear provenance table on heap init */
+JaclVal jacl_exec_capture(JaclVal argv);           /* `!cmd args...` host exec capture */
 JaclVal jacl_struct_new(JaclVal typename_, JaclVal nfields);
 JaclVal jacl_struct_init_field(JaclVal s, JaclVal idx, JaclVal name, JaclVal value);
 JaclVal jacl_struct_get(JaclVal s, JaclVal name);
