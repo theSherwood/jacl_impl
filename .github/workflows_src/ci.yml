@@ -59,13 +59,27 @@ jobs:
         run: bash codegen/tests/sanitize_corpus.sh
 
   harness:
-    name: Runtime harness · shard ${{ matrix.part }}/4
+    name: Runtime harness · ${{ matrix.shard.name }}
     runs-on: ubuntu-latest
     container: ghcr.io/thesherwood/jacl-ci:latest
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        shard:
+          - name: heavy
+            args: "-E 'test(=every_expect_error_program_fails_with_its_message) | test(=repl_eval_reclaims_jit_code_across_100000_lines)'"
+          - name: repl 1/2
+            args: "-E 'binary(repl) & not test(=repl_eval_reclaims_jit_code_across_100000_lines)' --partition count:1/2"
+          - name: repl 2/2
+            args: "-E 'binary(repl) & not test(=repl_eval_reclaims_jit_code_across_100000_lines)' --partition count:2/2"
+          - name: rest 1/4
+            args: "-E 'not binary(repl) & not test(=every_expect_error_program_fails_with_its_message)' --partition count:1/4"
+          - name: rest 2/4
+            args: "-E 'not binary(repl) & not test(=every_expect_error_program_fails_with_its_message)' --partition count:2/4"
+          - name: rest 3/4
+            args: "-E 'not binary(repl) & not test(=every_expect_error_program_fails_with_its_message)' --partition count:3/4"
+          - name: rest 4/4
+            args: "-E 'not binary(repl) & not test(=every_expect_error_program_fails_with_its_message)' --partition count:4/4"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -90,12 +104,14 @@ jobs:
             vendor/temen
             vendor/temen/crates/temen-llvm
 
-      # This job exists because of jacl #141. Sharded 4-way via cargo-nextest (#319) inside
+      # This job exists because of jacl #141. Sharded 6-way via cargo-nextest (#319, #329) inside
       # ghcr.io/thesherwood/jacl-ci (#320) so clang-18/llvm-18/mold/nextest are pre-baked.
-      - name: Harness tests (shard ${{ matrix.part }}/4)
+      # The two multi-minute heavyweights and the remaining `repl` binary get dedicated shards so
+      # all 6 shards finish in ~3.5-4.5 min instead of piling onto one shard.
+      - name: Harness tests (${{ matrix.shard.name }})
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-        run: ( cd runtime/harness && timeout 1200 cargo nextest run --release --partition count:${{ matrix.part }}/4 )
+        run: ( cd runtime/harness && timeout 1200 cargo nextest run --release ${{ matrix.shard.args }} )
 
   app:
     name: An application links a JACL program (nimony and temen-link)
