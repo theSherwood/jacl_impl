@@ -39,6 +39,14 @@
 ##
 
 ## Overlay colour & style constants matching unir.h's UNIR_COLOR_SLOT(n) / UNIR_STYLE_*.
+ctx dyn out 0
+ctx dyn in 0
+ctx dyn store -1
+ctx dyn mount -1
+ctx dyn vault -1
+ctx dyn pane -1
+ctx dyn line_fuel 0
+ctx dyn line_mem 0
 def COL-ERR 16777217
 def COL-OK  16777218
 def COL-CAN 16777219

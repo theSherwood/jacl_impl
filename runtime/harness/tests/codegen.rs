@@ -1998,7 +1998,7 @@ fn a_destructuring_dotdot_takes_the_struct_the_typer_infers() {
          proc origin {} P { P x 5 y 6 }\n\
          def {..} [origin]\n\
          print [+ $x $y]\n\
-         def ps [vec [P x 10 y 20] [P x 30 y 40]]\n\
+         def ps [[Vec P] [P x 10 y 20] [P x 30 y 40]]\n\
          for $ps q { def {..} $q; print [+ $x $y] }\n\
          def {..} [Q at [P x 3 y 4] name n]\n\
          def {..} $at\n\
@@ -2011,8 +2011,8 @@ fn a_destructuring_dotdot_takes_the_struct_the_typer_infers() {
     );
     assert_eq!(out, "7\n");
     for (name, src) in [
-        ("dotdot_mut", "mut ms [vec [P x 1 y 2]]\nfor $ms q { def {..} $q }\n"),
-        ("dotdot_pushed", "def ps [vec [P x 1 y 2]]\nfor [vec-push $ps 9] q { def {..} $q }\n"),
+        ("dotdot_mut", "mut ms [vec 1]\nfor $ms q { def {..} $q }\n"),
+        ("dotdot_pushed", "def ps [vec 1]\nfor [vec-push $ps 9] q { def {..} $q }\n"),
     ] {
         let err = staged_emit_error(name, &format!("struct P {{i32 x, i32 y}}\n{src}"));
         assert!(err.contains("struct type is known at compile time"), "{name}: {err}");
@@ -2020,34 +2020,8 @@ fn a_destructuring_dotdot_takes_the_struct_the_typer_infers() {
 }
 
 /// `# expect-error:` programs in `test/jacl` that do not yet fail with their message on TEMEN
-/// (#281): mostly checks the legacy compiler made and nothing ported. When a fix makes one fail as
-/// it says, take it off; the gate fails while a listed program passes, so the list only shrinks.
-const EXPECT_ERROR_BURN_DOWN: &[&str] = &[
-    "arr_ref_elem_error", "arr_wide_dyn_error", "buf_literal_mismatch",
-    "buf_literal_overflow", "buf_literal_value_negative", "buf_literal_value_overflow",
-    "buf_proc_param_value_size_cap", "ctx_def_reserved_error", "ctx_dup_pwd_error",
-    "ctx_mut_reserved_error", "ctx_set_immutable_error", "ctx_unknown_field_error",
-    "ctx_with_ctx_bad_field_error", "ctx_with_ctx_type_error", "def_lhs_vec_narrowing",
-    "for_map_struct_err", "generator_return_value_keyword", "generator_tail_call_error",
-    "generator_tail_if_else_error", "generator_tail_nested_block_error",
-    "generator_tail_try_body_error", "generator_tail_with_ctx_error", "map_ref_kind_error",
-    "map_set_stamped_error", "map_wide_dyn_error", "optional_chain_struct", "overflow_call_depth",
-    "set_param_error", "sm_field_shadow_repro", "stream_struct_hof_named_error",
-    "struct_closure_capture_error", "struct_immutable_error", "struct_in_map_error",
-    "struct_in_vec_error", "struct_map_set_error", "struct_proc_return_error",
-    "struct_ref_slot_cap", "struct_vec_push_error", "to_error", "type_enforce_vec_get",
-    "typed_closure_arity_error", "typed_closure_arr_error", "typed_closure_compound_arr_err",
-    "typed_closure_compound_map_key_def_err", "typed_closure_compound_map_key_err",
-    "typed_closure_compound_map_val_err", "typed_closure_compound_param_err",
-    "typed_closure_compound_return_arr_err", "typed_closure_compound_return_def_err",
-    "typed_closure_compound_return_err", "typed_closure_compound_return_map_key_err",
-    "typed_closure_expr_arg_error", "typed_closure_global_proc_wrong_sig_err",
-    "typed_closure_nested_proc_param_err", "typed_closure_param_arity_error",
-    "typed_closure_param_named_arg_error", "typed_closure_param_type_error",
-    "typed_closure_return_arity_error", "typed_closure_struct_param_error",
-    "typed_closure_struct_return_error", "typed_closure_vec_error", "typed_conversion_error",
-    "vec_push_stamped_error", "vec_ref_elem_error", "vec_wide_dyn_error",
-];
+/// (#281): burned down to zero once the typer enforces every rule.
+const EXPECT_ERROR_BURN_DOWN: &[&str] = &[];
 
 /// How `path` fails: `Ok` when its compile error, or the uncaught error that ends its run, carries
 /// `want`; else what happened instead.
@@ -2076,9 +2050,16 @@ fn expect_error_outcome(path: &Path, want: &str, rt: &temen_llvm::Translated) ->
     let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).map_err(|e| e.to_string())?;
     let mut config = temen_run::RunConfig::default();
     config.limits.fuel = Some(4_000_000_000);
-    let run = inst
-        .run_with_caps(temen_run::Backend::Jit, &config, &[])
-        .map_err(|e| format!("its run stopped: {e}"))?;
+    let run = match inst.run_with_caps(temen_run::Backend::Jit, &config, &[]) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains(want) {
+                return Ok(());
+            }
+            return Err(format!("its run stopped: {msg}"));
+        }
+    };
     let stdout = String::from_utf8_lossy(&run.stdout);
     match stdout.lines().filter(|l| l.starts_with("<error")).last() {
         Some(l) if l.contains(want) => Ok(()),
