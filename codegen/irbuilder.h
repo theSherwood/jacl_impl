@@ -114,6 +114,7 @@ void      irb_set_memory(IrModule *m, uint8_t size_log2);
  * return its unit-local byte offset. After linking, the segment is relocated by the
  * unit's data base; reference it with irb_data_addr, which emits a link-form address. */
 uint64_t  irb_add_data(IrModule *m, const char *bytes, uint32_t len);
+uint64_t  irb_next_data_off(const IrModule *m);
 
 /* Append a function with the given signature; returns its handle. Functions are
  * created up front so direct `call`s (which reference a function index) resolve. */

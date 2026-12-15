@@ -186,8 +186,13 @@ size_t synrt_build_symtab(unsigned char *out, size_t cap) {
     SYM(jacl_box_new); SYM(jacl_box_get); SYM(jacl_box_set); \
     SYM(jacl_cell_new); SYM(jacl_cell_get); SYM(jacl_cell_set); SYM(jacl_atom_watchers); \
     SYM(jacl_closure_upval); \
-    /* structs + field/dot access */ \
+    /* structs + field/dot access + Type System v2 */ \
     SYM(jacl_struct_new); SYM(jacl_struct_put); SYM(jacl_struct_init_field); \
+    SYM(jacl_fstruct_new); SYM(jacl_fstruct_copy); SYM(jacl_fstruct_get); SYM(jacl_fstruct_put); \
+    SYM(jacl_fstruct_addr_field); SYM(jacl_fbuf_subview_blob); SYM(jacl_fstruct_to_bytes); \
+    SYM(jacl_unbox_fstruct); SYM(jacl_unbox_scalar); SYM(jacl_frame_view); \
+    SYM(jacl_slice_from); SYM(jacl_slice_len_v); SYM(jacl_slice_get); SYM(jacl_slice_set); \
+    SYM(jacl_f32_box); SYM(jacl_f32_unbox); SYM(jacl_f64_box); SYM(jacl_f64_unbox); \
     SYM(jacl_field_get); SYM(jacl_field_or_index); SYM(jacl_destructure_rest); SYM(jacl_dot_dyn); SYM(jacl_dot_dyn_set); SYM(jacl_qdot); \
     /* mutable arrays + buffers (Arr / Buf / flatbuf) */ \
     SYM(jacl_arr_copy); SYM(jacl_arr_set_at); SYM(jacl_arr_set_at_zero); \

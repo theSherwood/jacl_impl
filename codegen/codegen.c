@@ -100,6 +100,7 @@ typedef struct {
   const char *elem_type; uint32_t elem_type_len;   /* declared element type, or NULL */
   int32_t     buf_size;                            /* fixed Buf length, or -1 */
   BindRep     rep;                                 /* tagged JaclVal, or a raw machine word */
+  int         struct_sdef_idx;                     /* index into cx->sdefs when typed struct, else -1 */
 } Binding;
 
 /* A top-level proc: name -> its TEMEN function + arity. Registered before any body is
@@ -197,7 +198,8 @@ typedef struct {
    * guard — is only reached from a position whose consumer tolerates the move. */
   int move_ok, move_ok_here;
 
-  /* struct declarations (dynamic name-based records): name -> ordered field names + types */
+  /* struct declarations: flat LP64 LE C-ABI records (Type System v2, #340), with legacy
+   * dynamic fallback when data_free (in-guest macro staging) or non-static fields. */
   struct SDef {
     const char *name; uint32_t len;
     const char *fn[CG_MAX_PARAMS]; uint32_t fl[CG_MAX_PARAMS];
@@ -205,6 +207,21 @@ typedef struct {
     int nf;
     uint32_t tidx;   /* the typer's index for it, which its declaration carries; UINT32_MAX for
                       * one an earlier REPL line declared (this line's typer never saw it) */
+    struct {
+      uint32_t offset;
+      uint32_t size;
+      uint32_t align;
+      uint16_t type_code; /* 0..9 scalar, 10 bool, 11 ptr, 12 slice, 13 fnptr, 14 struct, 15 buf */
+      uint64_t aux;       /* slice: elem_code; buf: ((uint64_t)elem_code << 32) | count */
+      int      child_sdef_idx; /* nested flat struct index into cx->sdefs, else -1 */
+    } flay[CG_MAX_PARAMS];
+    uint32_t byte_size;
+    uint32_t byte_align;
+    uint32_t type_id;
+    uint64_t desc_data_off;
+    int      layout_ready;   /* 0=uncomputed, 1=visiting, 2=done */
+    int      is_flat;        /* 1 if all fields are static flat LP64 LE types */
+    int      desc_emitted;   /* 1 once JaclFlatDesc has been added to cx->m data */
   } *sdefs;
   int nsdefs, cap_sdefs;
 
@@ -328,6 +345,7 @@ static SDef *sdef_push(Cx *cx, AstNode *node, uint32_t tidx) {
     cx->cap_sdefs = cap;
   }
   SDef *sd = &cx->sdefs[cx->nsdefs++];
+  memset(sd, 0, sizeof *sd);
   sd->name = node->data.defstruct.name;
   sd->len = node->data.defstruct.name_len;
   sd->tidx = tidx;
@@ -337,21 +355,28 @@ static SDef *sdef_push(Cx *cx, AstNode *node, uint32_t tidx) {
     sd->fl[sd->nf] = node->data.defstruct.field_name_lens[k];
     sd->ft[sd->nf] = node->data.defstruct.field_types ? node->data.defstruct.field_types[k] : NULL;
     sd->ftl[sd->nf] = node->data.defstruct.field_type_lens ? node->data.defstruct.field_type_lens[k] : 0;
+    sd->flay[sd->nf].child_sdef_idx = -1;
     sd->nf++;
   }
   return sd;
 }
-static SDef *sdef_lookup(Cx *cx, const char *name, uint32_t len) {
+static int sdef_index(Cx *cx, const char *name, uint32_t len) {
   for (int i = 0; i < cx->nsdefs; i++)
-    if (cx->sdefs[i].len == len && memcmp(cx->sdefs[i].name, name, len) == 0) return &cx->sdefs[i];
+    if (cx->sdefs[i].len == len && memcmp(cx->sdefs[i].name, name, len) == 0) return i;
   if (cx->repl_env) {
     for (uint32_t i = cx->repl_env->nstructs; i > 0; i--) {
       AstNode *n = cx->repl_env->structs[i - 1];
-      if (n->data.defstruct.name_len == len && memcmp(n->data.defstruct.name, name, len) == 0)
-        return sdef_push(cx, n, UINT32_MAX);
+      if (n->data.defstruct.name_len == len && memcmp(n->data.defstruct.name, name, len) == 0) {
+        if (sdef_push(cx, n, UINT32_MAX)) return cx->nsdefs - 1;
+        return -1;
+      }
     }
   }
-  return NULL;
+  return -1;
+}
+static SDef *sdef_lookup(Cx *cx, const char *name, uint32_t len) {
+  int idx = sdef_index(cx, name, len);
+  return idx >= 0 ? &cx->sdefs[idx] : NULL;
 }
 static void sdef_register(Cx *cx, AstNode *node, uint32_t tidx) {
   for (int i = 0; i < cx->nsdefs; i++)
@@ -604,7 +629,7 @@ static void env_define_marked(Cx *cx, const char *name, uint32_t len, uint32_t s
       cx_failf(cx, "codegen: variable '%.*s' already defined in this scope", name, len);
       return;
     }
-  locals_push(cx, (Binding){name, len, scope_mark, value, is_mut, is_cell, NULL, 0, -1, REP_TAGGED});
+  locals_push(cx, (Binding){name, len, scope_mark, value, is_mut, is_cell, NULL, 0, -1, REP_TAGGED, -1});
 }
 
 static void env_define(Cx *cx, const char *name, uint32_t len, IrVal value, int is_mut, int is_cell) {
@@ -621,7 +646,7 @@ static void env_define(Cx *cx, const char *name, uint32_t len, IrVal value, int 
  * current SSA id. Pins are LIFO and live only within one expression. */
 static int pin_push(Cx *cx, IrVal v) {
   int slot = cx->nlocals;
-  locals_push(cx, (Binding){"", 0, 0, v, /*is_mut=*/0, /*is_cell=*/0, NULL, 0, -1, REP_TAGGED});
+  locals_push(cx, (Binding){"", 0, 0, v, /*is_mut=*/0, /*is_cell=*/0, NULL, 0, -1, REP_TAGGED, -1});
   return slot;
 }
 static IrVal pin_get(Cx *cx, int slot) { return cx->locals[slot].value; }
@@ -1021,6 +1046,17 @@ static void emit_trace_line(Cx *cx, uint32_t line) {
 }
 
 static void emit_stmt_error_check(Cx *cx, IrVal v);   /* defined in cg_control.c */
+/* Defined in cg_types.c (flat LP64 LE structs & Type System v2 layout helpers). */
+static int   sdef_ensure_flat(Cx *cx, int sidx);
+static IrVal sdef_emit_desc(Cx *cx, int sidx);
+static int   sdef_find_field(const SDef *sd, const char *name, uint32_t len);
+static int   expr_flat_sdef(Cx *cx, AstNode *n);
+static int   peel_flat_field_chain(Cx *cx, AstNode *dot, AstNode **out_root,
+                                   int *out_leaf_sidx, int *out_leaf_fi, uint32_t *out_total_off);
+static IrVal emit_fstruct_load_raw(Cx *cx, IrVal sv, uint32_t byte_off, uint16_t type_code, int want_raw_rep);
+static IrVal emit_fstruct_load_field_at(Cx *cx, IrVal sv, int sidx, int fi, uint32_t total_off);
+static IrVal emit_fstruct_store_field_at(Cx *cx, IrVal sv, int sidx, int fi, uint32_t total_off, AstNode *val_node);
+static int   cg_sizeof_alignof_node(Cx *cx, AstNode *node, uint32_t *out_val);
 
 #include "cg_arith.c"
 #include "cg_control.c"
@@ -1764,6 +1800,8 @@ static void compile_procs(Cx *cx) {
         env_define(cx, names[k], lens[k], v, /*is_mut=*/0, /*is_cell=*/0);
       }
     } else {
+      const char *ptoks[CG_MAX_PARAMS]; uint32_t plens[CG_MAX_PARAMS];
+      int npt = extract_param_types(def->data.command.args[1], ptoks, plens);
       for (int k = 0; k < arity; k++) {
         IrVal slot = (IrVal)(k + 1);
         BindRep rep = p->rawfunc ? (BindRep)p->prep[k] : REP_TAGGED;
@@ -1778,11 +1816,13 @@ static void compile_procs(Cx *cx) {
           rep = REP_TAGGED;
         }
         env_define(cx, names[k], lens[k], slot, /*is_mut=*/0, /*is_cell=*/0);
+        Binding *b = env_lookup(cx, names[k], lens[k]);
         /* In the raw entry a typed param's slot holds an untagged word, so the binding says
          * so and every read goes through `env_value`/`env_raw_*` as it does for a `def`. */
-        if (rep != REP_TAGGED) {
-          Binding *b = env_lookup(cx, names[k], lens[k]);
-          if (b) b->rep = rep;
+        if (b && rep != REP_TAGGED) b->rep = rep;
+        if (b && k < npt && ptoks[k]) {
+          int sidx = sdef_index(cx, ptoks[k], plens[k]);
+          if (sidx >= 0) b->struct_sdef_idx = sidx;
         }
       }
     }

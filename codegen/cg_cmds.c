@@ -301,6 +301,12 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
   /* Field access `[. EXPR field]` (from `$e->field`). */
   if (hid == HEAD_DOT && node->data.command.arg_count == 2 &&
       node->data.command.args[1]->type == AST_LIT_STRING) {
+    AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+    if (peel_flat_field_chain(cx, node, &root, &lsidx, &lfi, &toff)) {
+      IrVal sv = compile_expr(cx, root);
+      if (cx->failed) return 0;
+      return emit_fstruct_load_field_at(cx, sv, lsidx, lfi, toff);
+    }
     IrVal sv = compile_expr(cx, node->data.command.args[0]);
     if (cx->failed) return 0;
     IrVal fname = compile_string_literal(cx, node->data.command.args[1]->data.lit_string.value,
@@ -313,6 +319,18 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
    * key routes through the runtime dispatch. */
   if (hid == HEAD_DOT && node->data.command.arg_count == 3) {
     AstNode *keyn = node->data.command.args[1];
+    if (keyn->type == AST_LIT_STRING) {
+      int sidx = expr_flat_sdef(cx, node->data.command.args[0]);
+      if (sidx >= 0) {
+        int fi = sdef_find_field(&cx->sdefs[sidx], keyn->data.lit_string.value, keyn->data.lit_string.length);
+        if (fi >= 0) {
+          IrVal sv = compile_expr(cx, node->data.command.args[0]);
+          if (cx->failed) return 0;
+          return emit_fstruct_store_field_at(cx, sv, sidx, fi, cx->sdefs[sidx].flay[fi].offset,
+                                             node->data.command.args[2]);
+        }
+      }
+    }
     int dpm = pin_mark(cx);
     (void)pin_push(cx, compile_expr(cx, node->data.command.args[0]));
     if (cx->failed) return 0;
@@ -705,6 +723,17 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
         Binding *nb = env_lookup_marked(cx, name, len, name_mark);   /* an untagged word, not a JaclVal */
         if (nb) nb->rep = val_rep;
       }
+      /* Carry static flat struct type onto the binding for inline field loads/stores (#340). */
+      if (!cx->failed) {
+        int sidx = -1;
+        if (tshift && bargs[0]->type == AST_LIT_STRING)
+          sidx = sdef_index(cx, bargs[0]->data.lit_string.value, bargs[0]->data.lit_string.length);
+        if (sidx < 0) sidx = expr_flat_sdef(cx, bargs[tshift + 1]);
+        if (sidx >= 0) {
+          Binding *nb = env_lookup_marked(cx, name, len, name_mark);
+          if (nb) nb->struct_sdef_idx = sidx;
+        }
+      }
       /* Carry a typed-collection stamp onto the binding: from the def's own
        * annotation (`def [Arr T] a V`) or from a typed constructor value
        * (`def a [[Arr T] …]` — the ctor's head IS the annotation). */
@@ -782,12 +811,18 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       IrVal a[] = {cx->sp, fname, val};
       return emit_rt_call(cx, "jacl_ctx_set_field", a, 3);
     }
-    /* `set $p->x V` — in-place struct field mutation. */
+    /* `set $p->x V` / `set $o->inner->x V` — in-place struct field mutation. */
     if (node->data.command.arg_count == 2 && node->data.command.args[0]->type == AST_COMMAND &&
         node->data.command.args[0]->data.command.head_id == HEAD_DOT &&
         node->data.command.args[0]->data.command.arg_count == 2 &&
         node->data.command.args[0]->data.command.args[1]->type == AST_LIT_STRING) {
       AstNode *dot = node->data.command.args[0];
+      AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+      if (peel_flat_field_chain(cx, dot, &root, &lsidx, &lfi, &toff)) {
+        IrVal sv = compile_expr(cx, root);
+        if (cx->failed) return 0;
+        return emit_fstruct_store_field_at(cx, sv, lsidx, lfi, toff, node->data.command.args[1]);
+      }
       int fpm = pin_mark(cx);
       (void)pin_push(cx, compile_expr(cx, dot->data.command.args[0]));
       if (cx->failed) return 0;
@@ -1311,22 +1346,29 @@ static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint8_t hid, int *han
     IrVal a[] = {cx->sp, v};
     return emit_rt_call(cx, "jacl_ptr_addr", a, 2);
   }
-  /* `[addr $buf->i]` — a fat pointer { base, offset } over a buffer element. The
-   * arg is a dot access `[. base idx]`; take base + index and build the pointer. */
-  if (hid == HEAD_ADDR && node->data.command.arg_count == 1 &&
-      node->data.command.args[0]->type == AST_COMMAND &&
-      node->data.command.args[0]->data.command.head_id == HEAD_DOT &&
-      node->data.command.args[0]->data.command.arg_count == 2) {
-    AstNode *dot = node->data.command.args[0];
-    int apm = pin_push(cx, compile_expr(cx, dot->data.command.args[0]));
+  /* `[addr $buf->i]`, `[addr $p->field]`, `[addr $p]` — address of a buffer element,
+   * flat struct field, or flat struct value. */
+  if (hid == HEAD_ADDR && node->data.command.arg_count == 1) {
+    AstNode *arg = node->data.command.args[0];
+    if (arg->type == AST_COMMAND && arg->data.command.head_id == HEAD_DOT &&
+        arg->data.command.arg_count == 2) {
+      int apm = pin_push(cx, compile_expr(cx, arg->data.command.args[0]));
+      if (cx->failed) return 0;
+      AstNode *ixn = arg->data.command.args[1];
+      IrVal idx = (ixn->type == AST_LIT_INT) ? lit_int_node(cx, ixn)
+                : (ixn->type == AST_LIT_STRING)
+                    ? compile_string_literal(cx, ixn->data.lit_string.value, ixn->data.lit_string.length)
+                    : compile_expr(cx, ixn);
+      if (cx->failed) { pin_drop(cx, apm); return 0; }
+      IrVal base = pin_get(cx, apm);
+      pin_drop(cx, apm);
+      IrVal a[] = {cx->sp, base, idx};
+      return emit_rt_call(cx, "jacl_addr_of", a, 3);
+    }
+    IrVal base = compile_expr(cx, arg);
     if (cx->failed) return 0;
-    AstNode *ixn = dot->data.command.args[1];
-    IrVal idx = (ixn->type == AST_LIT_INT) ? lit_int_node(cx, ixn)
-                                           : compile_expr(cx, ixn);
-    if (cx->failed) return 0;
-    IrVal base = pin_get(cx, apm);
-    pin_drop(cx, apm);
-    IrVal a[] = {cx->sp, base, idx};
+    IrVal nil = irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+    IrVal a[] = {cx->sp, base, nil};
     return emit_rt_call(cx, "jacl_addr_of", a, 3);
   }
 

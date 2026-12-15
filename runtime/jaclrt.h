@@ -734,6 +734,8 @@ int64_t jacl_fstruct_data_ptr(JaclVal v);
 int     jacl_fstruct_equal(JaclVal a, JaclVal b);
 JaclVal jacl_fstruct_get(JaclVal sv, JaclVal name);
 JaclVal jacl_fstruct_put(JaclVal sv, JaclVal name, JaclVal val);
+JaclVal jacl_fstruct_addr_field(JaclVal sv, JaclVal name);
+JaclVal jacl_fbuf_subview_blob(JaclVal owner, int64_t payload_byte_off, int64_t count, int64_t elem_code);
 JaclVal jacl_fstruct_typeof(JaclVal sv);
 JaclVal jacl_fstruct_to_bytes(JaclVal sv);
 JaclVal jacl_unbox_fstruct(JaclVal v, int64_t desc_ptr);

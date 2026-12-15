@@ -153,6 +153,16 @@ static IrVal compile_i32(Cx *cx, AstNode *node, int ovf_slot) {
     Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd && bd->rep == REP_I32 && !bd->is_cell) return env_raw_i32(cx, bd);
   }
+  {
+    AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+    if (peel_flat_field_chain(cx, node, &root, &lsidx, &lfi, &toff)) {
+      uint16_t tc = cx->sdefs[lsidx].flay[lfi].type_code;
+      if (tc <= 4) {
+        IrVal sv = compile_expr(cx, root);
+        return cx->failed ? 0 : emit_fstruct_load_raw(cx, sv, toff, tc, REP_I32);
+      }
+    }
+  }
   if (i32_arith(node)) {
     uint8_t hid = node->data.command.head_id;
     int wraps = i32_arith_wraps(hid);
@@ -319,6 +329,16 @@ static IrVal compile_raw_i64(Cx *cx, AstNode *node, int ovf_slot) {
   if (node->type == AST_VAR_REF) {
     Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd) return env_raw_i64(cx, bd);
+  }
+  {
+    AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+    if (peel_flat_field_chain(cx, node, &root, &lsidx, &lfi, &toff)) {
+      uint16_t tc = cx->sdefs[lsidx].flay[lfi].type_code;
+      if (tc == 6) {
+        IrVal sv = compile_expr(cx, root);
+        return cx->failed ? 0 : emit_fstruct_load_raw(cx, sv, toff, tc, REP_I64);
+      }
+    }
   }
   if (i64_arith(node)) {
     uint8_t hid = node->data.command.head_id;
@@ -559,6 +579,22 @@ static IrVal compile_uint(Cx *cx, AstNode *node, int bits, int ovf_slot) {
     Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd && bd->rep == (bits == 32 ? REP_U32 : REP_U64) && !bd->is_cell)
       return env_raw_uint(cx, bd, bits);
+  }
+  if (bits == 64 && node->type == AST_COMMAND &&
+      (node->data.command.head_id == HEAD_SIZEOF || node->data.command.head_id == HEAD_ALIGNOF)) {
+    uint32_t sv = 0;
+    if (cg_sizeof_alignof_node(cx, node, &sv))
+      return irb_const_i64(cx->f, cx->cur, (int64_t)sv);
+  }
+  {
+    AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+    if (peel_flat_field_chain(cx, node, &root, &lsidx, &lfi, &toff)) {
+      uint16_t tc = cx->sdefs[lsidx].flay[lfi].type_code;
+      if ((bits == 32 && tc == 5) || (bits == 64 && tc == 7)) {
+        IrVal sv = compile_expr(cx, root);
+        return cx->failed ? 0 : emit_fstruct_load_raw(cx, sv, toff, tc, bits == 32 ? REP_U32 : REP_U64);
+      }
+    }
   }
   if (uint_arith(node, bits)) {
     uint8_t hid = node->data.command.head_id;
@@ -879,6 +915,16 @@ static IrVal compile_float_val(Cx *cx, AstNode *node, int is_f64) {
     if (bd && !bd->is_cell && bd->rep == (is_f64 ? REP_F64 : REP_F32))
       return is_f64 ? env_raw_f64(cx, bd) : env_raw_f32(cx, bd);
   }
+  {
+    AstNode *root = NULL; int lsidx = -1, lfi = -1; uint32_t toff = 0;
+    if (peel_flat_field_chain(cx, node, &root, &lsidx, &lfi, &toff)) {
+      uint16_t tc = cx->sdefs[lsidx].flay[lfi].type_code;
+      if ((is_f64 && tc == 9) || (!is_f64 && tc == 8)) {
+        IrVal sv = compile_expr(cx, root);
+        return cx->failed ? 0 : emit_fstruct_load_raw(cx, sv, toff, tc, is_f64 ? REP_F64 : REP_F32);
+      }
+    }
+  }
   int sub_f64 = 0;
   if (float_arith(node, &sub_f64) && sub_f64 == is_f64) {
     uint8_t hid = node->data.command.head_id;
@@ -1067,6 +1113,12 @@ static IrVal emit_field_default(Cx *cx, const char *tn, uint32_t tl, int depth) 
   return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
 }
 static IrVal emit_struct_zero(Cx *cx, SDef *sd, int depth) {
+  int sidx = sdef_index(cx, sd->name, sd->len);
+  if (sidx >= 0 && sdef_ensure_flat(cx, sidx)) {
+    IrVal dptr = sdef_emit_desc(cx, sidx);
+    IrVal na[] = {cx->sp, dptr};
+    return emit_rt_call(cx, "jacl_fstruct_new", na, 2);
+  }
   IrVal tn = compile_string_literal(cx, sd->name, sd->len);
   IrVal nf = irb_const_i64(cx->f, cx->cur, jaclval_i32(sd->nf));
   IrVal na[] = {cx->sp, tn, nf};

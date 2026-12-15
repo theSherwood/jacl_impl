@@ -1,5 +1,634 @@
 /* cg_types.c — Type System v2 flat structs, slices, fnptrs, border ops & builtins (included by codegen.c). */
 
+static uint32_t cg_align_up(uint32_t v, uint32_t a) {
+  if (a <= 1) return v;
+  return (v + a - 1u) & ~(a - 1u);
+}
+
+static int cg_scalar_type_code(const char *s, uint32_t l, uint32_t *sz, uint32_t *al) {
+  if (!s || l == 0) return -1;
+  if (l == 2) {
+    if (memcmp(s, "i8", 2) == 0) { if (sz) *sz = 1; if (al) *al = 1; return 0; }
+    if (memcmp(s, "u8", 2) == 0) { if (sz) *sz = 1; if (al) *al = 1; return 1; }
+  } else if (l == 3) {
+    if (memcmp(s, "i16", 3) == 0) { if (sz) *sz = 2; if (al) *al = 2; return 2; }
+    if (memcmp(s, "u16", 3) == 0) { if (sz) *sz = 2; if (al) *al = 2; return 3; }
+    if (memcmp(s, "i32", 3) == 0) { if (sz) *sz = 4; if (al) *al = 4; return 4; }
+    if (memcmp(s, "u32", 3) == 0) { if (sz) *sz = 4; if (al) *al = 4; return 5; }
+    if (memcmp(s, "i64", 3) == 0) { if (sz) *sz = 8; if (al) *al = 8; return 6; }
+    if (memcmp(s, "u64", 3) == 0) { if (sz) *sz = 8; if (al) *al = 8; return 7; }
+    if (memcmp(s, "f32", 3) == 0) { if (sz) *sz = 4; if (al) *al = 4; return 8; }
+    if (memcmp(s, "f64", 3) == 0) { if (sz) *sz = 8; if (al) *al = 8; return 9; }
+  } else if (l == 4 && memcmp(s, "bool", 4) == 0) {
+    if (sz) *sz = 1; if (al) *al = 1; return 10;
+  }
+  return -1;
+}
+
+static int sdef_find_field(const SDef *sd, const char *name, uint32_t len) {
+  for (int i = 0; i < sd->nf; i++)
+    if (sd->fl[i] == len && memcmp(sd->fn[i], name, len) == 0) return i;
+  return -1;
+}
+
+/* Parse a flat `Buf{N,T}` (possibly nested `Buf{N,Buf{M,scalar}}`) field string. */
+static int cg_parse_flat_buf_str(const char *s, uint32_t l, uint32_t *out_total_count,
+                                 int *out_ec, uint32_t *out_esz, uint32_t *out_eal) {
+  if (!s || l <= 5 || memcmp(s, "Buf{", 4) != 0 || s[l - 1] != '}') return 0;
+  uint32_t i = 4, n = 0;
+  while (i < l - 1 && s[i] >= '0' && s[i] <= '9') { n = n * 10u + (uint32_t)(s[i] - '0'); i++; }
+  if (n == 0 || i >= l - 1 || s[i] != ',') return 0;
+  const char *el = s + i + 1;
+  uint32_t ell = (l - 1) - (i + 1);
+  uint32_t esz = 0, eal = 0;
+  int ec = cg_scalar_type_code(el, ell, &esz, &eal);
+  if (ec >= 0 && ec <= 9) {
+    *out_total_count = n; *out_ec = ec; *out_esz = esz; *out_eal = eal;
+    return 1;
+  }
+  uint32_t inner_cnt = 0;
+  if (cg_parse_flat_buf_str(el, ell, &inner_cnt, out_ec, out_esz, out_eal)) {
+    *out_total_count = n * inner_cnt;
+    return 1;
+  }
+  return 0;
+}
+
+/* Compute exact C11 LP64 LE layout for cx->sdefs[sidx]. Returns 1 if flat, 0 if dynamic fallback. */
+static int sdef_ensure_flat(Cx *cx, int sidx) {
+  if (sidx < 0 || sidx >= cx->nsdefs) return 0;
+  if (cx->data_free) return 0; /* in-guest macro staging forbids data segments */
+  SDef *sd = &cx->sdefs[sidx];
+  if (sd->layout_ready == 2) return sd->is_flat;
+  if (sd->layout_ready == 1) return 0; /* recursive by-value cycle */
+  sd->layout_ready = 1;
+  sd->is_flat = 0;
+
+  uint32_t off = 0, max_al = 1;
+  int all_flat = 1;
+  for (int k = 0; k < sd->nf; k++) {
+    const char *ft = cx->sdefs[sidx].ft[k];
+    uint32_t ftl = cx->sdefs[sidx].ftl[k];
+    uint32_t fsz = 0, fal = 1;
+    uint16_t tc = 0;
+    uint64_t aux = 0;
+    int child_idx = -1;
+
+    int sc = cg_scalar_type_code(ft, ftl, &fsz, &fal);
+    if (sc >= 0) {
+      tc = (uint16_t)sc;
+    } else if (ft && ftl > 5 && memcmp(ft, "Ptr{", 4) == 0 && ft[ftl - 1] == '}') {
+      tc = 11; fsz = 8; fal = 8;
+    } else if (ft && ftl > 7 && memcmp(ft, "Slice{", 6) == 0 && ft[ftl - 1] == '}') {
+      uint32_t esz = 0, eal = 0;
+      int ec = cg_scalar_type_code(ft + 6, ftl - 7, &esz, &eal);
+      if (ec < 0) { all_flat = 0; break; }
+      tc = 12; fsz = 16; fal = 8; aux = (uint64_t)(uint32_t)ec;
+    } else if (ft && ftl > 7 && memcmp(ft, "FnPtr{", 6) == 0 && ft[ftl - 1] == '}') {
+      tc = 13; fsz = 8; fal = 8;
+    } else if (ft && ftl > 5 && memcmp(ft, "Buf{", 4) == 0 && ft[ftl - 1] == '}') {
+      uint32_t cnt = 0, esz = 0, eal = 0; int ec = -1;
+      if (!cg_parse_flat_buf_str(ft, ftl, &cnt, &ec, &esz, &eal)) { all_flat = 0; break; }
+      tc = 15; fsz = cnt * esz; fal = eal;
+      aux = ((uint64_t)(uint32_t)ec << 32) | (uint64_t)cnt;
+    } else if (ft && ftl > 0) {
+      int cidx = sdef_index(cx, ft, ftl);
+      if (cidx < 0 || !sdef_ensure_flat(cx, cidx)) { all_flat = 0; break; }
+      tc = 14;
+      fsz = cx->sdefs[cidx].byte_size;
+      fal = cx->sdefs[cidx].byte_align;
+      child_idx = cidx;
+    } else {
+      all_flat = 0; break;
+    }
+
+    off = cg_align_up(off, fal);
+    cx->sdefs[sidx].flay[k].offset = off;
+    cx->sdefs[sidx].flay[k].size = fsz;
+    cx->sdefs[sidx].flay[k].align = fal;
+    cx->sdefs[sidx].flay[k].type_code = tc;
+    cx->sdefs[sidx].flay[k].aux = aux;
+    cx->sdefs[sidx].flay[k].child_sdef_idx = child_idx;
+    off += fsz;
+    if (fal > max_al) max_al = fal;
+  }
+
+  sd = &cx->sdefs[sidx];
+  sd->layout_ready = 2;
+  if (!all_flat) { sd->is_flat = 0; return 0; }
+  sd->byte_align = max_al;
+  sd->byte_size = off == 0 ? 1u : cg_align_up(off, max_al);
+  /* Deterministic FNV-1a type_id over name + field layout. */
+  uint32_t h = cg_fnv1a(sd->name, sd->len);
+  h = (h ^ sd->byte_size) * 16777619u;
+  for (int k = 0; k < sd->nf; k++) {
+    for (uint32_t i = 0; i < sd->fl[k]; i++) { h ^= (uint8_t)sd->fn[k][i]; h *= 16777619u; }
+    h = (h ^ sd->flay[k].offset) * 16777619u;
+    h = (h ^ sd->flay[k].type_code) * 16777619u;
+  }
+  sd->type_id = h ? h : 1u;
+  sd->is_flat = 1;
+  return 1;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static void put_le64(uint8_t *p, uint64_t v) {
+  put_le32(p, (uint32_t)v); put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* Emit read-only JaclFlatDesc (+ field table + names) into cx->m data and return its IrVal address. */
+static IrVal sdef_emit_desc(Cx *cx, int sidx) {
+  if (!sdef_ensure_flat(cx, sidx)) return irb_const_i64(cx->f, cx->cur, 0);
+  if (cx->sdefs[sidx].desc_emitted)
+    return irb_data_addr(cx->f, cx->cur, cx->sdefs[sidx].desc_data_off);
+
+  /* Emit nested child descriptors first so their desc_data_off values are fixed. */
+  for (int k = 0; k < cx->sdefs[sidx].nf; k++) {
+    int cidx = cx->sdefs[sidx].flay[k].child_sdef_idx;
+    if (cidx >= 0 && !cx->sdefs[cidx].desc_emitted) (void)sdef_emit_desc(cx, cidx);
+  }
+
+  SDef *sd = &cx->sdefs[sidx];
+  uint32_t hdr_sz = 16u; /* JaclFlatDesc: 4 * uint32_t */
+  uint32_t fld_sz = 24u; /* JaclFlatFieldDesc: off(4)+sz(4)+tc(2)+nlen(2)+noff(4)+aux(8) */
+  uint32_t str_base = hdr_sz + (uint32_t)sd->nf * fld_sz;
+  uint32_t total = str_base + sd->len + 1u;
+  for (int k = 0; k < sd->nf; k++) total += sd->fl[k] + 1u;
+
+  uint8_t *buf = (uint8_t *)calloc(total, 1);
+  if (!buf) { cx_fail(cx, "out of memory"); return 0; }
+
+  uint64_t my_off = irb_next_data_off(cx->m);
+  put_le32(buf + 0, sd->type_id);
+  put_le32(buf + 4, sd->byte_size);
+  put_le32(buf + 8, sd->len);
+  put_le32(buf + 12, (uint32_t)sd->nf);
+
+  uint32_t cur_str = str_base;
+  memcpy(buf + cur_str, sd->name, sd->len);
+  cur_str += sd->len + 1u;
+
+  for (int k = 0; k < sd->nf; k++) {
+    uint8_t *fp = buf + hdr_sz + (uint32_t)k * fld_sz;
+    uint64_t aux = sd->flay[k].aux;
+    if (sd->flay[k].type_code == 14 && sd->flay[k].child_sdef_idx >= 0) {
+      uint64_t coff = cx->sdefs[sd->flay[k].child_sdef_idx].desc_data_off;
+      aux = (uint64_t)((int64_t)coff - (int64_t)my_off);
+    }
+    put_le32(fp + 0, sd->flay[k].offset);
+    put_le32(fp + 4, sd->flay[k].size);
+    put_le16(fp + 8, sd->flay[k].type_code);
+    put_le16(fp + 10, (uint16_t)sd->fl[k]);
+    put_le32(fp + 12, cur_str);
+    put_le64(fp + 16, aux);
+    memcpy(buf + cur_str, sd->fn[k], sd->fl[k]);
+    cur_str += sd->fl[k] + 1u;
+  }
+
+  sd->desc_data_off = irb_add_data(cx->m, (const char *)buf, total);
+  sd->desc_emitted = 1;
+  free(buf);
+  return irb_data_addr(cx->f, cx->cur, sd->desc_data_off);
+}
+
+/* Statically identify the flat SDef index of an expression, or -1 if unknown / non-flat. */
+static int expr_flat_sdef(Cx *cx, AstNode *n) {
+  if (!n) return -1;
+  int sidx = -1;
+  if (n->type == AST_VAR_REF) {
+    Binding *bd = env_lookup_marked(cx, n->data.var_ref.name, n->data.var_ref.length, n->scope_mark);
+    if (bd && bd->struct_sdef_idx >= 0) sidx = bd->struct_sdef_idx;
+  }
+  if (sidx < 0 && n->inferred_type == TYPE_STRUCT && n->inferred_struct_idx != UINT32_MAX) {
+    for (int i = 0; i < cx->nsdefs; i++)
+      if (cx->sdefs[i].tidx == n->inferred_struct_idx) { sidx = i; break; }
+  }
+  if (sidx < 0 && n->type == AST_COMMAND) {
+    uint8_t hid = n->data.command.head_id;
+    AstNode *hd = n->data.command.head;
+    if ((hid == HEAD_UNBOX || hid == HEAD_FRAME_VIEW) && n->data.command.arg_count == 2 &&
+        n->data.command.args[0]->type == AST_LIT_STRING) {
+      sidx = sdef_index(cx, n->data.command.args[0]->data.lit_string.value,
+                        n->data.command.args[0]->data.lit_string.length);
+    } else if (hid == HEAD_DOT && n->data.command.arg_count == 2 &&
+               n->data.command.args[1]->type == AST_LIT_STRING) {
+      int psidx = expr_flat_sdef(cx, n->data.command.args[0]);
+      if (psidx >= 0) {
+        int fi = sdef_find_field(&cx->sdefs[psidx],
+                                 n->data.command.args[1]->data.lit_string.value,
+                                 n->data.command.args[1]->data.lit_string.length);
+        if (fi >= 0 && cx->sdefs[psidx].flay[fi].type_code == 14)
+          sidx = cx->sdefs[psidx].flay[fi].child_sdef_idx;
+      }
+    } else if (hd && hd->type == AST_LIT_STRING) {
+      sidx = sdef_index(cx, hd->data.lit_string.value, hd->data.lit_string.length);
+    }
+  }
+  if (sidx >= 0 && sdef_ensure_flat(cx, sidx)) return sidx;
+  return -1;
+}
+
+/* Peel a static chain `$root->f1->f2->...->fn` on a flat struct to `(root, leaf_sidx, leaf_fi, total_byte_off)`. */
+static int peel_flat_field_chain(Cx *cx, AstNode *dot, AstNode **out_root,
+                                 int *out_leaf_sidx, int *out_leaf_fi, uint32_t *out_total_off) {
+  if (!dot || dot->type != AST_COMMAND || dot->data.command.head_id != HEAD_DOT ||
+      dot->data.command.arg_count != 2 || dot->data.command.args[1]->type != AST_LIT_STRING)
+    return 0;
+  AstNode *recv = dot->data.command.args[0];
+  /* Try peeling a deeper nested flat struct chain first (`$o->inner->x`). */
+  AstNode *sub_root = NULL; int sub_sidx = -1, sub_fi = -1; uint32_t sub_off = 0;
+  if (peel_flat_field_chain(cx, recv, &sub_root, &sub_sidx, &sub_fi, &sub_off)) {
+    if (cx->sdefs[sub_sidx].flay[sub_fi].type_code == 14) {
+      int csidx = cx->sdefs[sub_sidx].flay[sub_fi].child_sdef_idx;
+      if (csidx >= 0 && sdef_ensure_flat(cx, csidx)) {
+        int fi = sdef_find_field(&cx->sdefs[csidx],
+                                 dot->data.command.args[1]->data.lit_string.value,
+                                 dot->data.command.args[1]->data.lit_string.length);
+        if (fi >= 0) {
+          *out_root = sub_root;
+          *out_leaf_sidx = csidx;
+          *out_leaf_fi = fi;
+          *out_total_off = sub_off + cx->sdefs[csidx].flay[fi].offset;
+          return 1;
+        }
+      }
+    }
+    return 0;
+  }
+  int sidx = expr_flat_sdef(cx, recv);
+  if (sidx < 0) return 0;
+  int fi = sdef_find_field(&cx->sdefs[sidx],
+                           dot->data.command.args[1]->data.lit_string.value,
+                           dot->data.command.args[1]->data.lit_string.length);
+  if (fi < 0) return 0;
+  *out_root = recv;
+  *out_leaf_sidx = sidx;
+  *out_leaf_fi = fi;
+  *out_total_off = cx->sdefs[sidx].flay[fi].offset;
+  return 1;
+}
+
+static IrVal emit_fstruct_base_ptr(Cx *cx, IrVal sv) {
+  IrVal mask = irb_const_i64(cx->f, cx->cur, (int64_t)0x00FFFFFFFFFFFFFFLL);
+  return irb_intbin(cx->f, cx->cur, IRB_I64, IRB_AND, sv, mask);
+}
+
+/* Load a scalar field from a flat struct directly into its raw machine register (IRB_I32/I64/F32/F64). */
+static IrVal emit_fstruct_load_raw(Cx *cx, IrVal sv, uint32_t byte_off, uint16_t type_code, int want_raw_rep) {
+  (void)want_raw_rep;
+  IrVal base = emit_fstruct_base_ptr(cx, sv);
+  uint64_t off = 16u + (uint64_t)byte_off;
+  switch (type_code) {
+    case 0: return irb_load(cx->f, cx->cur, IRB_LOAD_I32_8S,  base, off, 0);
+    case 1: return irb_load(cx->f, cx->cur, IRB_LOAD_I32_8U,  base, off, 0);
+    case 2: return irb_load(cx->f, cx->cur, IRB_LOAD_I32_16S, base, off, 0);
+    case 3: return irb_load(cx->f, cx->cur, IRB_LOAD_I32_16U, base, off, 0);
+    case 4: return irb_load(cx->f, cx->cur, IRB_LOAD_I32,     base, off, 0);
+    case 5: return irb_load(cx->f, cx->cur, IRB_LOAD_I32,     base, off, 0);
+    case 6: return irb_load(cx->f, cx->cur, IRB_LOAD_I64,     base, off, 0);
+    case 7: return irb_load(cx->f, cx->cur, IRB_LOAD_I64,     base, off, 0);
+    case 8: return irb_load(cx->f, cx->cur, IRB_LOAD_F32,     base, off, 0);
+    case 9: return irb_load(cx->f, cx->cur, IRB_LOAD_F64,     base, off, 0);
+    default: return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+  }
+}
+
+/* Load a field from a flat struct at cumulative byte offset `total_off`, returning a tagged JaclVal. */
+static IrVal emit_fstruct_load_field_at(Cx *cx, IrVal sv, int sidx, int fi, uint32_t total_off) {
+  uint16_t tc = cx->sdefs[sidx].flay[fi].type_code;
+  uint32_t fsz = cx->sdefs[sidx].flay[fi].size;
+  uint64_t aux = cx->sdefs[sidx].flay[fi].aux;
+  int child_sidx = cx->sdefs[sidx].flay[fi].child_sdef_idx;
+  uint64_t off = 16u + (uint64_t)total_off;
+
+  if (tc <= 4) {
+    IrVal w = emit_fstruct_load_raw(cx, sv, total_off, tc, REP_I32);
+    return box_i32(cx, w);
+  }
+  if (tc == 5) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal w32 = irb_load(cx->f, cx->cur, IRB_LOAD_I32, base, off, 0);
+    IrVal w64 = irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, w32);
+    IrVal a[] = {cx->sp, w64};
+    return emit_rt_call(cx, "jacl_i64_box", a, 2);
+  }
+  if (tc == 6 || tc == 7) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal w = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off, 0);
+    IrVal a[] = {cx->sp, w};
+    return emit_rt_call(cx, tc == 7 ? "jacl_u64_box" : "jacl_i64_box", a, 2);
+  }
+  if (tc == 8) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal bits32 = irb_load(cx->f, cx->cur, IRB_LOAD_I32, base, off, 0);
+    IrVal bits64 = irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, bits32);
+    return box_f32_bits(cx, bits64);
+  }
+  if (tc == 9) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal bits = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off, 0);
+    IrVal a[] = {cx->sp, bits};
+    return emit_rt_call(cx, "jacl_f64_box", a, 2);
+  }
+  if (tc == 10) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal b = irb_load(cx->f, cx->cur, IRB_LOAD_I32_8U, base, off, 0);
+    IrVal nz = irb_intcmp(cx->f, cx->cur, IRB_I32, IRB_NE, b, irb_const_i32(cx->f, cx->cur, 0));
+    IrVal bz = irb_convert(cx->f, cx->cur, IRB_EXTEND_I32U, nz);
+    return irb_intbin(cx->f, cx->cur, IRB_I64, IRB_OR, bz, irb_const_i64(cx->f, cx->cur, JACLVAL_FALSE));
+  }
+  if (tc == 13) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal fn = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off, 0);
+    IrVal tag = irb_const_i64(cx->f, cx->cur, (int64_t)((uint64_t)0x17 << 56));
+    return irb_intbin(cx->f, cx->cur, IRB_I64, IRB_OR, fn, tag);
+  }
+  if (tc == 15) {
+    /* Zero-copy aliasing JACL_TAG_FBUF view over the flat struct's inline bytes! */
+    int32_t ec = (int32_t)(aux >> 32);
+    int32_t cnt = (int32_t)(aux & 0xFFFFFFFFu);
+    IrVal a[] = {
+      cx->sp, sv,
+      irb_const_i64(cx->f, cx->cur, (int64_t)(8u + total_off)),
+      irb_const_i64(cx->f, cx->cur, (int64_t)cnt),
+      irb_const_i64(cx->f, cx->cur, (int64_t)ec)
+    };
+    return emit_rt_call(cx, "jacl_fbuf_subview_blob", a, 5);
+  }
+  if (tc == 14 && child_sidx >= 0) {
+    int psv = pin_push(cx, sv);
+    IrVal dptr = sdef_emit_desc(cx, child_sidx);
+    IrVal na[] = {cx->sp, dptr};
+    IrVal dst = emit_rt_call(cx, "jacl_fstruct_new", na, 2);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (fsz > 0) {
+      IrVal dbase = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, emit_fstruct_base_ptr(cx, dst),
+                               irb_const_i64(cx->f, cx->cur, 16));
+      IrVal sbase = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, emit_fstruct_base_ptr(cx, sv),
+                               irb_const_i64(cx->f, cx->cur, (int64_t)off));
+      irb_mem_copy(cx->f, cx->cur, dbase, sbase, irb_const_i64(cx->f, cx->cur, (int64_t)fsz));
+    }
+    return dst;
+  }
+  if (tc == 11) {
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal addr = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off, 0);
+    IrVal ba[] = {cx->sp, addr};
+    IrVal boxed = emit_rt_call(cx, "jacl_u64_box", ba, 2);
+    int pb = pin_push(cx, boxed);
+    IrVal tn = compile_string_literal(cx, "void", 4);
+    boxed = pin_get(cx, pb);
+    pin_drop(cx, pb);
+    IrVal ca[] = {cx->sp, boxed, tn};
+    return emit_rt_call(cx, "jacl_ptr_cast", ca, 3);
+  }
+  if (tc == 12) {
+    int32_t ec = (int32_t)(aux & 0xFFFFFFFFu);
+    static const int esz_tbl[11] = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 1};
+    int esz = (ec >= 0 && ec <= 10) ? esz_tbl[ec] : 8;
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrVal ptr = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off, 0);
+    IrVal len = irb_load(cx->f, cx->cur, IRB_LOAD_I64, base, off + 8u, 0);
+    IrVal a[] = {
+      cx->sp, ptr, len, sv,
+      irb_const_i64(cx->f, cx->cur, (int64_t)esz),
+      irb_const_i64(cx->f, cx->cur, (int64_t)ec)
+    };
+    return emit_rt_call(cx, "jacl_slice_new", a, 6);
+  }
+  /* Fallback to runtime descriptor get. */
+  int psv = pin_push(cx, sv);
+  IrVal fname = compile_string_literal(cx, cx->sdefs[sidx].fn[fi], cx->sdefs[sidx].fl[fi]);
+  sv = pin_get(cx, psv);
+  pin_drop(cx, psv);
+  IrVal a[] = {cx->sp, sv, fname};
+  return emit_rt_call(cx, "jacl_fstruct_get", a, 3);
+}
+
+/* Store `val_node` into a flat struct field at cumulative byte offset `total_off`. */
+static IrVal emit_fstruct_store_field_at(Cx *cx, IrVal sv, int sidx, int fi, uint32_t total_off, AstNode *val_node) {
+  uint16_t tc = cx->sdefs[sidx].flay[fi].type_code;
+  uint32_t fsz = cx->sdefs[sidx].flay[fi].size;
+  uint64_t off = 16u + (uint64_t)total_off;
+  int psv = pin_push(cx, sv);
+
+  /* Fast raw-typed scalar stores: zero boxing / unboxing overhead! */
+  if (tc <= 4 && (val_node->inferred_type == TYPE_I32 ||
+                  (val_node->type == AST_LIT_INT && lit_fits_i32(val_node)))) {
+    IrVal raw64 = compile_i32_tree_raw(cx, val_node);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    IrVal w32 = unbox_i32(cx, raw64);
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    IrStoreOp sop = (tc <= 1) ? IRB_STORE_I32_8 : (tc <= 3) ? IRB_STORE_I32_16 : IRB_STORE_I32;
+    irb_store(cx->f, cx->cur, sop, base, w32, off, 0);
+    return box_i32(cx, w32);
+  }
+  if (tc == 5 && val_node->inferred_type == TYPE_U32) {
+    IrVal raw64 = compile_uint_tree_raw(cx, val_node, 32);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    IrVal w32 = unbox_i32(cx, raw64);
+    irb_store(cx->f, cx->cur, IRB_STORE_I32, emit_fstruct_base_ptr(cx, sv), w32, off, 0);
+    return raw_to_tagged(cx, raw64, REP_U32);
+  }
+  if (tc == 6 && val_node->inferred_type == TYPE_I64) {
+    IrVal raw64 = compile_i64_tree(cx, val_node);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), raw64, off, 0);
+    return raw_to_tagged(cx, raw64, REP_I64);
+  }
+  if (tc == 7 && val_node->inferred_type == TYPE_U64) {
+    IrVal raw64 = compile_uint_tree_raw(cx, val_node, 64);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), raw64, off, 0);
+    return raw_to_tagged(cx, raw64, REP_U64);
+  }
+  if (tc == 8 && (val_node->inferred_type == TYPE_F32 || val_node->type == AST_LIT_FLOAT)) {
+    IrVal bits64 = compile_float_tree_raw(cx, val_node, 0);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    IrVal bits32 = unbox_i32(cx, bits64);
+    irb_store(cx->f, cx->cur, IRB_STORE_I32, emit_fstruct_base_ptr(cx, sv), bits32, off, 0);
+    return box_f32_bits(cx, bits64);
+  }
+  if (tc == 9 && (val_node->inferred_type == TYPE_F64 || val_node->type == AST_LIT_FLOAT)) {
+    IrVal bits64 = compile_float_tree_raw(cx, val_node, 1);
+    sv = pin_get(cx, psv);
+    pin_drop(cx, psv);
+    if (cx->failed) return 0;
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), bits64, off, 0);
+    return raw_to_tagged(cx, bits64, REP_F64);
+  }
+
+  /* General path: compile val as JaclVal, then store into flat bytes. */
+  IrVal val = compile_expr(cx, val_node);
+  sv = pin_get(cx, psv);
+  pin_drop(cx, psv);
+  if (cx->failed) return 0;
+
+  if (tc <= 5) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal ua[] = {cx->sp, val};
+    IrVal raw64 = emit_rt_call(cx, tc == 5 ? "jacl_u64_unbox" : "jacl_i64_unbox", ua, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    IrVal w32 = unbox_i32(cx, raw64);
+    IrStoreOp sop = (tc <= 1) ? IRB_STORE_I32_8 : (tc <= 3) ? IRB_STORE_I32_16 : IRB_STORE_I32;
+    irb_store(cx->f, cx->cur, sop, emit_fstruct_base_ptr(cx, sv), w32, off, 0);
+    return val;
+  }
+  if (tc == 6 || tc == 7) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal ua[] = {cx->sp, val};
+    IrVal raw64 = emit_rt_call(cx, tc == 7 ? "jacl_u64_unbox" : "jacl_i64_unbox", ua, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), raw64, off, 0);
+    return val;
+  }
+  if (tc == 8 || tc == 9) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal ua[] = {cx->sp, val};
+    IrVal raw64 = emit_rt_call(cx, tc == 9 ? "jacl_f64_unbox" : "jacl_f32_unbox", ua, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    if (tc == 8) irb_store(cx->f, cx->cur, IRB_STORE_I32, emit_fstruct_base_ptr(cx, sv), unbox_i32(cx, raw64), off, 0);
+    else         irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), raw64, off, 0);
+    return val;
+  }
+  if (tc == 10) {
+    IrVal b = emit_truthy(cx, val);
+    irb_store(cx->f, cx->cur, IRB_STORE_I32_8, emit_fstruct_base_ptr(cx, sv), b, off, 0);
+    return val;
+  }
+  if (tc == 14) {
+    if (fsz > 0) {
+      IrVal dbase = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, emit_fstruct_base_ptr(cx, sv),
+                               irb_const_i64(cx->f, cx->cur, (int64_t)off));
+      IrVal sbase = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, emit_fstruct_base_ptr(cx, val),
+                               irb_const_i64(cx->f, cx->cur, 16));
+      irb_mem_copy(cx->f, cx->cur, dbase, sbase, irb_const_i64(cx->f, cx->cur, (int64_t)fsz));
+    }
+    return val;
+  }
+  if (tc == 11) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal pa[] = {cx->sp, val};
+    IrVal addr = emit_rt_call(cx, "jacl_raw_ptr", pa, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), addr, off, 0);
+    return val;
+  }
+  if (tc == 12) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal pa[] = {cx->sp, val};
+    IrVal ptr = emit_rt_call(cx, "jacl_slice_ptr_raw", pa, 2);
+    int pp = pin_push(cx, ptr);
+    IrVal la[] = {cx->sp, pin_get(cx, pv)};
+    IrVal len = emit_rt_call(cx, "jacl_slice_len_raw", la, 2);
+    ptr = pin_get(cx, pp); sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 3);
+    IrVal base = emit_fstruct_base_ptr(cx, sv);
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, base, ptr, off, 0);
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, base, len, off + 8u, 0);
+    return val;
+  }
+  if (tc == 13) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal fa[] = {cx->sp, val};
+    IrVal fn = emit_rt_call(cx, "jacl_closure_fn", fa, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    irb_store(cx->f, cx->cur, IRB_STORE_I64, emit_fstruct_base_ptr(cx, sv), fn, off, 0);
+    return val;
+  }
+  if (tc == 15) {
+    int pv = pin_push(cx, val);
+    int ps = pin_push(cx, sv);
+    IrVal pa[] = {cx->sp, val};
+    IrVal src = emit_rt_call(cx, "jacl_raw_ptr", pa, 2);
+    sv = pin_get(cx, ps); val = pin_get(cx, pv);
+    pin_release(cx, pv, 2);
+    if (fsz > 0) {
+      IrVal dbase = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, emit_fstruct_base_ptr(cx, sv),
+                               irb_const_i64(cx->f, cx->cur, (int64_t)off));
+      irb_mem_copy(cx->f, cx->cur, dbase, src, irb_const_i64(cx->f, cx->cur, (int64_t)fsz));
+    }
+    return val;
+  }
+  /* Final fallback to jacl_fstruct_put. */
+  int pv = pin_push(cx, val);
+  int ps = pin_push(cx, sv);
+  IrVal fname = compile_string_literal(cx, cx->sdefs[sidx].fn[fi], cx->sdefs[sidx].fl[fi]);
+  sv = pin_get(cx, ps); val = pin_get(cx, pv);
+  pin_release(cx, pv, 2);
+  IrVal a[] = {cx->sp, sv, fname, val};
+  return emit_rt_call(cx, "jacl_fstruct_put", a, 4);
+}
+
+/* Compute LP64 LE sizeof/alignof for a type AST node (fallback when typer did not stamp inferred_buf_len). */
+static int cg_type_node_layout(Cx *cx, AstNode *tn, uint32_t *out_sz, uint32_t *out_al) {
+  if (!tn) return 0;
+  if (tn->type == AST_LIT_STRING) {
+    const char *s = tn->data.lit_string.value;
+    uint32_t l = tn->data.lit_string.length;
+    if (cg_scalar_type_code(s, l, out_sz, out_al) >= 0) return 1;
+    int sidx = sdef_index(cx, s, l);
+    if (sidx >= 0 && sdef_ensure_flat(cx, sidx)) {
+      *out_sz = cx->sdefs[sidx].byte_size;
+      *out_al = cx->sdefs[sidx].byte_align;
+      return 1;
+    }
+    return 0;
+  }
+  if (tn->type == AST_COMMAND && tn->data.command.head && tn->data.command.head->type == AST_LIT_STRING) {
+    const char *h = tn->data.command.head->data.lit_string.value;
+    uint32_t hl = tn->data.command.head->data.lit_string.length;
+    if (hl == 3 && memcmp(h, "Ptr", 3) == 0)   { *out_sz = 8;  *out_al = 8; return 1; }
+    if (hl == 5 && memcmp(h, "Slice", 5) == 0) { *out_sz = 16; *out_al = 8; return 1; }
+    if (hl == 5 && memcmp(h, "FnPtr", 5) == 0) { *out_sz = 8;  *out_al = 8; return 1; }
+    if (hl == 3 && memcmp(h, "Arr", 3) == 0)   { *out_sz = 24; *out_al = 8; return 1; }
+    if (hl == 3 && memcmp(h, "Buf", 3) == 0 && tn->data.command.arg_count == 2 &&
+        tn->data.command.args[0]->type == AST_LIT_INT) {
+      uint32_t esz = 0, eal = 0;
+      if (cg_type_node_layout(cx, tn->data.command.args[1], &esz, &eal)) {
+        *out_sz = (uint32_t)tn->data.command.args[0]->data.lit_int.value * esz;
+        *out_al = eal;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int cg_sizeof_alignof_node(Cx *cx, AstNode *node, uint32_t *out_val) {
+  if (!node || node->type != AST_COMMAND || node->data.command.arg_count != 1) return 0;
+  if (node->inferred_buf_len > 0) { *out_val = node->inferred_buf_len; return 1; }
+  uint32_t sz = 0, al = 0;
+  if (!cg_type_node_layout(cx, node->data.command.args[0], &sz, &al)) return 0;
+  *out_val = (node->data.command.head_id == HEAD_ALIGNOF) ? al : sz;
+  return 1;
+}
+
 /* `noinline`: these exist ONLY to keep each emitted function under the host optimizer's limit,
  * and each is called exactly once — at -O2 clang would inline it straight back and undo the
  * split (measured: without this the caller's estimated emitted size barely moves). */
@@ -7,12 +636,13 @@ __attribute__((noinline))
 static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *handled) {
   *handled = 1;
   /* Struct constructor `[Point x 1 y 2]` — named (field value) pairs; declared
-   * fields not given stay nil. Field slots are initialized in declaration order
-   * (names + nil), then the provided pairs overwrite by name. */
+   * fields not given stay zero-initialized. */
   if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {
-    SDef *sd = sdef_lookup(cx, node->data.command.head->data.lit_string.value,
-                           node->data.command.head->data.lit_string.length);
-    if (sd) {
+    int sidx = sdef_index(cx, node->data.command.head->data.lit_string.value,
+                          node->data.command.head->data.lit_string.length);
+    if (sidx >= 0) {
+      SDef *sd = &cx->sdefs[sidx];
+      int is_flat = sdef_ensure_flat(cx, sidx);
       /* Base: every field at its type's zero default (structs zero recursively). */
       IrVal sv = emit_struct_zero(cx, sd, 0);
       uint32_t argc2 = node->data.command.arg_count;
@@ -20,20 +650,102 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
         if (node->data.command.args[i]->type != AST_LIT_STRING) {
           cx_fail(cx, "struct constructor expects `field value` pairs"); return 0;
         }
-        int spm = pin_mark(cx);
-        (void)pin_push(cx, sv);
-        (void)pin_push(cx, compile_string_literal(cx, node->data.command.args[i]->data.lit_string.value,
-                                                  node->data.command.args[i]->data.lit_string.length));
-        IrVal val = compile_expr(cx, node->data.command.args[i + 1]);
-        if (cx->failed) return 0;
-        sv = pin_get(cx, spm);
-        IrVal fname = pin_get(cx, spm + 1);
-        pin_release(cx, spm, 2);
-        IrVal pa[] = {cx->sp, sv, fname, val};
-        (void)emit_rt_call(cx, "jacl_struct_put", pa, 4);
+        const char *fn = node->data.command.args[i]->data.lit_string.value;
+        uint32_t fl = node->data.command.args[i]->data.lit_string.length;
+        if (is_flat) {
+          int fi = sdef_find_field(&cx->sdefs[sidx], fn, fl);
+          if (fi < 0) { cx_failf(cx, "codegen: unknown field '%.*s' in struct constructor", fn, fl); return 0; }
+          int psv = pin_push(cx, sv);
+          (void)emit_fstruct_store_field_at(cx, sv, sidx, fi, cx->sdefs[sidx].flay[fi].offset,
+                                            node->data.command.args[i + 1]);
+          sv = pin_get(cx, psv);
+          pin_drop(cx, psv);
+          if (cx->failed) return 0;
+        } else {
+          int spm = pin_mark(cx);
+          (void)pin_push(cx, sv);
+          (void)pin_push(cx, compile_string_literal(cx, fn, fl));
+          IrVal val = compile_expr(cx, node->data.command.args[i + 1]);
+          if (cx->failed) return 0;
+          sv = pin_get(cx, spm);
+          IrVal fname = pin_get(cx, spm + 1);
+          pin_release(cx, spm, 2);
+          IrVal pa[] = {cx->sp, sv, fname, val};
+          (void)emit_rt_call(cx, "jacl_struct_put", pa, 4);
+        }
       }
       return sv;
     }
+  }
+
+  /* `[sizeof T]` / `[alignof T]` — compile-time LP64 LE layout constants (#337, #340). */
+  if ((hid == HEAD_SIZEOF || hid == HEAD_ALIGNOF) && node->data.command.arg_count == 1) {
+    uint32_t val = 0;
+    if (!cg_sizeof_alignof_node(cx, node, &val)) {
+      cx_fail(cx, "sizeof/alignof expects a static C-ABI type"); return 0;
+    }
+    IrVal a[] = {cx->sp, irb_const_i64(cx->f, cx->cur, (int64_t)val)};
+    return emit_rt_call(cx, "jacl_u64_box", a, 2);
+  }
+
+  /* `output S` — compile-time Unir stream output schema declaration (#210): no-op at runtime. */
+  if (hid == HEAD_OUTPUT) {
+    return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+  }
+
+  /* `[frame-view S $bytes]` — validate byte length and decode Unir flat frame into struct S (#210). */
+  if (hid == HEAD_FRAME_VIEW && node->data.command.arg_count == 2 &&
+      node->data.command.args[0]->type == AST_LIT_STRING) {
+    int sidx = sdef_index(cx, node->data.command.args[0]->data.lit_string.value,
+                          node->data.command.args[0]->data.lit_string.length);
+    if (sidx < 0 || !sdef_ensure_flat(cx, sidx)) {
+      cx_fail(cx, "frame-view expects a flat static struct type"); return 0;
+    }
+    IrVal bytes = compile_expr(cx, node->data.command.args[1]);
+    if (cx->failed) return 0;
+    int pb = pin_push(cx, bytes);
+    IrVal dptr = sdef_emit_desc(cx, sidx);
+    bytes = pin_get(cx, pb);
+    pin_drop(cx, pb);
+    IrVal a[] = {cx->sp, bytes, dptr};
+    return emit_rt_call(cx, "jacl_frame_view", a, 3);
+  }
+
+  /* `[fstruct-to-bytes $s]` — serialize a flat struct's LP64 LE bytes into `[Buf N u8]` (#210). */
+  if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING &&
+      node->data.command.head->data.lit_string.length == 16 &&
+      memcmp(node->data.command.head->data.lit_string.value, "fstruct-to-bytes", 16) == 0 &&
+      node->data.command.arg_count == 1) {
+    IrVal sv = compile_expr(cx, node->data.command.args[0]);
+    if (cx->failed) return 0;
+    IrVal a[] = {cx->sp, sv};
+    return emit_rt_call(cx, "jacl_fstruct_to_bytes", a, 2);
+  }
+
+  /* `[unbox T $v]` — explicit dyn->static border crossing with #95 taint/secret refusal (#337).
+   * (1-arg `[unbox $b]` falls through to BI[] -> jacl_box_get for box cells.) */
+  if (hid == HEAD_UNBOX && node->data.command.arg_count == 2 &&
+      node->data.command.args[0]->type == AST_LIT_STRING) {
+    const char *tn = node->data.command.args[0]->data.lit_string.value;
+    uint32_t tl = node->data.command.args[0]->data.lit_string.length;
+    IrVal v = compile_expr(cx, node->data.command.args[1]);
+    if (cx->failed) return 0;
+    int sidx = sdef_index(cx, tn, tl);
+    if (sidx >= 0 && sdef_ensure_flat(cx, sidx)) {
+      int pv = pin_push(cx, v);
+      IrVal dptr = sdef_emit_desc(cx, sidx);
+      v = pin_get(cx, pv);
+      pin_drop(cx, pv);
+      IrVal a[] = {cx->sp, v, dptr};
+      return emit_rt_call(cx, "jacl_unbox_fstruct", a, 3);
+    }
+    int sc = cg_scalar_type_code(tn, tl, NULL, NULL);
+    if (sc >= 0) {
+      IrVal a[] = {cx->sp, v, irb_const_i64(cx->f, cx->cur, (int64_t)sc)};
+      return emit_rt_call(cx, "jacl_unbox_scalar", a, 3);
+    }
+    cx_failf(cx, "unbox: unsupported static target type '%.*s'", tn, tl);
+    return 0;
   }
 
   /* `[to TYPE V]` — cast (the TYPE word compiles as a string). */
@@ -302,6 +1014,10 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_BUF_USET,   "jacl_arr_set_at", 3},
       {HEAD_BUF_LEN,    "jacl_len",        1},
       {HEAD_BUF_STRING, "jacl_fbuf_string", 1},
+      {HEAD_AS_SLICE,   "jacl_slice_from", 1},
+      {HEAD_SLICE_LEN,  "jacl_slice_len_v", 1},
+      {HEAD_SLICE_GET,  "jacl_slice_get",  2},
+      {HEAD_SLICE_SET,  "jacl_slice_set",  3},
       {HEAD_BYTE_LENGTH, "jacl_byte_len",  1},
       {HEAD_STR_FIND,    "jacl_str_find",        2},
       {HEAD_STR_FIND,    "jacl_str_find_from",   3},

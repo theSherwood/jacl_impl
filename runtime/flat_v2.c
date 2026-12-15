@@ -116,6 +116,23 @@ JaclVal jacl_fstruct_typeof(JaclVal sv) {
   return jacl_str_new(fdesc_name(d), d->name_len);
 }
 
+JaclVal jacl_fbuf_subview_blob(JaclVal owner, int64_t payload_byte_off, int64_t count, int64_t elem_code) {
+  int32_t ec = (int32_t)elem_code;
+  int es = fb_esize(ec);
+  int32_t base = (int32_t)(payload_byte_off / (int64_t)es);
+  JACL_ROOTS_1(owner);
+  JaclObj *hdr = (JaclObj *)jacl_alloc(JOBJ_NODE, 5u * 8u);
+  JaclVal *h = (JaclVal *)jacl_obj_payload(hdr);
+  h[0] = jaclrt_i32(ec);
+  h[1] = jaclrt_i32(base);
+  h[2] = owner;
+  h[3] = jaclrt_i32(1);
+  h[4] = jaclrt_i32((int32_t)count);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_FBUF, hdr) | jaclrt_data_flags(owner);
+  JACL_ROOTS_END();
+  return res;
+}
+
 static JaclVal fstruct_load_field(JaclVal owner, const JaclFlatDesc *d,
                                   const JaclFlatFieldDesc *f, const uint8_t *slot) {
   uint16_t tc = f->type_code;
@@ -149,11 +166,7 @@ static JaclVal fstruct_load_field(JaclVal owner, const JaclFlatDesc *d,
   if (tc == 15) {
     int32_t ec = (int32_t)(f->aux >> 32);
     int32_t cnt = (int32_t)(f->aux & 0xFFFFFFFFu);
-    JACL_ROOTS_1(owner);
-    JaclVal b = jacl_fbuf_new(jaclrt_i32(cnt), jaclrt_i32(ec));
-    if (f->size > 0) memcpy(fb_data(b), slot, f->size);
-    JACL_ROOTS_END();
-    return b;
+    return jacl_fbuf_subview_blob(owner, 8 + (int64_t)f->offset, (int64_t)cnt, (int64_t)ec);
   }
   return JACL_NIL;
 }
@@ -175,7 +188,7 @@ static void fstruct_store_field(const JaclFlatFieldDesc *f, uint8_t *slot, JaclV
     return;
   }
   if (tc == 13) {
-    uint64_t fn = v & JACL_PAYLOAD_MASK;
+    uint64_t fn = (jaclrt_type_index(v) == 0x08) ? (uint64_t)jacl_closure_fn(v) : (v & JACL_PAYLOAD_MASK);
     memcpy(slot, &fn, 8);
     return;
   }
@@ -231,6 +244,44 @@ JaclVal jacl_fstruct_put(JaclVal sv, JaclVal name, JaclVal val) {
         memcmp((const uint8_t *)d + fs[i].name_off, nbuf, nl) == 0) {
       fstruct_store_field(&fs[i], fstruct_bytes(sv) + fs[i].offset, val);
       return val;
+    }
+  }
+  return jaclrt_error();
+}
+
+JaclVal jacl_fstruct_addr_field(JaclVal sv, JaclVal name) {
+  if (jaclrt_is_error(sv)) return sv;
+  if (jaclrt_type_index(sv) != 0x13) return jaclrt_error();
+  if (jaclrt_is_nil(name)) {
+    JACL_ROOTS_1(sv);
+    JaclVal tn = jacl_fstruct_typeof(sv);
+    JaclVal res = jacl_ptr_cast(jacl_u64_box(jacl_fstruct_data_ptr(sv)), tn);
+    JACL_ROOTS_END();
+    return res;
+  }
+  if (!jaclrt_is_string(name)) return jaclrt_error();
+  const JaclFlatDesc *d = fstruct_desc(sv);
+  if (!d) return jaclrt_error();
+  uint32_t nl = jacl_str_len(name);
+  char nbuf[128];
+  if (nl >= sizeof(nbuf)) return jaclrt_error();
+  jacl_str_bytes(name, nbuf, (uint32_t)sizeof(nbuf));
+  const JaclFlatFieldDesc *fs = fdesc_fields(d);
+  for (uint32_t i = 0; i < d->field_count; i++) {
+    if (fs[i].name_len == nl &&
+        memcmp((const uint8_t *)d + fs[i].name_off, nbuf, nl) == 0) {
+      int64_t addr = jacl_fstruct_data_ptr(sv) + (int64_t)fs[i].offset;
+      if (fs[i].type_code < 10) {
+        JACL_ROOTS_0();
+        JaclObj *p = (JaclObj *)jacl_alloc(JOBJ_NODE, 2 * 8);
+        JaclVal *pp = (JaclVal *)jacl_obj_payload(p);
+        pp[0] = jacl_int_result(addr);
+        pp[1] = jaclrt_i32((int32_t)fs[i].type_code);
+        JaclVal res = jaclrt_from_ptr(JACL_TAG_FPTR, p);
+        JACL_ROOTS_0_END();
+        return res;
+      }
+      return jacl_ptr_cast(jacl_u64_box(addr), jacl_str_new("void", 4));
     }
   }
   return jaclrt_error();

@@ -164,6 +164,10 @@ uint64_t irb_add_data(IrModule *m, const char *bytes, uint32_t len) {
   return off;
 }
 
+uint64_t irb_next_data_off(const IrModule *m) {
+  return (m->data_top + 7) & ~(uint64_t)7;
+}
+
 IrVal irb_data_addr(IrFunc *f, IrBlock b, uint64_t local_off) {
   /* Link-form own-data address (v9 `data.self`): the object dialect carries the offset in
    * the instruction itself; `link` rewrites it to `i64.const (dbase + local_off)`. Replaces

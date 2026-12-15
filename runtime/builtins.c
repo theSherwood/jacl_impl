@@ -1447,12 +1447,7 @@ JaclVal jacl_addr_of(JaclVal base, JaclVal idx) {
   if (jaclrt_is_error(idx)) return idx;
   if (jaclrt_type_index(base) == 0x1E) return jacl_fbuf_addr(base, idx);  /* flat buffer: real addr */
   if (jaclrt_type_index(base) == 0x1F) return jacl_fptr_offset(base, idx); /* &($p->i): stride the fptr */
-  if (jaclrt_type_index(base) == 0x13) {
-    JACL_ROOTS_1(base);
-    JaclVal res = jacl_ptr_cast(jacl_u64_box(jacl_fstruct_data_ptr(base)), jacl_fstruct_typeof(base));
-    JACL_ROOTS_END();
-    return res;
-  }
+  if (jaclrt_type_index(base) == 0x13) return jacl_fstruct_addr_field(base, idx);
   JACL_KEEP(keep, 2);
   keep[0] = base;
   keep[1] = jacl_vec_empty();
