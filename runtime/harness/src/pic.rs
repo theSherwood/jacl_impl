@@ -64,6 +64,19 @@ pub const LIB_TEMEN_ALLOC: &str = "libtemen_alloc";
 /// Canonical Stage 4 PIC library name for the JACL runtime (`jacl_impl#250`).
 pub const LIB_JACLRT: &str = "libjaclrt";
 
+/// Canonical Stage 4 PIC library name for the pure-core JACL runtime (`jacl_impl#241`, `#334`).
+pub const LIB_JACLRT_CORE: &str = "libjaclrt_core";
+
+/// Output captured from running a JACL program dynamically linked against Stage 4 PIC `libjaclrt`.
+#[derive(Debug)]
+pub struct PicRunOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit: temen_kernel::ContextExit,
+    pub exit_code: Option<i32>,
+    pub fault_addr: Option<u64>,
+}
+
 /// Host-side compile-once cache of Stage 4 PIC [`CompiledLibrary`] artifacts keyed by name.
 #[derive(Default)]
 pub struct PicLibraryCache {
@@ -123,6 +136,90 @@ impl PicLibraryCache {
             data_exports: Vec::new(),
         };
         self.get_or_compile(engine, LIB_JACLRT, &unit)
+    }
+
+    /// Compiles the pure-core JACL runtime (without `JACL_UNIR` / `unir_cabi`) once per engine
+    /// into a Stage 4 PIC [`CompiledLibrary`] shared across guest domains (`#241`, `#334`).
+    pub fn get_or_compile_jaclrt_core(
+        &mut self,
+        engine: PicEngine,
+    ) -> Result<CompiledLibrary, PicError> {
+        let rt = crate::translate_runtime_core();
+        let unit = LinkUnit {
+            module: rt.module,
+            exports: rt.exports,
+            data_exports: Vec::new(),
+        };
+        self.get_or_compile(engine, LIB_JACLRT_CORE, &unit)
+    }
+
+    /// Compiles only the user JACL `program`, dynamically links it against the cached Stage 4 PIC
+    /// `libjaclrt_core` (with zero runtime recompilation across calls), and runs `__jacl_entry`
+    /// with standard powerbox I/O and `AddressSpace` grants (`jacl_impl#334`).
+    pub fn run_jacl_program(
+        &mut self,
+        engine: PicEngine,
+        program_name: &str,
+        mut program: Module,
+        stdin: Vec<u8>,
+        env: Vec<Vec<u8>>,
+    ) -> Result<PicRunOutput, PicError> {
+        let jaclrt = self.get_or_compile_jaclrt_core(engine)?;
+        // `pic_link` only adds `POWERBOX_STACK_RESERVE` above `entry_sp` when a library uses
+        // `data.top`; JACL passes `sp` explicitly into `__jacl_entry`, so ensure the window is
+        // at least one power-of-two larger than `jaclrt`'s static data (min 4 MiB) to leave
+        // headroom for the upward-growing data stack above `entry_sp`.
+        let min_log2 = jaclrt.memory_size_log2().unwrap_or(20).saturating_add(1).max(22);
+        match &mut program.memory {
+            Some(m) => m.size_log2 = m.size_log2.max(min_log2),
+            None => {
+                program.memory = Some(temen_ir::Memory {
+                    size_log2: min_log2,
+                    shadow: None,
+                });
+            }
+        }
+        let prog_unit = LinkUnit {
+            module: program,
+            exports: vec![("__jacl_entry".to_string(), 0)],
+            data_exports: Vec::new(),
+        };
+        let prog_lib = match engine {
+            PicEngine::Cranelift => compile_library_cranelift(&prog_unit)?,
+            PicEngine::Bytecode => compile_library_bytecode(&prog_unit)?,
+        };
+        let _ = program_name;
+        // Put `jaclrt` first so `prog_lib`'s local offset-0 data segments are rebased above
+        // `jaclrt`'s static image (well clear of the `[0, POWERBOX_NULL_GUARD)` unmapped guard).
+        let linked = link_libraries(&[jaclrt, prog_lib], Some("__jacl_entry"))?;
+
+        let pb = temen_runtime::StdPowerbox::new(stdin);
+        let args_blob = (!env.is_empty()).then(|| {
+            let env_refs: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+            temen_ir::write_args_blob(&[], &env_refs)
+        });
+        let mut cfg = temen_runtime::RunConfig {
+            mode: temen_runtime::RunMode::Cooperative,
+            limits: temen_kernel::Limits {
+                fuel: u64::MAX,
+                mem: 512 * 1024 * 1024,
+                tasks: 256,
+                ..temen_kernel::Limits::default()
+            },
+            reserved_size_log2: Some(temen_ir::default_reserved_log2()),
+            args_blob,
+            ..temen_runtime::RunConfig::default()
+        };
+        pb.configure_run(&mut cfg);
+        let sp = linked.entry_sp() as i64;
+        let out = temen_runtime::run_linked(&linked, &[sp], cfg);
+        Ok(PicRunOutput {
+            stdout: pb.take_stdout(),
+            stderr: pb.take_stderr(),
+            exit: out.exit,
+            exit_code: pb.exit_code(),
+            fault_addr: out.fault_addr,
+        })
     }
 
     /// Dynamically links `program` against cached `libs` (closed: all imports must resolve).

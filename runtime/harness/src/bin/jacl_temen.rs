@@ -77,7 +77,7 @@ enum FsGrant {
     Image(PathBuf),
 }
 
-/// `run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--workers N]`.
+/// `run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--bytecode] [--pic | --static] [--workers N]`.
 fn cmd_run(args: &[String]) -> ! {
     let mut prog: Option<PathBuf> = None;
     let mut exec_allow: Option<Vec<String>> = None;
@@ -85,6 +85,8 @@ fn cmd_run(args: &[String]) -> ! {
     let mut grant = FsGrant::None;
     let mut interp = false;
     let mut bytecode = false;
+    let mut force_static = false;
+    let mut force_pic = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -108,6 +110,8 @@ fn cmd_run(args: &[String]) -> ! {
             }
             "--interp" => interp = true,
             "--bytecode" => bytecode = true,
+            "--pic" => force_pic = true,
+            "--static" => force_static = true,
             // The scheduler's pool size for this run (jacl #152): passed as `JACL_WORKERS=N` in the
             // §3e environment, which `sched_init` reads. Absent, the runtime's default (1) stands.
             "--workers" => {
@@ -124,7 +128,7 @@ fn cmd_run(args: &[String]) -> ! {
     }
     let prog = prog.unwrap_or_else(|| die("run: missing <prog.jacl>"));
 
-    // Compile: frontend + TEMEN codegen via the emit driver.
+    // Compile: frontend + TEMEN codegen via the cached emit driver.
     let driver = build_driver();
     let out = Command::new(&driver)
         .env("JACL_STAGE_ON_TEMEN", "1")
@@ -139,8 +143,48 @@ fn cmd_run(args: &[String]) -> ! {
     let program = jacl_runtime_harness::decode_emitted(&out.stdout)
         .unwrap_or_else(|e| die(&format!("decode emitted IR: {e}")));
 
-    // Link against the translated runtime + extern catalog; powerbox; instantiate.
-    eprintln!("jacl-temen: translating runtime…");
+    let env_vars: Vec<Vec<u8>> = workers
+        .map(|n| format!("JACL_WORKERS={n}").into_bytes())
+        .into_iter()
+        .collect();
+
+    // Stage 4 PIC path (#334): compile only the user program and dynamically link against cached
+    // `libjaclrt_core` when running a pure-core script without host fs/exec grants or `--static`.
+    let uses_unir = jacl_runtime_harness::program_uses_unir(&program);
+    let has_extern_cat = program.imports.iter().any(|i| i.name.starts_with("t_"));
+    let can_pic = !force_static
+        && !uses_unir
+        && !has_extern_cat
+        && matches!(grant, FsGrant::None)
+        && exec_allow.is_none();
+    if force_pic || can_pic {
+        let engine = if bytecode || interp {
+            jacl_runtime_harness::pic::PicEngine::Bytecode
+        } else {
+            jacl_runtime_harness::pic::PicEngine::Cranelift
+        };
+        let mut cache = jacl_runtime_harness::pic::PicLibraryCache::new();
+        let res = cache
+            .run_jacl_program(engine, &prog.to_string_lossy(), program, Vec::new(), env_vars)
+            .unwrap_or_else(|e| die(&format!("pic run: {e:?}")));
+        use std::io::Write;
+        std::io::stdout().write_all(&res.stdout).ok();
+        std::io::stderr().write_all(&res.stderr).ok();
+        if let Some(code) = res.exit_code {
+            std::process::exit(code);
+        }
+        match res.exit {
+            temen_kernel::ContextExit::Exited(c) => std::process::exit(c),
+            temen_kernel::ContextExit::Returned(v) => std::process::exit(match v.first() {
+                Some(&x) if (x as u64) & (1 << 61) != 0 => 1,
+                _ => 0,
+            }),
+            temen_kernel::ContextExit::Trapped(t) => die(&format!("trapped: {t:?}")),
+        }
+    }
+
+    // Whole-program static escape hatch (Unir programs, --fs-root/--fs-image/--exec, --static),
+    // backed by the persistent on-disk CodeDir cache (#334) and cached runtime .temeno (#249).
     let rt = jacl_runtime_harness::runtime_for_program(&program, false);
     let cat = jacl_runtime_harness::translate_catalog();
     // Retain the runtime's manifest capability imports through link (post-IMPORTS.md-phase-4;
@@ -191,16 +235,13 @@ fn cmd_run(args: &[String]) -> ! {
     }
     caps.push(("stdin", temen_run::HostCap::stdin()));
 
-    // `--bytecode` selects the wasm-safe bytecode engine (the browser tier). For JACL modules it
-    // currently falls back to the tree-walker at compile time — the `gc.roots + thread` seam veto
-    // (docs/TEMEN_BROWSER_SPIKE_FINDINGS.md) declines the linked runtime — so output matches
-    // `--interp`; the flag exists to exercise that path directly as the browser migration proceeds.
     let backend = match (bytecode, interp) {
         (true, _) | (false, true) => temen_run::Backend::Bytecode,
         (false, false) => temen_run::Backend::Jit,
     };
     let cfg = temen_run::RunConfig {
-        env: workers.map(|n| format!("JACL_WORKERS={n}").into_bytes()).into_iter().collect(),
+        env: env_vars,
+        jit_code: Some(jacl_runtime_harness::open_disk_code_cache()),
         ..Default::default()
     };
     let run = inst
@@ -225,6 +266,6 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
-        _ => die("usage: jacl_temen run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--workers N]\n       jacl_temen bundle <assets-dir> -o <out.fsimg>"),
+        _ => die("usage: jacl_temen run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--bytecode] [--pic | --static] [--workers N]\n       jacl_temen bundle <assets-dir> -o <out.fsimg>"),
     }
 }

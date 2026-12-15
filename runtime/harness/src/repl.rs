@@ -225,15 +225,40 @@ pub fn translate_shell_runtime_with_exports(extra_exports: &[&str]) -> temen_llv
     t
 }
 
-/// The shell's runtime, translated as a link unit: jaclrt, the compiler, and the REPL.
+/// The REPL-enabled runtime (jaclrt + Unir + compiler + REPL bridge), translated once per source
+/// fingerprint and cached both in-process and on disk (`#241`, `#249`).
 pub fn translate_shell_runtime() -> temen_llvm::Translated {
-    translate_shell_runtime_with_exports(&[])
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    crate::clone_translated(CACHE.get_or_init(|| {
+        let root = Path::new(ROOT);
+        let rt = root.join("runtime");
+        let unir = rt.join("unir");
+        let src = root.join("src");
+        let cg = root.join("codegen");
+        let repl_dir = cg.join("selfhost/repl");
+        let staging_dir = cg.join("selfhost/macro_staging");
+        let emit = cg.join("tests/emit_jacl.c");
+        let fp = crate::fingerprint_inputs(
+            "jaclrt_repl_v1",
+            &[&rt, &unir, &src, &cg, &repl_dir, &staging_dir],
+            &[&emit],
+        );
+        crate::load_or_build_unit_cache(&format!("jaclrt_repl_{fp}"), || {
+            translate_shell_runtime_with_exports(&[])
+        })
+    }))
 }
 
-/// The JACL program at `path` linked with the shell's runtime: a child image a vat spawns
-/// (`child`), or a root program; and its window's size, log2.
-pub fn shell_image(path: &Path, child: bool) -> Result<(temen_ir::Module, u8), String> {
+/// The JACL program at `path` linked with the REPL-enabled runtime (available to any non-shell
+/// Unir program such as `nisaba`, `#241`): a child image a vat spawns (`child`), or a root
+/// program; and its window's size, log2.
+pub fn repl_image(path: &Path, child: bool) -> Result<(temen_ir::Module, u8), String> {
     crate::link_image(crate::emit_program(path)?, translate_shell_runtime(), child)
+}
+
+/// Alias of [`repl_image`] kept for existing shell callers.
+pub fn shell_image(path: &Path, child: bool) -> Result<(temen_ir::Module, u8), String> {
+    repl_image(path, child)
 }
 
 /// Like [`shell_image`], linking extra `units` (e.g., application C/Nim units) and exposing

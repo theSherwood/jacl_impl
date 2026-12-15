@@ -269,13 +269,13 @@ JaclVal jacl_chan_close(JaclVal ch) {
 }
 
 #ifdef JACL_UNIR
-#include "chan_unir.c"
+#include "unir/chan_unir.c"
 #include "value.c"
-#include "service_unir.c"
-#include "job_unir.c"
-#include "tui_unir.c"
-#include "transcript_unir.c"
-#include "pipe_unir.c"
+#include "unir/service_unir.c"
+#include "unir/job_unir.c"
+#include "unir/tui_unir.c"
+#include "unir/transcript_unir.c"
+#include "unir/pipe_unir.c"
 #else
 static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max) { (void)cap; (void)w; (void)r; (void)max; return 0; }
 static int64_t chan_be_write(void *w, const uint8_t *p, uint32_t n) { (void)w; (void)p; (void)n; return CHAN_BE_FAILED; }

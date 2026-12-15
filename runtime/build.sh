@@ -32,12 +32,13 @@ if [ -z "${TEMEN_LLVM_TRANSLATE:-}" ]; then
   ( cd "$TEMEN_LLVM" && cargo build --release --bin temen-llvm-translate )
 fi
 
-# 1. runtime C -> a link unit -> linked with unir's C ABI, through the harness's one route
-#    (runtime/harness/src/lib.rs: `translate_runtime`, `link`), which the harness's tests and
-#    precompiled cards take too. The debug build is the one demo/temen/build_assets.sh's
-#    `emit_temen` uses.
-( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- "$OUT/jaclrt.temen" )
-echo "runtime module:   $OUT/jaclrt.temen (with unir $(cat "$DIR/unir/UNIR_REV"))"
+# 1a. Pure language core (no JACL_UNIR, zero unir_* symbols — shipped to the playground, #241).
+( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- --core "$OUT/jaclrt.temen" )
+echo "core runtime:     $OUT/jaclrt.temen (pure language core, no unir)"
+
+# 1b. Unir-layered runtime (runtime/unir/ + unir_cabi.temeno, #241).
+( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- --unir "$OUT/jaclrt_unir.temen" )
+echo "unir runtime:     $OUT/jaclrt_unir.temen (with unir $(cat "$DIR/unir/UNIR_REV"))"
 
 # 2. staging runtime (jaclrt + the syn_rt macro-I/O glue) as one module: the library jacl_emit.wasm's
 #    macro staging links each codegen'd macro body against, so `synrt_read_arg`/`synrt_write_result`

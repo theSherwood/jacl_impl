@@ -22,9 +22,13 @@ fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let app_heap = args.iter().any(|a| a == "--app-heap");
     let pic = args.iter().any(|a| a == "--pic");
-    args.retain(|a| a != "--app-heap" && a != "--pic");
+    let core = args.iter().any(|a| a == "--core");
+    let repl = args.iter().any(|a| a == "--repl");
+    args.retain(|a| a != "--app-heap" && a != "--pic" && a != "--core" && a != "--repl");
     let [prog, out] = args.as_slice() else {
-        eprintln!("usage: jacl_units <prog.jacl> <outdir> [--app-heap] [--pic]");
+        eprintln!(
+            "usage: jacl_units <prog.jacl> <outdir> [--core] [--repl] [--app-heap] [--pic]"
+        );
         std::process::exit(2)
     };
     let (prog, out) = (Path::new(prog), Path::new(out));
@@ -36,13 +40,20 @@ fn main() {
         std::process::exit(1)
     });
     write(&out.join(format!("{stem}.temeno")), &temen_encode::encode_unit(&program));
-    let rt = if app_heap {
+    let rt = if repl {
+        jacl_runtime_harness::repl::translate_shell_runtime()
+    } else if core {
+        jacl_runtime_harness::translate_runtime_core()
+    } else if app_heap {
         jacl_runtime_harness::translate_runtime_with(&["JACL_UNIR_APP_HEAP"])
     } else {
         jacl_runtime_harness::translate_runtime()
     };
     let rt_bytes = temen_encode::encode_unit(&rt.module);
-    write(&out.join("jaclrt.temeno"), &rt_bytes);
+    write(
+        &out.join(if repl { "jaclrt_repl.temeno" } else { "jaclrt.temeno" }),
+        &rt_bytes,
+    );
     if pic {
         write(&out.join("libjaclrt.temeno"), &rt_bytes);
         write(
@@ -50,9 +61,11 @@ fn main() {
             temen_runtime::LIBTEMEN_ALLOC_BYTES,
         );
     }
-    let unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../unir/unir_cabi.temeno");
-    let bytes = std::fs::read(unit).unwrap_or_else(|e| panic!("{unit}: {e}"));
-    write(&out.join("unir_cabi.temeno"), &bytes);
+    if !core {
+        let unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../unir/unir_cabi.temeno");
+        let bytes = std::fs::read(unit).unwrap_or_else(|e| panic!("{unit}: {e}"));
+        write(&out.join("unir_cabi.temeno"), &bytes);
+    }
 }
 
 fn write(path: &Path, bytes: &[u8]) {

@@ -80,11 +80,9 @@ fn i32_val(x: i32) -> i64 {
     ((0x02u64 << 56) | (x as u32 as u64)) as i64
 }
 
-/// Shared JIT code cache for `codegen.rs` tests so Cranelift does not recompile identical modules
-/// across cases within a process.
+/// Shared JIT code cache for `codegen.rs` tests backed by an on-disk `CodeDir` (`#249`, `#334`).
 fn shared_jit_code() -> temen_run::JitCodeCache {
-    static CACHE: OnceLock<temen_run::JitCodeCache> = OnceLock::new();
-    CACHE.get_or_init(temen_run::JitCodeCache::default).clone()
+    jacl_runtime_harness::open_disk_code_cache()
 }
 
 /// Default backend for bulk language/stdlib codegen cases (#319): runs on the Cranelift JIT alone

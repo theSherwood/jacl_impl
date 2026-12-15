@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/shell.jacl");
+const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/shell.jacl");
 
 fn main() {
     let Some(out) = std::env::args().nth(1) else {
