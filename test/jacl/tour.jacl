@@ -123,11 +123,24 @@ proc main {} {
   assert [== [+ [+ 1 2] 4] 7]
   assert [== [* [+ 1 2] 2] 6]
 
-  # ----- string interpolation -----
+  # ----- string interpolation & string ops -----
   # `$var` and `$[...]` (juxtaposition) both nest in "".
   def who "alice"
   def yrs 31
   assert [== "name=$who age=$yrs sum=$[+ 2 3]" "name=alice age=31 sum=5"]
+  # Variadic concat (0..N args), find (grapheme offsets), split, replace, starts-with?, ends-with?.
+  assert [== [concat] ""]
+  assert [== [concat "solo"] "solo"]
+  assert [== [concat "a" "-" 1 "-" "b"] "a-1-b"]
+  assert [== [find "path:10:20: msg" ":"] 4]
+  assert [== [find "path:10:20: msg" ":" 5] 7]
+  assert [== [find "path:10:20: msg" "nope"] $nil]
+  assert [== [find "héllo:world" ":"] 5]
+  assert [== [split "a:b:c" ":"] [vec "a" "b" "c"]]
+  assert [error? [split "abc" ""]]
+  assert [== [replace "foo-bar-foo" "foo" "baz"] "baz-bar-baz"]
+  assert [starts-with? "héllo/world" "héllo"]
+  assert [ends-with? "héllo/world" "world"]
 
   # ----- procs -----
   # Params and body are both `{}` blocks. Type-before-name everywhere.

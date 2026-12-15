@@ -19,8 +19,11 @@ This note maps them onto vats and edges, and names the pieces TEMEN and unir sti
 - Values cross vat boundaries through one codec (see "One codec"): a program's value comes back to
   its spawner, arguments arrive as values, and `emit` makes a program's output typed.
 - `|` between JACL values is argument threading: `a | f x` compiles to `f a x`. `!a | f` is the
-  same call, with the chain compiled as a read end (`shell_cmd.stream`). JACL values into a program
-  stage are not wired yet. The lexer knows `|` and `||`, not `|!`, `|+` or `|&`.
+  same call, with the chain compiled as a read end (`shell_cmd.stream`). `$val | !prog` pipes a
+  JACL value into stage 0's `unir.stdin`: `str` and `[Buf N u8]` stream raw bytes, `vec` and
+  lazy streams/generators offer the value schema and stream typed elements, a channel read end
+  forwards its frames, and non-coercible values return an error value. The lexer knows `|` and
+  `||`, not `|!`, `|+` or `|&`.
 - A lone `!cmd` the vat holds no program for runs a host subprocess through the `exec` capability
   (`jacl_exec_capture`) and returns its stdout as a string.
 - `!a | !b &` is `spawn {!a | !b}`: its Future is the Job, and awaiting it gives the pipeline's value.

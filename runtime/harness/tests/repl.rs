@@ -911,6 +911,152 @@ fn shell_isolates_line_fuel_depth_and_oom() {
     });
 }
 
+#[test]
+fn repl_enforces_typer_with_persistent_ctx() {
+    // #335: repl-eval seeds persistent `ctx` declarations and live `$ctx` keys into `typer_infer`
+    // and rejects type errors (e.g., implicit boxing, type mismatches) instead of ignoring them.
+    let dir = std::env::temp_dir().join(format!("jacl_repl_typer_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let prog = dir.join("repl_typer.jacl");
+    std::fs::write(
+        &prog,
+        r#"
+ctx mut str custom_slot "hello"
+proc main {} {
+  # Live `$ctx` field installed via with-ctx is visible to typer_infer.
+  with-ctx {custom_slot "from-ctx"} {
+    print [repl-eval "\$ctx->custom_slot"]
+  }
+  # Persistent `ctx` declaration across lines.
+  print [repl-eval "ctx mut i32 repl_n 10"]
+  print [repl-eval "\$ctx->repl_n"]
+  # Implicit boxing of a typed local into a dyn vec is rejected at compile time (#281/#335).
+  def e1 [repl-eval "def i64 x 5; vec \$x"]
+  print [error? $e1]
+  print [starts-with? [error-val $e1] "type error: "]
+  # Type mismatch on typed binding is rejected at compile time.
+  def e2 [repl-eval "def i32 bad \"oops\""]
+  print [error? $e2]
+  print [starts-with? [error-val $e2] "type error: "]
+  # Explicit boxing succeeds cleanly.
+  print [repl-eval "def i64 x 5; def v [vec [box \$x]]; deref [vec-get \$v 0]"]
+  0
+}
+main
+"#,
+    )
+    .expect("write repl_typer.jacl");
+
+    let (image, _) = jacl_runtime_harness::repl::shell_image(&prog, false).expect("shell image");
+    let _ = std::fs::remove_dir_all(&dir);
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let inst = temen_run::instantiate(image.clone()).expect("instantiate");
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .expect("run");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "from-ctx\n10\n10\ntrue\ntrue\ntrue\ntrue\n5\n",
+            "{backend:?}: {:?}",
+            run.outcome
+        );
+    }
+}
+
+#[test]
+fn repl_calls_application_functions_link_and_runtime() {
+    // #291: a REPL line can call application functions registered either at link time
+    // (`shell_image_with_app` extra_exports) or at runtime (`jacl_repl_register`), while
+    // unregistered application functions remain unreachable to `repl-eval`.
+    let dir = std::env::temp_dir().join(format!("jacl_repl_app_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let app_c = dir.join("app_funcs.c");
+    let app_ll = dir.join("app_funcs.ll");
+    let prog = dir.join("repl_app.jacl");
+
+    std::fs::write(
+        &app_c,
+        r#"
+#include <stdint.h>
+extern void jacl_repl_register(const char *name, void (*fn)(void));
+int64_t app_link_mul(int64_t a, int64_t b) { return a * b; }
+int64_t app_rt_add(int64_t a, int64_t b) { return a + b; }
+int64_t app_unlisted(int64_t a) { return a + 99; }
+int64_t app_init_repl(void) {
+  jacl_repl_register("app_rt_add", (void (*)(void))app_rt_add);
+  return 0;
+}
+"#,
+    )
+    .expect("write app_funcs.c");
+
+    let st = std::process::Command::new("clang")
+        .args([
+            "-O2",
+            "-S",
+            "-emit-llvm",
+            "-fno-vectorize",
+            "-fno-slp-vectorize",
+            "-w",
+            "--target=x86_64-unknown-linux-gnu",
+        ])
+        .arg(&app_c)
+        .arg("-o")
+        .arg(&app_ll)
+        .status()
+        .expect("clang app_funcs.c");
+    assert!(st.success(), "clang failed on app_funcs.c");
+    let app_t = jacl_runtime_harness::translate_unit(&app_ll);
+    let app_unit = temen_ir::LinkUnit {
+        module: app_t.module,
+        exports: app_t.exports,
+        ..Default::default()
+    };
+
+    std::fs::write(
+        &prog,
+        r#"
+extern app_init_repl {} i64
+proc main {} {
+  app_init_repl
+  # Link-time registered export, persisted across separate extern + call lines.
+  print [repl-eval "extern app_link_mul {i64 a, i64 b} i64"]
+  print [repl-eval "app_link_mul 6 7"]
+  # Runtime-registered export via jacl_repl_register.
+  print [repl-eval "extern app_rt_add {i64 a, i64 b} i64; app_rt_add 19 23"]
+  # Unregistered export must be refused (allowlist enforcement).
+  print [error? [repl-eval "extern app_unlisted {i64 a} i64; app_unlisted 1"]]
+  0
+}
+main
+"#,
+    )
+    .expect("write repl_app.jacl");
+
+    let (image, _) = jacl_runtime_harness::repl::shell_image_with_app(
+        &prog,
+        vec![app_unit],
+        &["app_link_mul"],
+        false,
+    )
+    .expect("shell_image_with_app");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let inst = temen_run::instantiate(image.clone()).expect("instantiate");
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .expect("run");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "nil\n42\n42\ntrue\n",
+            "{backend:?}: {:?}",
+            run.outcome
+        );
+    }
+}
+
+
 
 
 

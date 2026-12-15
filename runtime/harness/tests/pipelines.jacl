@@ -206,6 +206,32 @@ proc main {} {
   assert [== [await $sp] "ctx 0 env 1\nK=w\n"]
   # The environment crosses as a value.
   assert [== [with-env {N 7} {!envdump N | collect}] "ctx 0 env 1\nN=7\n"]
+
+  # JACL-value -> !prog stdin piping (#336):
+  # 1. String -> !upcase -> collect
+  assert [== {"hello world\n" | !upcase | collect} "HELLO WORLD\n"]
+  # 2. Multi-stage chain fed by a JACL string (>20 KiB, exceeding one 16-frame ring)
+  mut big ""
+  mut bi 0
+  while [< $bi 22] {
+    set big [concat $big "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"]
+    set bi [+ $bi 1]
+  }
+  def big_up {$big | !upcase | collect}
+  assert [== [byte-length $big_up] [byte-length $big]]
+  assert [starts-with? $big_up "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+  # 3. Vector -> typed stage (!double) -> collect
+  def doubled {[vec 1 2 3 4] | !double | collect}
+  assert [== $doubled [vec 2 4 6 8]]
+  # 4. Channel read end -> !upcase -> collect
+  def {cw, cr} [channel 4]
+  def wf [spawn { write $cw "piped via chan\n"; close $cw; 0 }]
+  def from_ch {$cr | !upcase | collect}
+  await $wf
+  assert [== $from_ch "PIPED VIA CHAN\n"]
+  # 5. Non-coercible value returns a clean error value rather than silently dropping data
+  def bad_in {42 | !upcase | collect}
+  assert [error? $bad_in]
   0
 }
 

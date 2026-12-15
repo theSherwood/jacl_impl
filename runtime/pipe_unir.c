@@ -373,6 +373,56 @@ static JaclVal stage_payload(JaclVal argv, JaclVal env) {
   JACL_KEEP_RETURN(keep, keep[2]);
 }
 
+/* GC-rooted table for active JACL-value -> !prog stdin sources and any feeder encode errors
+ * (#336). Indexed by `JaclPipe.in_slot` so `JaclPipe` itself stays inside the untraced `JOBJ_BLOB`. */
+#define JACL_PIPE_IN_SLOTS 64
+static JaclVal pipe_in_roots[JACL_PIPE_IN_SLOTS];
+static JaclVal pipe_in_errs[JACL_PIPE_IN_SLOTS];
+static uint8_t pipe_in_used[JACL_PIPE_IN_SLOTS];
+static int32_t pipe_in_lock;
+
+void jacl_pipe_mark_roots(void) {
+  for (int i = 0; i < JACL_PIPE_IN_SLOTS; i++) {
+    if (!pipe_in_used[i]) continue;
+    jacl_gc_mark(pipe_in_roots[i]);
+    jacl_gc_mark(pipe_in_errs[i]);
+  }
+}
+
+static int32_t pipe_in_slot_alloc(JaclVal input) {
+  while (__vm_atomic_cas32(&pipe_in_lock, 0, 1) != 0) {}
+  int32_t slot = -1;
+  for (int32_t i = 0; i < JACL_PIPE_IN_SLOTS; i++) {
+    if (!pipe_in_used[i]) {
+      pipe_in_used[i] = 1;
+      pipe_in_roots[i] = input;
+      pipe_in_errs[i] = JACL_NIL;
+      slot = i;
+      break;
+    }
+  }
+  __vm_atomic_store32(&pipe_in_lock, 0);
+  return slot;
+}
+
+static void pipe_in_slot_free(int32_t slot) {
+  if (slot < 0 || slot >= JACL_PIPE_IN_SLOTS) return;
+  while (__vm_atomic_cas32(&pipe_in_lock, 0, 1) != 0) {}
+  pipe_in_roots[slot] = JACL_NIL;
+  pipe_in_errs[slot] = JACL_NIL;
+  pipe_in_used[slot] = 0;
+  __vm_atomic_store32(&pipe_in_lock, 0);
+}
+
+enum {
+  PIPE_IN_NONE = 0,
+  PIPE_IN_STR = 1,
+  PIPE_IN_FBUF = 2,
+  PIPE_IN_VEC = 3,
+  PIPE_IN_STREAM = 4,
+  PIPE_IN_CHAN = 5,
+};
+
 /* A running pipeline: the state its read end carries after its tail (JaclChan.pipe). Bytes
  * only, since a channel's blob holds no traced pointers: the stages' names, the ends of their
  * stderr, and their values as sent (encoded, JACL_STAGE_VALUE each, after the struct) are
@@ -383,6 +433,15 @@ typedef struct {
   int32_t done;                 /* the stages were joined and the ends freed */
   int32_t cause;                /* the output's sever cause (unir spec §10), or -1 */
   unir_consumer *outc;          /* the last stage's stdout; also the channel's handle */
+  unir_producer *inp;           /* parent -> stage 0 stdin producer, when feeding a JACL value (#336) */
+  uint32_t in_max;              /* max payload bytes per frame on inp */
+  int32_t in_slot;              /* slot in pipe_in_roots[], or -1 */
+  uint8_t in_kind;              /* PIPE_IN_* */
+  uint8_t in_offered;           /* 1 once jv_schema() offer succeeded for value inputs */
+  uint8_t in_has_pending;       /* 1 if in_pending holds an unsent frame */
+  uint32_t in_pos;              /* byte offset (str/fbuf) or element index (vec) */
+  uint32_t in_pending_len;
+  uint8_t in_pending[JACL_UNIR_SLOT];
   unir_consumer *errc[JACL_STAGES_MAX];
   int64_t child[JACL_STAGES_MAX];
   int64_t status[JACL_STAGES_MAX];
@@ -396,6 +455,133 @@ typedef struct {
 static JaclPipe *pipe_of(JaclChan *c) { return (JaclPipe *)((uint8_t *)c + c->pipe); }
 static uint8_t *pipe_val(JaclPipe *p, int32_t i) {
   return (uint8_t *)p + ((sizeof(JaclPipe) + 7u) & ~(size_t)7u) + (size_t)i * JACL_STAGE_VALUE;
+}
+
+static void pipe_pump(JaclPipe *p, int64_t timeout_ns);
+static void pipe_finish(JaclPipe *p);
+
+static void pipe_in_close(JaclPipe *p, int complete, uint32_t sever_cause) {
+  if (p->inp) {
+    if (complete) (void)unir_producer_complete(p->inp);
+    else if (sever_cause) (void)unir_producer_sever(p->inp, sever_cause);
+    unir_producer_free(p->inp);
+    p->inp = 0;
+  }
+  if (p->in_slot >= 0) pipe_in_roots[p->in_slot] = JACL_NIL;
+  p->in_has_pending = 0;
+}
+
+/* Non-blocking pump of the JACL-value -> stage 0 stdin edge (#336). Returns 1 if any progress
+ * was made (wrote a frame, completed, or closed), 0 if stalled or already done. */
+static int pipe_in_pump(JaclPipe *p) {
+  if (!p->inp || p->in_slot < 0) return 0;
+  int progress = 0;
+  JaclVal v = pipe_in_roots[p->in_slot];
+  if (p->in_kind == PIPE_IN_STR || p->in_kind == PIPE_IN_FBUF) {
+    char inl[8];
+    const uint8_t *bytes;
+    uint32_t len;
+    if (p->in_kind == PIPE_IN_STR) {
+      len = jacl_str_len(v);
+      bytes = (const uint8_t *)str_bytes_at(v, inl);
+    } else {
+      len = (uint32_t)fb_outer(v);
+      bytes = (const uint8_t *)fb_data(v);
+    }
+    while (p->in_pos < len) {
+      uint32_t chunk = len - p->in_pos;
+      if (chunk > p->in_max) chunk = p->in_max;
+      int64_t st = unir_producer_write(p->inp, 1, bytes + p->in_pos, chunk, 0);
+      if (st == UNIR_ESTALLED) return progress;
+      if (st < 0) { pipe_in_close(p, 0, 0); return 1; }
+      p->in_pos += chunk;
+      progress = 1;
+    }
+    pipe_in_close(p, 1, 0);
+    return 1;
+  }
+  if (p->in_kind == PIPE_IN_VEC || p->in_kind == PIPE_IN_STREAM) {
+    if (!p->in_offered) {
+      unir_schema *s = jv_schema();
+      int64_t st = s ? unir_producer_offer(p->inp, s, -1) : UNIR_EINVALID;
+      if (st < 0) {
+        if (st == UNIR_EREFUSED)
+          pipe_in_errs[p->in_slot] = pipe_err("stage does not accept typed values on stdin", JACL_NIL, JACL_NIL);
+        pipe_in_close(p, 0, 0);
+        return 1;
+      }
+      p->in_offered = 1;
+      progress = 1;
+    }
+    for (;;) {
+      if (!p->in_has_pending) {
+        JaclVal elem = JACL_NIL;
+        if (p->in_kind == PIPE_IN_VEC) {
+          if (p->in_pos >= jacl_vec_count(v)) { pipe_in_close(p, 1, 0); return 1; }
+          elem = jacl_vec_get(v, p->in_pos++);
+        } else {
+          if (!jacl_stream_next(v, &elem)) { pipe_in_close(p, 1, 0); return 1; }
+        }
+        JaclVal enc_err = JACL_NIL;
+        uint64_t n = jv_encode_into(elem, p->in_pending, p->in_max, &enc_err);
+        if (!n) {
+          pipe_in_errs[p->in_slot] = enc_err;
+          pipe_in_close(p, 0, 2 /* io-error */);
+          return 1;
+        }
+        p->in_pending_len = (uint32_t)n;
+        p->in_has_pending = 1;
+      }
+      int64_t st = unir_producer_write(p->inp, 1, p->in_pending, p->in_pending_len, 0);
+      if (st == UNIR_ESTALLED) return progress;
+      if (st < 0) { pipe_in_close(p, 0, 0); return 1; }
+      p->in_has_pending = 0;
+      progress = 1;
+    }
+  }
+  if (p->in_kind == PIPE_IN_CHAN) {
+    JaclChan *src = chan_of(v);
+    if (!src || src->closed) { pipe_in_close(p, 1, 0); return 1; }
+    for (;;) {
+      if (!p->in_has_pending) {
+        if (src->tail_len > 0) {
+          uint32_t take = src->tail_len <= p->in_max ? src->tail_len : p->in_max;
+          memcpy(p->in_pending, src->tail + src->tail_off, take);
+          src->tail_off += take;
+          src->tail_len -= take;
+          p->in_pending_len = take;
+          p->in_has_pending = 1;
+        } else {
+          unir_consumer *sc = src->pipe ? pipe_of(src)->outc : (unir_consumer *)src->handle;
+          if (!sc) { pipe_in_close(p, 1, 0); return 1; }
+          int64_t s = chan_unir_next(src, sc, 0);
+          if (src->pipe && !pipe_of(src)->done) pipe_pump(pipe_of(src), 0);
+          if (s == UNIR_ESTALLED) return progress;
+          if (s < 0) {
+            if (src->pipe && !pipe_of(src)->done) pipe_finish(pipe_of(src));
+            pipe_in_close(p, 1, 0);
+            return 1;
+          }
+          if (src->typed == CHAN_VALUES && !p->in_offered) {
+            unir_schema *sch = jv_schema();
+            int64_t ost = sch ? unir_producer_offer(p->inp, sch, -1) : UNIR_EINVALID;
+            if (ost < 0) { pipe_in_close(p, 0, 0); return 1; }
+            p->in_offered = 1;
+          }
+          uint32_t len = (uint32_t)s <= p->in_max ? (uint32_t)s : p->in_max;
+          memcpy(p->in_pending, src->tail, len);
+          p->in_pending_len = len;
+          p->in_has_pending = 1;
+        }
+      }
+      int64_t st = unir_producer_write(p->inp, 1, p->in_pending, p->in_pending_len, 0);
+      if (st == UNIR_ESTALLED) return progress;
+      if (st < 0) { pipe_in_close(p, 0, 0); return 1; }
+      p->in_has_pending = 0;
+      progress = 1;
+    }
+  }
+  return progress;
 }
 
 /* Appends a frame of stage i's value, as its stderr sends it. */
@@ -443,6 +629,8 @@ static void pipe_pump(JaclPipe *p, int64_t timeout_ns) {
 /* Waits for the stages to end and reaps them: their stderr to its end, then their statuses. */
 static void pipe_finish(JaclPipe *p) {
   if (p->done) return;
+  /* Finish or close any remaining parent -> stage 0 stdin feed before blocking on stage joins. */
+  if (p->inp) pipe_in_close(p, 0, 7 /* cancelled */);
   pipe_pump(p, -1);
   for (int32_t i = 0; i < p->spawned; i++) {
     unir_vat *vat = vat_take();
@@ -457,10 +645,13 @@ static void pipe_finish(JaclPipe *p) {
   vat_stir();
 }
 
-/* A finished pipeline's failure (pipefail: the first stage that failed, as its own error value,
- * or, if it sent none, an error naming it with the end of its stderr; else a stage that could
- * not spawn; else a sever of the output), or nil. */
+/* A finished pipeline's failure (pipefail: feeder encode error if any, else the first stage that
+ * failed, as its own error value, or, if it sent none, an error naming it with the end of its
+ * stderr; else a stage that could not spawn; else a sever of the output), or nil. */
 static JaclVal pipe_failure(JaclPipe *p) {
+  JaclVal in_err = (p->in_slot >= 0) ? pipe_in_errs[p->in_slot] : JACL_NIL;
+  if (p->in_slot >= 0) { pipe_in_slot_free(p->in_slot); p->in_slot = -1; }
+  if (jaclrt_is_error(in_err)) return in_err;
   for (int32_t i = 0; i < p->n; i++) {
     uint32_t nl = 0;
     while (p->name[i][nl]) nl++;
@@ -480,6 +671,7 @@ static JaclVal pipe_failure(JaclPipe *p) {
  * touches its edges (a loop, a sleep, a read of an idle upstream; unir decision 73), and reaps
  * them. */
 static void pipe_cancel(JaclPipe *p) {
+  pipe_in_close(p, 0, 7 /* cancelled */);
   unir_consumer_sever(p->outc, 7 /* cancelled */);
   for (int32_t i = 0; i < p->spawned; i++) unir_consumer_sever(p->errc[i], 7);
   unir_vat *vat = vat_take();
@@ -507,8 +699,12 @@ static int64_t pipe_read(JaclChan *c, JaclVal *err) {
       wait_ns = 0;
       continue;
     }
+    if (!p->done && p->inp && pipe_in_pump(p)) wait_ns = 0;
     int64_t s = p->done ? UNIR_EENDED : chan_unir_next(c, p->outc, wait_ns);
-    if (!p->done) pipe_pump(p, 0);
+    if (!p->done) {
+      pipe_pump(p, 0);
+      if (p->inp && pipe_in_pump(p)) wait_ns = 0;
+    }
     if (s >= 0) return s;
     if (s == UNIR_ESTALLED) {
       wait_ns = wait_ns == 0 ? JACL_STAGE_WAIT_MIN_NS
@@ -532,25 +728,43 @@ static void pipe_close(JaclChan *c) {
   JaclPipe *p = pipe_of(c);
   if (p->outc) unir_consumer_cancel(p->outc);
   pipe_finish(p);
+  if (p->in_slot >= 0) { pipe_in_slot_free(p->in_slot); p->in_slot = -1; }
   chan_unir_forget(c);
 }
 
-/* [pipeline-stream STAGES]: STAGES is a vector of argv vectors, whose elements are any values
- * that can cross (value.c). Each stage runs the program capability `bin.<argv 0>` as a child
- * vat, with `[argv env]` as its payload, and stage i's stdout is stage i+1's stdin. Returns the
- * last stage's stdout as a channel read end, whose reads drain every stage's stderr and, at its
- * end, reap the stages: a stage that failed fails that read (pipefail). The read end carries
- * bytes or values, as the last stage wrote. An error value if the pipeline cannot start. A lone
- * `!cmd` whose program this vat does not hold runs through the `exec` capability instead, as it
- * always has, and gives its output as a string.
- *
- * A read end dropped before its end is not reaped (docs/UNIR_PIPELINES.md, Later). */
-JaclVal jacl_pipeline_stream(JaclVal stages) {
+/* Classify a JACL value piped into `!prog` stdin (`$val | !prog`, #336). */
+static uint8_t pipe_in_classify(JaclVal input, JaclVal *err_out) {
+  if (jaclrt_is_error(input)) { *err_out = input; return PIPE_IN_NONE; }
+  if (jaclrt_is_string(input)) return PIPE_IN_STR;
+  if (jaclrt_type_index(input) == 0x1E && fb_ndims(input) == 1 && fb_code(input) <= 1)
+    return PIPE_IN_FBUF;
+  if (jaclrt_type_index(input) == 0x06) return PIPE_IN_VEC;
+  JaclChan *ch = chan_of(input);
+  if (ch) {
+    if (ch->end != CHAN_R) {
+      *err_out = pipe_err("cannot pipe a write channel end into program stdin", JACL_NIL, JACL_NIL);
+      return PIPE_IN_NONE;
+    }
+    return PIPE_IN_CHAN;
+  }
+  if (jaclrt_type_index(input) == 0x15) return PIPE_IN_STREAM;
+  *err_out = pipe_err("cannot pipe into program stdin: ", jacl_typeof(input), JACL_NIL);
+  return PIPE_IN_NONE;
+}
+
+static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal input) {
+  uint8_t in_kind = PIPE_IN_NONE;
+  if (has_input) {
+    JaclVal in_err = JACL_NIL;
+    in_kind = pipe_in_classify(input, &in_err);
+    if (in_kind == PIPE_IN_NONE) return in_err;
+  }
   int32_t n = jaclrt_as_i32(jacl_len(stages));
   if (n < 1 || n > JACL_STAGES_MAX) return pipe_err("1..16 stages", JACL_NIL, JACL_NIL);
   unir_vat *vat = vat_take();
   vat_give();
   int64_t module[JACL_STAGES_MAX], out[JACL_STAGES_MAX], err[JACL_STAGES_MAX];
+  int64_t in_edge = -1;
   char nb[4 + JACL_STAGE_NAME] = "bin.";
   for (int32_t i = 0; i < n; i++) {
     JaclVal argv = jacl_vec_get_at(stages, jaclrt_i32(i));
@@ -569,15 +783,16 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     }
     if (vat) vat_give();
     if (module[i] < 0) {
-      if (n == 1) return jacl_exec_capture(argv);
+      if (n == 1 && !has_input) return jacl_exec_capture(argv);
       return pipe_err("no program ", name, JACL_NIL);
     }
   }
   /* Each stage's payload, `[argv env]` encoded (docs/CTX_ENV.md), before anything starts; kept
-   * in `pay` (shadow-rooted across spawns). */
-  JACL_KEEP(pay, 3 + JACL_STAGES_MAX);
+   * in `pay` (shadow-rooted across spawns). `pay[3 + JACL_STAGES_MAX]` roots `input`. */
+  JACL_KEEP(pay, 4 + JACL_STAGES_MAX);
   pay[0] = stages;
   pay[1] = pipe_env();
+  pay[3 + JACL_STAGES_MAX] = has_input ? input : JACL_NIL;
   if (jaclrt_is_error(pay[1])) JACL_KEEP_RETURN(pay, pay[1]);
   for (int32_t i = 0; i < n; i++) {
     pay[2 + i] = stage_payload(jacl_vec_get_at(pay[0], jaclrt_i32(i)), pay[1]);
@@ -585,12 +800,15 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
   }
   int64_t len = unir_edge_len(JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   vat_take();
+  if (has_input) in_edge = unir_region_create(vat, (uint64_t)len);
   for (int32_t i = 0; i < n; i++) {
     out[i] = unir_region_create(vat, (uint64_t)len);
     err[i] = unir_region_create(vat, (uint64_t)len);
     if (out[i] < 0 || err[i] < 0) break;
   }
   vat_give();
+  if (has_input && in_edge < 0)
+    JACL_KEEP_RETURN(pay, pipe_err("out of edge memory", JACL_NIL, JACL_NIL));
   for (int32_t i = 0; i < n; i++)
     if (out[i] < 0 || err[i] < 0) JACL_KEEP_RETURN(pay, pipe_err("out of edge memory", JACL_NIL, JACL_NIL));
   /* The read end, and with it the pipeline's state; it lives across the stages' spawns in
@@ -603,6 +821,14 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
   JaclPipe *p = pipe_of(c);
   p->n = n;
   p->cause = -1;
+  p->in_slot = -1;
+  p->in_max = max;
+  p->in_kind = in_kind;
+  if (has_input) {
+    p->in_slot = pipe_in_slot_alloc(pay[3 + JACL_STAGES_MAX]);
+    if (p->in_slot < 0)
+      JACL_KEEP_RETURN(pay, pipe_err("too many active piped inputs", JACL_NIL, JACL_NIL));
+  }
   int host = jacl_host_stdout();
   for (int32_t i = 0; i < n; i++) {
     JaclVal argv = jacl_vec_get_at(pay[0], jaclrt_i32(i));
@@ -610,10 +836,12 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
   }
   /* The spawns and opens under the vat's lock; nothing here allocates on the heap. */
   vat_take();
+  if (has_input) p->inp = unir_producer_open(vat, in_edge, JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   for (int32_t i = 0; i < n; i++) {
     unir_grant g[4];
     uint32_t ng = 0;
     if (i > 0) g[ng++] = (unir_grant){"unir.stdin", 10, out[i - 1]};
+    else if (has_input) g[ng++] = (unir_grant){"unir.stdin", 10, in_edge};
     g[ng++] = (unir_grant){"unir.stdout", 11, out[i]};
     g[ng++] = (unir_grant){"unir.stderr", 11, err[i]};
     if (host >= 0) g[ng++] = (unir_grant){"stdout", 6, host};
@@ -623,7 +851,7 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     if (p->child[i] < 0 || !p->errc[i]) break;
     p->spawned++;
   }
-  if (p->spawned == n) {
+  if (p->spawned == n && (!has_input || p->inp)) {
     p->outc = unir_consumer_open(vat, out[n - 1], JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
     c->handle = p->outc;
   }
@@ -639,18 +867,22 @@ JaclVal jacl_pipeline_stream(JaclVal stages) {
     JACL_KEEP_RETURN(pay, jaclrt_is_nil(e) ? pipe_err("could not open the output", JACL_NIL, JACL_NIL) : e);
   }
   vat_give();
+  /* Pump an initial burst non-blockingly so small byte inputs finish before returning. */
+  if (p->inp && (p->in_kind == PIPE_IN_STR || p->in_kind == PIPE_IN_FBUF)) (void)pipe_in_pump(p);
   JACL_KEEP_RETURN(pay, pay[2 + JACL_STAGES_MAX]);
 }
 
-/* [pipeline STAGES]: runs the pipeline as jacl_pipeline_stream does, copying its output to the
- * enclosing output, and returns the last program's value, or the failure. For a task whose
- * `$ctx.out` names a job, the output goes to the job's place in the transcript: bytes as text,
- * and typed output under the schema its last program offered, adopted (transcript_unir.c).
- * Otherwise it goes to `jacl_out`: the host stream in the shell, this stage's stdout in a stage;
- * values are emitted there, which in the shell prints them. */
-JaclVal jacl_pipeline(JaclVal stages) {
+JaclVal jacl_pipeline_stream(JaclVal stages) {
+  return jacl_pipeline_stream_ex(stages, 0, JACL_NIL);
+}
+
+JaclVal jacl_pipeline_stream_in(JaclVal stages, JaclVal input) {
+  return jacl_pipeline_stream_ex(stages, 1, input);
+}
+
+static JaclVal jacl_pipeline_run(JaclVal stream_end) {
   JACL_KEEP(keep, 3);
-  keep[0] = jacl_pipeline_stream(stages);
+  keep[0] = stream_end;
   JaclChan *c = chan_of(keep[0]);
   if (!c || !c->pipe) JACL_KEEP_RETURN(keep, keep[0]);      /* an error value, or `exec`'s output */
   JaclVal job;
@@ -672,4 +904,14 @@ JaclVal jacl_pipeline(JaclVal stages) {
   if (s != CHAN_BE_END) JACL_KEEP_RETURN(keep, keep[1]);
   JaclPipe *p = pipe_of(c);
   JACL_KEEP_RETURN(keep, pipe_value(p, p->n - 1));
+}
+
+/* [pipeline STAGES]: runs the pipeline as jacl_pipeline_stream does, copying its output to the
+ * enclosing output, and returns the last program's value, or the failure. */
+JaclVal jacl_pipeline(JaclVal stages) {
+  return jacl_pipeline_run(jacl_pipeline_stream_ex(stages, 0, JACL_NIL));
+}
+
+JaclVal jacl_pipeline_in(JaclVal stages, JaclVal input) {
+  return jacl_pipeline_run(jacl_pipeline_stream_ex(stages, 1, input));
 }

@@ -289,6 +289,14 @@ void     jacl_str_bytes(JaclVal v, char *buf, uint32_t buflen);  /* NUL-terminat
 bool     jacl_str_eq(JaclVal a, JaclVal b);
 uint32_t jacl_str_hash(JaclVal v);                        /* hash of string bytes (inline or heap) */
 JaclVal  jacl_str_concat(JaclVal a, JaclVal b);           /* a ++ b */
+JaclVal  jacl_str_concat_one(JaclVal a);                  /* [concat a] -> string */
+JaclVal  jacl_str_concat_n(JaclRootFrame *frame, uint64_t count); /* [concat a b c ...] single-alloc */
+JaclVal  jacl_str_find(JaclVal s, JaclVal needle);        /* [find S N] -> grapheme idx or nil */
+JaclVal  jacl_str_find_from(JaclVal s, JaclVal needle, JaclVal from); /* [find S N FROM] */
+JaclVal  jacl_str_split(JaclVal s, JaclVal sep);          /* [split S SEP] -> vec of strings */
+JaclVal  jacl_str_replace(JaclVal s, JaclVal from, JaclVal to); /* [replace S FROM TO] */
+JaclVal  jacl_str_starts_with(JaclVal s, JaclVal prefix); /* [starts-with? S P] -> bool */
+JaclVal  jacl_str_ends_with(JaclVal s, JaclVal suffix);   /* [ends-with? S P] -> bool */
 
 /* ===================================================================
  * Collections (P1.5) — persistent vector over the GC heap. Defined in
@@ -416,6 +424,7 @@ int     jacl_task_is_ending(void);                 /* non-zero when owning job i
 JaclVal jacl_repl_eval(JaclVal src);               /* [repl-eval SRC] */
 JaclVal jacl_repl_eval_fuel(JaclVal src, JaclVal fuel);
 JaclVal jacl_repl_eval_budget(JaclVal src, JaclVal fuel, JaclVal mem);
+void    jacl_repl_register(const char *name, void (*fn)(void)); /* register app export for repl-eval (#291) */
 JaclVal jacl_struct_new(JaclVal typename_, JaclVal nfields);
 JaclVal jacl_struct_init_field(JaclVal s, JaclVal idx, JaclVal name, JaclVal value);
 JaclVal jacl_struct_get(JaclVal s, JaclVal name);
@@ -518,6 +527,9 @@ JaclVal jacl_full_screen(JaclVal image, JaclVal args, JaclVal fuel, JaclVal memo
 /* Pipelines of vats (pipe_unir.c; docs/UNIR_PIPELINES.md). STAGES is a vector of argvs. */
 JaclVal jacl_pipeline(JaclVal stages);             /* output to jacl_out; the exit record */
 JaclVal jacl_pipeline_stream(JaclVal stages);      /* the output as a read end */
+JaclVal jacl_pipeline_in(JaclVal stages, JaclVal input);        /* $val | !prog (#336) */
+JaclVal jacl_pipeline_stream_in(JaclVal stages, JaclVal input); /* $val | !prog | f (#336) */
+void    jacl_pipe_mark_roots(void);                /* GC: root active pipeline stdin sources */
 JaclVal jacl_env(void);                            /* $env: this vat's environment (docs/CTX_ENV.md) */
 JaclVal jacl_root_env(void);                       /* the host's environment block, as a map */
 void    jacl_args_blob(const unsigned char *b, uint64_t len, JaclVal *argv, JaclVal *env);

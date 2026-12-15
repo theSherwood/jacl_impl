@@ -349,9 +349,16 @@ JaclVal jacl_env(void) {
 static int64_t pipe_read(JaclChan *c, JaclVal *err) { (void)c; (void)err; return CHAN_BE_FAILED; }
 static void    pipe_close(JaclChan *c) { (void)c; }
 static int     stage_stdin_orphaned(JaclChan *c) { (void)c; return 0; }
+void jacl_pipe_mark_roots(void) {}
 JaclVal jacl_pipeline_stream(JaclVal stages) {
   if (jaclrt_as_i32(jacl_len(stages)) == 1) return jacl_exec_capture(jacl_vec_get_at(stages, jaclrt_i32(0)));
   return chan_err("pipeline: needs vats (a TEMEN runtime built with JACL_UNIR)");
 }
 JaclVal jacl_pipeline(JaclVal stages) { return jacl_pipeline_stream(stages); }
+JaclVal jacl_pipeline_stream_in(JaclVal stages, JaclVal input) {
+  (void)stages;
+  if (jaclrt_is_error(input)) return input;
+  return chan_err("pipeline: stdin piping needs vats (a TEMEN runtime built with JACL_UNIR)");
+}
+JaclVal jacl_pipeline_in(JaclVal stages, JaclVal input) { return jacl_pipeline_stream_in(stages, input); }
 #endif

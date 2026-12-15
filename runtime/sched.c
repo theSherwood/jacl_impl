@@ -734,6 +734,7 @@ void jacl_sched_mark_roots(void) {
   jacl_gc_mark(jacl_oom_err);
   { extern JaclVal jacl_ctx_cur; jacl_gc_mark(jacl_ctx_cur); }   /* the ambient $ctx map */
   { extern JaclVal jacl_stage_ends[3]; for (int i = 0; i < 3; i++) jacl_gc_mark(jacl_stage_ends[i]); }   /* a stage's stdio */
+  jacl_pipe_mark_roots();   /* active JACL -> !prog stdin sources */
   { extern JaclVal jacl_env_cur; jacl_gc_mark(jacl_env_cur); }   /* this vat's $env */
   { extern JaclVal jacl_module_globals; jacl_gc_mark(jacl_module_globals); }  /* top-level globals */
   { extern JaclVal jacl_vfs; jacl_gc_mark(jacl_vfs); }   /* in-memory virtual filesystem */

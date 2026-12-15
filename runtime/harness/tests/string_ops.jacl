@@ -1,0 +1,97 @@
+## string_ops.jacl — #261 (find, split, replace, starts-with?, ends-with?) and #336 (variadic concat).
+
+proc main {} {
+  # ----- find (grapheme offsets, matching #199) -----
+  assert [== [find "path/to/file.c:12:4: msg" ":"] 14]
+  assert [== [find "path/to/file.c:12:4: msg" ":" 15] 17]
+  assert [== [find "path/to/file.c:12:4: msg" ":" 18] 19]
+  assert [== [find "path/to/file.c:12:4: msg" ":" 20] $nil]
+  assert [== [find "hello" ""] 0]
+  assert [== [find "hello" "" 3] 3]
+  assert [== [find "hello" "" 5] 5]
+  assert [== [find "hello" "" 6] $nil]
+  assert [== [find "" ""] 0]
+  assert [== [find "" "a"] $nil]
+  assert [error? [find "hello" "e" -1]]
+  assert [error? [find 42 "a"]]
+  assert [error? [find "hello" 42]]
+  # Multi-byte UTF-8 and combining grapheme clusters
+  assert [== [find "héllo:world" ":"] 5]
+  assert [== [find "héllo:world" "é"] 1]
+  assert [== [find "héllo:world" "world"] 6]
+  assert [== [find "a—b—c" "—" 2] 3]
+  # Combining mark: "e\u0301" is one grapheme cluster, so searching for bare "e" does not match inside it
+  def comb "e\u0301x"
+  assert [== [length $comb] 2]
+  assert [== [find $comb "e"] $nil]
+  assert [== [find $comb "e\u0301"] 0]
+  assert [== [find $comb "x"] 1]
+
+  # ----- starts-with? / ends-with? -----
+  assert [starts-with? "hello/world" "hello"]
+  assert [starts-with? "hello" ""]
+  assert [starts-with? "" ""]
+  assert [not [starts-with? "hi" "hello"]]
+  assert [not [starts-with? $comb "e"]]
+  assert [starts-with? $comb "e\u0301"]
+  assert [ends-with? "hello/world.jacl" ".jacl"]
+  assert [ends-with? "hello" ""]
+  assert [ends-with? "" ""]
+  assert [not [ends-with? "hi" "hello"]]
+  assert [ends-with? "héllo" "llo"]
+  assert [ends-with? $comb "x"]
+  assert [error? [starts-with? 1 "a"]]
+  assert [error? [ends-with? "a" 1]]
+
+  # ----- split -----
+  assert [== [split "a:b:c" ":"] [vec "a" "b" "c"]]
+  assert [== [split "a::b:" ":"] [vec "a" "" "b" ""]]
+  assert [== [split "" ":"] [vec ""]]
+  assert [== [split "nope" ":"] [vec "nope"]]
+  assert [== [split "a--b--c" "--"] [vec "a" "b" "c"]]
+  assert [== [split "héllo:wörld:ok" ":"] [vec "héllo" "wörld" "ok"]]
+  assert [== [split "a—b—c" "—"] [vec "a" "b" "c"]]
+  assert [error? [split "abc" ""]]
+  assert [error? [split "" ""]]
+  assert [error? [split 123 ":"]]
+
+  # ----- replace -----
+  assert [== [replace "foo-bar-foo" "foo" "baz"] "baz-bar-baz"]
+  assert [== [replace "aaaa" "aa" "b"] "bb"]
+  assert [== [replace "hello" "x" "y"] "hello"]
+  assert [== [replace "" "a" "b"] ""]
+  assert [== [replace "héllo wörld" "é" "e"] "hello wörld"]
+  assert [== [replace "a—b—c" "—" " -> "] "a -> b -> c"]
+  assert [== [replace "long-string-shrinking" "-string-shrinking" ""] "long"]
+  assert [error? [replace "abc" "" "x"]]
+  assert [error? [replace 1 "a" "b"]]
+
+  # ----- taint & secret flag propagation -----
+  def t [set-taint "a:b" "net"]
+  assert [tainted? [find $t ":"]]
+  assert [tainted? [starts-with? $t "a"]]
+  assert [tainted? [ends-with? $t "b"]]
+  assert [tainted? [vec-get [split $t ":"] 0]]
+  assert [tainted? [replace $t ":" "-"]]
+  def sec [set-secret "tok:val" "vault"]
+  assert [secret? [vec-get [split $sec ":"] 1]]
+  assert [secret? [replace $sec ":" "/"]]
+  assert [secret? [concat "Bearer " $sec "!"]]
+
+  # ----- variadic concat (0, 1, 2, N, >32 args, mixed types) -----
+  assert [== [concat] ""]
+  assert [== [concat "x"] "x"]
+  assert [== [concat 42] "42"]
+  assert [== [concat "a" "b"] "ab"]
+  assert [== [concat "a" "b" "c"] "abc"]
+  assert [== [concat "[" 0 "] " "connected" "!" $true] "[0] connected!true"]
+  # >32 args exercises multi-chunk single-alloc path
+  def many [concat "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f" "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f" "X" "Y" "Z"]
+  assert [== [length $many] 35]
+  assert [ends-with? $many "XYZ"]
+
+  print "ok"
+  0
+}
+
+main

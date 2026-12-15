@@ -4055,14 +4055,23 @@ static IrVal compile_synquote(Cx *cx, AstNode *t) {
 /* `noinline`: these exist ONLY to keep each emitted function under the host optimizer's limit,
  * and each is called exactly once — at -O2 clang would inline it straight back and undo the
  * split (measured: without this the caller's estimated emitted size barely moves). */
-/* Whether `node` is `!cmd` or a `|` chain of them, `[| [| !a !b] !c]`: a pipeline of program
- * stages. A chain with any other stage keeps `|`'s argument threading. */
+/* Whether `node` is `!cmd` or a `|` chain ending in `!cmd`: either a pure pipeline of program
+ * stages (`!a | !b | !c`) or a JACL value piped into program stages (`$val | !a | !b`, #336). */
 static int is_shell_chain(AstNode *node) {
   if (node->type == AST_SHELL_CMD) return 1;
   return node->type == AST_COMMAND && node->data.command.head_id == HEAD_PIPE &&
          node->data.command.arg_count == 2 &&
-         node->data.command.args[1]->type == AST_SHELL_CMD &&
-         is_shell_chain(node->data.command.args[0]);
+         node->data.command.args[1]->type == AST_SHELL_CMD;
+}
+
+/* The leading non-program JACL expression feeding stage 0's stdin (`$val | !a | !b`), or NULL. */
+static AstNode *shell_chain_input(AstNode *node) {
+  while (node->type == AST_COMMAND && node->data.command.head_id == HEAD_PIPE &&
+         node->data.command.arg_count == 2 &&
+         node->data.command.args[1]->type == AST_SHELL_CMD) {
+    node = node->data.command.args[0];
+  }
+  return node->type == AST_SHELL_CMD ? NULL : node;
 }
 
 /* The vector of argv vectors `[[name arg…] …]` for a shell chain, left to right. */
@@ -4072,7 +4081,13 @@ static IrVal compile_shell_stages(Cx *cx, AstNode *node) {
     IrVal empty[] = {cx->sp};
     stages = emit_rt_call(cx, "jacl_vec_empty", empty, 1);
   } else {
-    stages = compile_shell_stages(cx, node->data.command.args[0]);
+    AstNode *lhs = node->data.command.args[0];
+    if (is_shell_chain(lhs)) {
+      stages = compile_shell_stages(cx, lhs);
+    } else {
+      IrVal empty[] = {cx->sp};
+      stages = emit_rt_call(cx, "jacl_vec_empty", empty, 1);
+    }
     node = node->data.command.args[1];
   }
   if (cx->failed) return 0;
@@ -4129,10 +4144,26 @@ static IrVal compile_shell_chain(Cx *cx, AstNode *node) {
     IrVal a[] = {cx->sp, clos};
     return emit_rt_call(cx, "jacl_spawn", a, 2);
   }
+  AstNode *input_node = shell_chain_input(node);
+  int stream = last->data.shell_cmd.stream;
+  if (input_node) {
+    /* Compile the JACL input first (left-to-right), pinned across stage argv compilation. */
+    int mv = cx->move_ok_here;
+    cx->move_ok = mv;
+    IrVal inp = compile_expr(cx, input_node);
+    if (cx->failed) return 0;
+    int pin = pin_push(cx, inp);
+    cx->move_ok = mv;
+    IrVal stages = compile_shell_stages(cx, node);
+    inp = pin_get(cx, pin);
+    pin_drop(cx, pin);
+    if (cx->failed) return 0;
+    IrVal a[] = {cx->sp, stages, inp};
+    return emit_rt_call(cx, stream ? "jacl_pipeline_stream_in" : "jacl_pipeline_in", a, 3);
+  }
   IrVal stages = compile_shell_stages(cx, node);
   if (cx->failed) return 0;
   IrVal a[] = {cx->sp, stages};
-  int stream = last->data.shell_cmd.stream;
   return emit_rt_call(cx, stream ? "jacl_pipeline_stream" : "jacl_pipeline", a, 2);
 }
 
@@ -5021,13 +5052,56 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
     IrVal a[] = {cx->sp, v};
     return emit_rt_call(cx, "jacl_len", a, 2);
   }
-  /* `[concat a b …]` → fold jacl_str_concat. */
-  if (hid == HEAD_CONCAT && node->data.command.arg_count >= 2) {
-    IrVal acc = compile_expr(cx, node->data.command.args[0]);
-    for (uint32_t i = 1; i < node->data.command.arg_count; i++) {
-      IrVal s = compile_elem_pinned(cx, node->data.command.args[i], &acc);
+  /* `[concat a b …]` — variadic (0..N args), single-allocation for 3+ args (#336). */
+  if (hid == HEAD_CONCAT) {
+    uint32_t argc = node->data.command.arg_count;
+    if (argc == 0) return compile_string_literal(cx, "", 0);
+    if (argc == 1) {
+      IrVal v = compile_expr(cx, node->data.command.args[0]);
       if (cx->failed) return 0;
-      acc = emit_binop_call(cx, "jacl_str_concat", acc, s);
+      IrVal a[] = {cx->sp, v};
+      return emit_rt_call(cx, "jacl_str_concat_one", a, 2);
+    }
+    if (argc == 2) {
+      IrVal acc = compile_expr(cx, node->data.command.args[0]);
+      if (cx->failed) return 0;
+      IrVal s = compile_elem_pinned(cx, node->data.command.args[1], &acc);
+      if (cx->failed) return 0;
+      return emit_binop_call(cx, "jacl_str_concat", acc, s);
+    }
+    /* Chunk into single-alloc batches of at most 32 args so operand pinning never crowds IRB_MAX_FRAME. */
+    IrVal acc = 0;
+    uint32_t pos = 0;
+    while (pos < argc) {
+      uint32_t take = argc - pos;
+      uint32_t max_chunk = acc ? 31u : 32u;
+      if (take > max_chunk) take = max_chunk;
+      uint32_t total = take + (acc ? 1u : 0u);
+      IrVal ops[32];
+      int mark = pin_mark(cx);
+      int mv = cx->move_ok_here;
+      uint32_t idx = 0;
+      if (acc) {
+        (void)pin_push(cx, acc);
+        idx = 1;
+      }
+      for (uint32_t i = 0; i < take; i++) {
+        cx->move_ok = mv;
+        (void)pin_push(cx, compile_expr(cx, node->data.command.args[pos + i]));
+        if (cx->failed) { pin_release(cx, mark, (int)(idx + i + 1)); return 0; }
+      }
+      for (uint32_t i = 0; i < total; i++) ops[i] = pin_get(cx, mark + (int)i);
+      pin_release(cx, mark, (int)total);
+      uint32_t frame_bytes = ((2u + total) * 8u + 15u) & ~15u;
+      IrVal frame_ptr = cx->sp;
+      IrVal callee_sp = irb_intbin(cx->f, cx->cur, IRB_I64, IRB_ADD, cx->sp,
+                                   irb_const_i64(cx->f, cx->cur, (int64_t)frame_bytes));
+      for (uint32_t i = 0; i < total; i++) {
+        irb_store(cx->f, cx->cur, IRB_STORE_I64, frame_ptr, ops[i], (uint64_t)(16u + i * 8u), 3);
+      }
+      IrVal a[] = {callee_sp, frame_ptr, irb_const_i64(cx->f, cx->cur, (int64_t)total)};
+      acc = emit_rt_call(cx, "jacl_str_concat_n", a, 3);
+      pos += take;
     }
     return acc;
   }
@@ -5883,6 +5957,12 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_BUF_LEN,    "jacl_len",        1},
       {HEAD_BUF_STRING, "jacl_fbuf_string", 1},
       {HEAD_BYTE_LENGTH, "jacl_byte_len",  1},
+      {HEAD_STR_FIND,    "jacl_str_find",        2},
+      {HEAD_STR_FIND,    "jacl_str_find_from",   3},
+      {HEAD_SPLIT,       "jacl_str_split",       2},
+      {HEAD_REPLACE,     "jacl_str_replace",     3},
+      {HEAD_STARTS_WITH, "jacl_str_starts_with", 2},
+      {HEAD_ENDS_WITH,   "jacl_str_ends_with",   2},
       {HEAD_READ_LINE,  "jacl_read_line",  0},
       {HEAD_TRY_READ_LINE, "jacl_try_read_line", 0},
       {HEAD_SLEEP,      "jacl_sleep",      1},
@@ -7128,6 +7208,7 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
 
   for (uint32_t i = 0; i < count; i++)
     if (nodes[i]->type == AST_DEFSTRUCT) sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
+  if (env && env->nexterns) register_externs(&cx, env->externs, env->nexterns);
   register_externs(&cx, nodes, count);
   scan_top_globals(&cx, nodes, count);
   for (int i = 0; i < cx.nglobals; i++) cx.global_shared[i] = 1;

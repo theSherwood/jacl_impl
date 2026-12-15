@@ -35,6 +35,10 @@ extern JaclVal jacl_str_new(const char *s, uint32_t len);
 extern JaclVal jacl_error_new(JaclVal v);
 extern long jacl_gc_collect_noting(uint8_t *seen, uint32_t n);
 extern JaclVal jacl_proc_sig_forget(JaclVal fnref);
+extern JaclVal jacl_ctx_get(void);
+extern JaclVal jacl_map_keys_v(JaclVal m);
+extern JaclVal jacl_len(JaclVal v);
+extern JaclVal jacl_vec_get_at(JaclVal v, JaclVal idx);
 
 /* The frontend's macro expander over the session's table (codegen/tests/emit_jacl.c). */
 extern const char *expand_macros_repl(AstNode **nodes, uint32_t count, arena_t *arena);
@@ -70,6 +74,22 @@ static uint32_t repl_global_ht_cap;  /* power of two */
 static AstNode **repl_structs;
 static uint32_t repl_nstructs, repl_cap_structs;
 
+/* Persisted `ctx` and `extern` declarations across REPL lines (#335, #291). */
+static AstNode **repl_ctx_decls;
+static uint32_t repl_nctx_decls, repl_cap_ctx_decls;
+static AstNode **repl_externs;
+static uint32_t repl_nexterns, repl_cap_externs;
+
+/* Runtime-registered application functions exposed to `repl-eval` lines (#291). */
+typedef struct {
+  const char *name;
+  uint32_t name_len;
+  uint64_t slot;
+} ReplExtraSym;
+static ReplExtraSym *repl_extra_syms;
+static uint32_t repl_nextra_syms, repl_cap_extra_syms;
+static int repl_symtab_dirty;
+
 static ReplEnvItem *repl_env_items;
 static uint32_t repl_nenv, repl_cap_env;
 static uint32_t *repl_env_ht;        /* 1-based index into repl_env_items; 0 = empty */
@@ -78,6 +98,35 @@ static uint32_t repl_env_ht_cap;     /* power of two */
 static unsigned char *repl_symtab;
 static size_t repl_symtab_len;
 static uint8_t repl_log2;
+
+/* Register an application function so `repl-eval` lines may call it via `extern` (#291).
+ * `fn` is passed as a function pointer, which temen-llvm lowers to its table slot (`ref.func`). */
+__attribute__((noinline))
+void jacl_repl_register(const char *name, void (*fn)(void)) {
+  if (!name || !name[0] || !fn) return;
+  uint32_t len = (uint32_t)strlen(name);
+  uint64_t slot = (uint64_t)(uintptr_t)fn;
+  for (uint32_t i = 0; i < repl_nextra_syms; i++) {
+    if (repl_extra_syms[i].name_len == len && memcmp(repl_extra_syms[i].name, name, len) == 0) {
+      repl_extra_syms[i].slot = slot;
+      repl_symtab_dirty = 1;
+      return;
+    }
+  }
+  if (repl_nextra_syms == repl_cap_extra_syms) {
+    uint32_t ncap = repl_cap_extra_syms ? repl_cap_extra_syms * 2 : 16;
+    ReplExtraSym *ne = (ReplExtraSym *)realloc(repl_extra_syms, (size_t)ncap * sizeof *ne);
+    if (!ne) return;
+    repl_extra_syms = ne;
+    repl_cap_extra_syms = ncap;
+  }
+  char *copy = (char *)arena_alloc(&repl_arena, (size_t)len + 1);
+  if (!copy) return;
+  memcpy(copy, name, len);
+  copy[len] = 0;
+  repl_extra_syms[repl_nextra_syms++] = (ReplExtraSym){copy, len, slot};
+  repl_symtab_dirty = 1;
+}
 
 /* Recompact dead JIT units once this many units have been uninstalled since the last compaction
  * (#260). Keeps JIT code bounded across long-lived sessions (100,000+ lines). */
@@ -337,8 +386,53 @@ static int repl_note_struct(AstNode *n) {
   return 1;
 }
 
+static int repl_note_ctx_decl(AstNode *n) {
+  for (uint32_t i = 0; i < repl_nctx_decls; i++) {
+    AstNode *cur = repl_ctx_decls[i];
+    if (cur->data.ctx_decl.field_name_len == n->data.ctx_decl.field_name_len &&
+        memcmp(cur->data.ctx_decl.field_name, n->data.ctx_decl.field_name,
+               cur->data.ctx_decl.field_name_len) == 0) {
+      repl_ctx_decls[i] = n;
+      return 1;
+    }
+  }
+  if (repl_nctx_decls == repl_cap_ctx_decls) {
+    uint32_t ncap = repl_cap_ctx_decls ? repl_cap_ctx_decls * 2 : 16;
+    AstNode **nc = (AstNode **)realloc(repl_ctx_decls, (size_t)ncap * sizeof *nc);
+    if (!nc) return 0;
+    repl_ctx_decls = nc;
+    repl_cap_ctx_decls = ncap;
+  }
+  repl_ctx_decls[repl_nctx_decls++] = n;
+  return 1;
+}
+
+static int repl_note_extern(AstNode *n) {
+  if (n->data.command.arg_count < 1 || n->data.command.args[0]->type != AST_LIT_STRING) return 1;
+  const char *nm = n->data.command.args[0]->data.lit_string.value;
+  uint32_t nl = n->data.command.args[0]->data.lit_string.length;
+  for (uint32_t i = 0; i < repl_nexterns; i++) {
+    AstNode *cur = repl_externs[i];
+    if (cur->data.command.args[0]->data.lit_string.length == nl &&
+        memcmp(cur->data.command.args[0]->data.lit_string.value, nm, nl) == 0) {
+      repl_externs[i] = n;
+      return 1;
+    }
+  }
+  if (repl_nexterns == repl_cap_externs) {
+    uint32_t ncap = repl_cap_externs ? repl_cap_externs * 2 : 16;
+    AstNode **ne = (AstNode **)realloc(repl_externs, (size_t)ncap * sizeof *ne);
+    if (!ne) return 0;
+    repl_externs = ne;
+    repl_cap_externs = ncap;
+  }
+  repl_externs[repl_nexterns++] = n;
+  return 1;
+}
+
 /* What a line defined, for the lines after it: each top-level `def`/`mut`/`proc` name, its
- * structs (and fields), and its macros (#232, #260). Returns 1 on success, 0 on OOM. */
+ * structs (and fields), its `ctx`/`extern` decls, and its macros (#232, #260, #291, #335).
+ * Returns 1 on success, 0 on OOM. */
 static int repl_note(AstNode **nodes, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     AstNode *n = nodes[i];
@@ -371,6 +465,10 @@ static int repl_note(AstNode **nodes, uint32_t count) {
       }
       continue;
     }
+    if (n->type == AST_CTX_DECL) {
+      if (!repl_note_ctx_decl(n)) return 0;
+      continue;
+    }
     if (n->type == AST_DEFMACRO) {
       if (!repl_note_env(n->data.defmacro.name, n->data.defmacro.name_len, "macro", "macro"))
         return 0;
@@ -380,7 +478,11 @@ static int repl_note(AstNode **nodes, uint32_t count) {
     uint8_t hid = n->data.command.head_id;
     AstNode **a = n->data.command.args;
     uint32_t ac = n->data.command.arg_count;
-    if (hid == HEAD_PROC && ac >= 1 && a[0]->type == AST_LIT_STRING) {
+    if (hid == HEAD_EXTERN && ac >= 1 && a[0]->type == AST_LIT_STRING) {
+      if (!repl_note_extern(n)) return 0;
+      if (!repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "extern"))
+        return 0;
+    } else if (hid == HEAD_PROC && ac >= 1 && a[0]->type == AST_LIT_STRING) {
       if (!repl_note_global(a[0]->data.lit_string.value, a[0]->data.lit_string.length)) return 0;
       if (!repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "proc"))
         return 0;
@@ -627,17 +729,222 @@ static int repl_window_log2(void) {
  * whether the unit is a leaf (irb_module_is_leaf), whose slot is free again once the line returns. */
 typedef struct {
   /* The line's source, tokens and AST. Freed once the line has compiled, unless a later line's
-   * compile needs its AST (`keep`): a struct's declaration or a macro's. A session that kept every
-   * line's ran out of memory at about 1,350 lines (#215). */
+   * compile needs its AST (`keep`): a struct's, ctx's, extern's, or macro's declaration. A session
+   * that kept every line's ran out of memory at about 1,350 lines (#215). */
   arena_t arena;
   int keep;
   char *src;
+  const char **ctx_keys;
+  uint32_t *ctx_key_lens;
+  uint32_t nctx_keys;
   long slot;
   int leaf;
   long unit;   /* its ReplUnit, 1-based; 0 for a leaf or none */
   const char *why;
   char err[256];
 } ReplLine;
+
+static size_t repl_uleb_write(unsigned char *out, size_t cap, size_t pos, uint64_t v) {
+  do {
+    unsigned char b = (unsigned char)(v & 0x7fu);
+    v >>= 7;
+    if (v) b |= 0x80u;
+    if (pos < cap) out[pos] = b;
+    pos++;
+  } while (v);
+  return pos;
+}
+
+static size_t repl_uleb_read(const unsigned char *in, size_t len, uint64_t *val) {
+  uint64_t v = 0;
+  unsigned shift = 0;
+  size_t i = 0;
+  while (i < len && shift < 64) {
+    unsigned char b = in[i++];
+    v |= (uint64_t)(b & 0x7fu) << shift;
+    if (!(b & 0x80u)) break;
+    shift += 7;
+  }
+  *val = v;
+  return i;
+}
+
+/* Build or refresh `repl_symtab` by combining the link-time table (`jacl_repl_symtab`) with any
+ * runtime-registered application functions (`jacl_repl_register`, #291). */
+static int repl_ensure_symtab(int window_log2) {
+  if (repl_symtab && !repl_symtab_dirty) return 1;
+  size_t base_len = jacl_repl_symtab(NULL, 0);
+  unsigned char *base = (unsigned char *)malloc(base_len ? base_len : 1);
+  if (!base) return 0;
+  jacl_repl_symtab(base, base_len);
+  if (repl_nextra_syms == 0) {
+    free(repl_symtab);
+    repl_symtab = base;
+    repl_symtab_len = base_len;
+    repl_symtab_dirty = 0;
+    synrt_set_window_log2((unsigned char)window_log2);
+    jacl_install_temen_stage_hook_live(repl_symtab, repl_symtab_len);
+    return 1;
+  }
+  uint64_t base_count = 0;
+  size_t hdr_len = repl_uleb_read(base, base_len, &base_count);
+  size_t body_len = base_len - hdr_len;
+  size_t total = repl_uleb_write(NULL, 0, 0, base_count + repl_nextra_syms) + body_len;
+  for (uint32_t i = 0; i < repl_nextra_syms; i++) {
+    total = repl_uleb_write(NULL, 0, total, repl_extra_syms[i].name_len);
+    total += repl_extra_syms[i].name_len + 1;
+    total = repl_uleb_write(NULL, 0, total, repl_extra_syms[i].slot);
+  }
+  unsigned char *merged = (unsigned char *)malloc(total);
+  if (!merged) { free(base); return 0; }
+  size_t p = repl_uleb_write(merged, total, 0, base_count + repl_nextra_syms);
+  memcpy(merged + p, base + hdr_len, body_len);
+  p += body_len;
+  for (uint32_t i = 0; i < repl_nextra_syms; i++) {
+    p = repl_uleb_write(merged, total, p, repl_extra_syms[i].name_len);
+    memcpy(merged + p, repl_extra_syms[i].name, repl_extra_syms[i].name_len);
+    p += repl_extra_syms[i].name_len;
+    merged[p++] = 0; /* kind 0: table slot */
+    p = repl_uleb_write(merged, total, p, repl_extra_syms[i].slot);
+  }
+  free(base);
+  free(repl_symtab);
+  repl_symtab = merged;
+  repl_symtab_len = p;
+  repl_symtab_dirty = 0;
+  synrt_set_window_log2((unsigned char)window_log2);
+  jacl_install_temen_stage_hook_live(repl_symtab, repl_symtab_len);
+  return 1;
+}
+
+static int repl_name_in_list(const char *const *names, const uint32_t *lens, uint32_t count,
+                             const char *s, uint32_t n) {
+  for (uint32_t i = 0; i < count; i++) {
+    if (lens[i] == n && memcmp(names[i], s, n) == 0) return 1;
+  }
+  return 0;
+}
+
+/* Run `typer_infer` on a REPL line seeded with prior structs, externs, persisted `ctx` decls,
+ * well-known shell/REPL `$ctx` fields, and live `$ctx` keys (#335). Returns 1 if clean, 0 on
+ * type error (message written into `ln->err` and `ln->why`). */
+static int repl_typecheck_line(ReplLine *ln, AstNode **nodes, uint32_t count) {
+  static const char *const builtin_ctx[] = {
+    "out", "in", "store", "mount", "vault", "pane", "env",
+    "line_fuel", "line_mem", "fuel", "mem",
+  };
+  const uint32_t nbuiltin_ctx = (uint32_t)(sizeof builtin_ctx / sizeof builtin_ctx[0]);
+
+  /* Collect names of ctx fields declared in the current line (plus built-in "pwd") so seeded
+   * declarations never collide with the current line's own `ctx` declarations. */
+  uint32_t max_seen = 1 + count + repl_nctx_decls + nbuiltin_ctx + ln->nctx_keys;
+  const char **seen_ctx = (const char **)arena_alloc(&ln->arena, (size_t)max_seen * sizeof *seen_ctx);
+  uint32_t *seen_ctx_lens = (uint32_t *)arena_alloc(&ln->arena, (size_t)max_seen * sizeof *seen_ctx_lens);
+  if (!seen_ctx || !seen_ctx_lens) { ln->why = "repl-eval: out of memory"; return 0; }
+  uint32_t nseen_ctx = 0;
+  seen_ctx[nseen_ctx] = "pwd"; seen_ctx_lens[nseen_ctx] = 3; nseen_ctx++;
+  for (uint32_t i = 0; i < count; i++) {
+    if (nodes[i]->type == AST_CTX_DECL) {
+      seen_ctx[nseen_ctx] = nodes[i]->data.ctx_decl.field_name;
+      seen_ctx_lens[nseen_ctx] = nodes[i]->data.ctx_decl.field_name_len;
+      nseen_ctx++;
+    }
+  }
+
+  uint32_t max_nodes = repl_nstructs + repl_nexterns + repl_nctx_decls +
+                       nbuiltin_ctx + ln->nctx_keys + count;
+  AstNode **tn = (AstNode **)arena_alloc(&ln->arena, (size_t)(max_nodes ? max_nodes : 1) * sizeof *tn);
+  if (!tn) { ln->why = "repl-eval: out of memory"; return 0; }
+  uint32_t tcount = 0;
+
+  /* 1. Prior structs not redefined on this line. */
+  for (uint32_t i = 0; i < repl_nstructs; i++) {
+    AstNode *st = repl_structs[i];
+    int redef = 0;
+    for (uint32_t j = 0; j < count; j++) {
+      if (nodes[j]->type == AST_DEFSTRUCT &&
+          nodes[j]->data.defstruct.name_len == st->data.defstruct.name_len &&
+          memcmp(nodes[j]->data.defstruct.name, st->data.defstruct.name,
+                 st->data.defstruct.name_len) == 0) {
+        redef = 1; break;
+      }
+    }
+    if (!redef) tn[tcount++] = st;
+  }
+
+  /* 2. Prior `extern` declarations not redefined on this line. */
+  for (uint32_t i = 0; i < repl_nexterns; i++) {
+    AstNode *ex = repl_externs[i];
+    const char *en = ex->data.command.args[0]->data.lit_string.value;
+    uint32_t el = ex->data.command.args[0]->data.lit_string.length;
+    int redef = 0;
+    for (uint32_t j = 0; j < count; j++) {
+      if (nodes[j]->type == AST_COMMAND && nodes[j]->data.command.head_id == HEAD_EXTERN &&
+          nodes[j]->data.command.arg_count >= 1 &&
+          nodes[j]->data.command.args[0]->type == AST_LIT_STRING &&
+          nodes[j]->data.command.args[0]->data.lit_string.length == el &&
+          memcmp(nodes[j]->data.command.args[0]->data.lit_string.value, en, el) == 0) {
+        redef = 1; break;
+      }
+    }
+    if (!redef) tn[tcount++] = ex;
+  }
+
+  /* 3. Prior user `ctx` declarations (synthetic clones with NULL default_expr so we don't
+   *    re-typecheck their defaults). */
+  for (uint32_t i = 0; i < repl_nctx_decls; i++) {
+    AstNode *cd = repl_ctx_decls[i];
+    const char *fn = cd->data.ctx_decl.field_name;
+    uint32_t fl = cd->data.ctx_decl.field_name_len;
+    if (repl_name_in_list(seen_ctx, seen_ctx_lens, nseen_ctx, fn, fl)) continue;
+    AstNode *syn = (AstNode *)arena_alloc(&ln->arena, sizeof *syn);
+    if (!syn) { ln->why = "repl-eval: out of memory"; return 0; }
+    memset(syn, 0, sizeof *syn);
+    syn->type = AST_CTX_DECL;
+    syn->data.ctx_decl = cd->data.ctx_decl;
+    syn->data.ctx_decl.default_expr = NULL;
+    tn[tcount++] = syn;
+    seen_ctx[nseen_ctx] = fn; seen_ctx_lens[nseen_ctx] = fl; nseen_ctx++;
+  }
+
+  /* 4. Built-in shell/REPL `$ctx` fields + live runtime `$ctx` keys as mutable `dyn` fields. */
+  for (uint32_t i = 0; i < nbuiltin_ctx + ln->nctx_keys; i++) {
+    const char *fn = i < nbuiltin_ctx ? builtin_ctx[i] : ln->ctx_keys[i - nbuiltin_ctx];
+    uint32_t fl = i < nbuiltin_ctx ? (uint32_t)strlen(fn) : ln->ctx_key_lens[i - nbuiltin_ctx];
+    if (!fn || fl == 0 || repl_name_in_list(seen_ctx, seen_ctx_lens, nseen_ctx, fn, fl)) continue;
+    AstNode *syn = (AstNode *)arena_alloc(&ln->arena, sizeof *syn);
+    if (!syn) { ln->why = "repl-eval: out of memory"; return 0; }
+    memset(syn, 0, sizeof *syn);
+    syn->type = AST_CTX_DECL;
+    syn->data.ctx_decl.field_name = fn;
+    syn->data.ctx_decl.field_name_len = fl;
+    syn->data.ctx_decl.type_name = "dyn";
+    syn->data.ctx_decl.type_name_len = 3;
+    syn->data.ctx_decl.is_mutable = 1;
+    syn->data.ctx_decl.default_expr = NULL;
+    tn[tcount++] = syn;
+    seen_ctx[nseen_ctx] = fn; seen_ctx_lens[nseen_ctx] = fl; nseen_ctx++;
+  }
+
+  /* 5. Current line's AST nodes. */
+  for (uint32_t i = 0; i < count; i++) tn[tcount++] = nodes[i];
+
+  TyperResult tr;
+  memset(&tr, 0, sizeof tr);
+  typer_infer(tn, tcount, &tr, NULL, 0, NULL, 0);
+  if (tr.error_count > 0) {
+    const char *pfx = "type error: ";
+    size_t pl = strlen(pfx);
+    size_t el = strlen(tr.first_error);
+    if (pl + el >= sizeof ln->err) el = sizeof ln->err - 1 - pl;
+    memcpy(ln->err, pfx, pl);
+    memcpy(ln->err + pl, tr.first_error, el);
+    ln->err[pl + el] = 0;
+    ln->why = ln->err;
+    return 0;
+  }
+  return 1;
+}
 
 /* Compiles a line (a `ReplLine *`) and installs its unit. Runs on a fiber of its own, over
  * `repl_stack`: the compiler's frames would overflow a JACL task's 64 KiB data stack, and a fiber's
@@ -646,24 +953,17 @@ static long repl_compile(long arg) {
   ReplLine *ln = (ReplLine *)(uintptr_t)arg;
   int l = repl_window_log2();
   if (l < 0) { ln->why = "repl-eval: no Jit capability"; return 0; }
-  if (!repl_symtab) {
-    size_t n = jacl_repl_symtab(NULL, 0);
-    unsigned char *t = (unsigned char *)malloc(n);
-    if (!t) { ln->why = "repl-eval: out of memory"; return 0; }
-    jacl_repl_symtab(t, n);
-    repl_symtab = t;
-    repl_symtab_len = n;
-    /* A macro's body runs as the lines that use it compile: a unit of its own, linked against the
-     * same table and run on this runtime (#214). */
-    synrt_set_window_log2((unsigned char)l);
-    jacl_install_temen_stage_hook_live(repl_symtab, repl_symtab_len);
-  }
+  if (!repl_ensure_symtab(l)) { ln->why = "repl-eval: out of memory"; return 0; }
   LexResult toks = lexer_lex(ln->src, &ln->arena);
   if (toks.error_count) { ln->why = "repl-eval: the line does not lex"; return 0; }
   ParseResult parse = parser_parse(toks, &ln->arena);
   if (parse.error_count) { ln->why = "repl-eval: the line does not parse"; return 0; }
-  for (uint32_t i = 0; i < parse.count; i++)
-    if (parse.nodes[i]->type == AST_DEFSTRUCT || parse.nodes[i]->type == AST_DEFMACRO) ln->keep = 1;
+  for (uint32_t i = 0; i < parse.count; i++) {
+    AstNode *pn = parse.nodes[i];
+    if (pn->type == AST_DEFSTRUCT || pn->type == AST_DEFMACRO || pn->type == AST_CTX_DECL ||
+        (pn->type == AST_COMMAND && pn->data.command.head_id == HEAD_EXTERN))
+      ln->keep = 1;
+  }
   /* A macro whose body does not compile is refused before the session's table holds it, where it
    * would fail each line that uses it, and the lines after compile as before. */
   for (uint32_t i = 0; i < parse.count; i++) {
@@ -682,11 +982,12 @@ static long repl_compile(long arg) {
   }
   const char *merr = expand_macros_repl(parse.nodes, parse.count, &ln->arena);
   if (merr) { ln->why = merr; return 0; }
-  typer_infer(parse.nodes, parse.count, NULL, NULL, 0, NULL, 0);
+  if (!repl_typecheck_line(ln, parse.nodes, parse.count)) return 0;
 
   TemenReplEnv env = {
       repl_globals, repl_global_lens, repl_nglobals, repl_structs, repl_nstructs,
       repl_global_ht, repl_global_ht_cap ? repl_global_ht_cap - 1 : 0,
+      repl_externs, repl_nexterns,
   };
   IrModule *m = temen_codegen_repl(parse.nodes, parse.count, &env, ln->err, sizeof ln->err);
   if (!m) { ln->why = ln->err[0] ? ln->err : "repl-eval: the line does not compile"; return 0; }
@@ -754,6 +1055,31 @@ JaclVal jacl_repl_eval_budget_impl(JaclVal src, int64_t fuel, int64_t mem) {
   if (!ln.src) return repl_error("repl-eval: out of memory");
   jacl_str_bytes(src, ln.src, slen + 1);
   ln.src[slen] = 0;
+
+  /* Snapshot the live ambient `$ctx` map's string keys so `typer_infer` sees every dynamic field
+   * installed by the shell or enclosing `with-ctx` (#335). */
+  JaclVal ckeys = jacl_map_keys_v(jacl_ctx_get());
+  JaclVal nck_v = jacl_len(ckeys);
+  uint32_t nck = (((nck_v >> 56) & 0x1Fu) == 2u) ? (uint32_t)(nck_v & 0xffffffffu) : 0u;
+  if (nck > 0) {
+    ln.ctx_keys = (const char **)arena_alloc(&ln.arena, (size_t)nck * sizeof *ln.ctx_keys);
+    ln.ctx_key_lens = (uint32_t *)arena_alloc(&ln.arena, (size_t)nck * sizeof *ln.ctx_key_lens);
+    if (ln.ctx_keys && ln.ctx_key_lens) {
+      for (uint32_t i = 0; i < nck; i++) {
+        JaclVal k = jacl_vec_get_at(ckeys, ((uint64_t)2u << 56) | (uint64_t)i);
+        uint8_t tag = (uint8_t)((k >> 56) & 0x1Fu);
+        if (tag != 4 && tag != 5) continue;
+        uint32_t kl = jacl_str_len(k);
+        char *kb = (char *)arena_alloc(&ln.arena, (size_t)kl + 1);
+        if (!kb) break;
+        jacl_str_bytes(k, kb, kl + 1);
+        kb[kl] = 0;
+        ln.ctx_keys[ln.nctx_keys] = kb;
+        ln.ctx_key_lens[ln.nctx_keys] = kl;
+        ln.nctx_keys++;
+      }
+    }
+  }
 
   if (__vm_atomic_cas32(&repl_compiling, 0, 1) != 0) {
     arena_destroy(&ln.arena);

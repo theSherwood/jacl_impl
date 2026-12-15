@@ -5204,6 +5204,10 @@ static void typer__infer_cmd_named(TyperCtx* tc, AstNode* node, AstNode* head) {
     { HEAD_TO_STRING,   TYPE_STR    },
     { HEAD_SLICE,       TYPE_STR    },
     { HEAD_CONCAT,      TYPE_STR    },
+    { HEAD_REPLACE,     TYPE_STR    },
+    { HEAD_STARTS_WITH, TYPE_BOOL   },
+    { HEAD_ENDS_WITH,   TYPE_BOOL   },
+    { HEAD_SPLIT,       TYPE_VEC    },
     /* Stream constructors. */
     { HEAD_RANGE,            TYPE_STREAM },
     { HEAD_RANGE_INCLUSIVE,  TYPE_STREAM },

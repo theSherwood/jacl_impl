@@ -1796,6 +1796,17 @@ fn concat_joins_a_non_string_as_its_string_form() {
     assert_eq!(String::from_utf8_lossy(&stdout), "[0] connected\na1truenilb\nxy\n");
 }
 
+const STRING_OPS_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/string_ops.jacl");
+
+#[test]
+fn string_search_split_replace_and_variadic_concat() {
+    // #261 + #336: find (grapheme offsets), split, replace, starts-with?, ends-with?, and
+    // variadic concat (0..N args, single-alloc chunks) across interpreter and JIT.
+    let (ret, stdout) = run_jacl_file(STRING_OPS_JACL);
+    assert!(!is_jacl_error(ret), "string_ops.jacl failed (0x{:016x})", ret as u64);
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+}
+
 const EARLY_RETURN_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/early_return.jacl");
 
 #[test]
