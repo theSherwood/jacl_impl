@@ -721,25 +721,28 @@ static uint32_t typer__register_inline_struct(TyperCtx* tc, const char* type_str
   s->name = type_str;
   s->name_len = type_len;
 
-  /* Format produced by parser__parse_inline_struct_type: "struct{type name,type name}" */
+  /* Format produced by parser__parse_inline_struct_type: "struct{name:type,name:type}" */
   uint32_t i = 7, end = type_len - 1;
   while (i < end && s->field_count < TYPER_MAX_STRUCT_FIELDS) {
     while (i < end && (type_str[i] == ',' || type_str[i] == ' ')) i++;
     if (i >= end) break;
+    uint32_t ns = i;
+    while (i < end && type_str[i] != ':' && type_str[i] != ',') i++;
+    uint32_t nl = i - ns;
+    if (i < end && type_str[i] == ':') i++;
     uint32_t ts = i;
     int depth = 0;
-    while (i < end && (depth > 0 || (type_str[i] != ' ' && type_str[i] != ':'))) {
+    while (i < end && (depth > 0 || type_str[i] != ',')) {
       if (type_str[i] == '{') depth++;
       else if (type_str[i] == '}') depth--;
       i++;
     }
     uint32_t tl = i - ts;
-    while (i < end && (type_str[i] == ' ' || type_str[i] == ':')) i++;
-    uint32_t ns = i;
-    while (i < end && type_str[i] != ',') i++;
-    uint32_t nl = i - ns;
     TypeSpec fsp;
-    if (!typer__parse_field_type_str(tc, type_str + ts, tl, &fsp) || !is_static_type(fsp.type)) {
+    if (tl >= 8 && memcmp(type_str + ts, "struct{", 7) == 0) {
+      uint32_t isidx = typer__register_inline_struct(tc, type_str + ts, tl, pos);
+      fsp.type = TYPE_STRUCT; fsp.idx = isidx; fsp.buf_len = 0;
+    } else if (!typer__parse_field_type_str(tc, type_str + ts, tl, &fsp) || !is_static_type(fsp.type)) {
       typer__errorf(tc, pos,
                     "type error: struct field '%.*s' cannot have dynamic/GC type; use a flat static type",
                     (int)nl, type_str + ns);
@@ -873,7 +876,7 @@ static uint32_t typer__register_ctx_struct(TyperCtx* tc, AstNode** nodes, uint32
     uint8_t fi = ctx->field_count++;
     ctx->field_names[fi] = "pwd"; ctx->field_name_lens[fi] = 3;
     ctx->field_types[fi] = TYPE_STR; ctx->field_struct_idxs[fi] = UINT32_MAX;
-    ctx->field_is_mut[fi] = false;
+    ctx->field_is_mut[fi] = true;
   }
   if (!has_env && ctx->field_count < TYPER_MAX_STRUCT_FIELDS) {
     uint8_t fi = ctx->field_count++;
