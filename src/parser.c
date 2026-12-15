@@ -1018,47 +1018,133 @@ const char* parser__parse_inline_struct_type(Parser* p, uint32_t* out_len) {
   return result;
 }
 
-/* Parse [Buf N T] field-type annotation into a canonical string
- * "Buf{N,T}". Consumes the four tokens [Buf, N, T, ]. See
- * BUFFER_DESIGN.md M4.3. */
-static const char* parser__parse_buf_field_type(Parser* p, uint32_t* out_len) {
-  /* Consume TOKEN_LBRACKET */
-  parser__advance(p);
-  /* Expect TOKEN_WORD "Buf" */
+/* Parse a bracketed compound field-type annotation inside a `struct` body:
+ *   [Buf N T]          -> "Buf{N,T}"
+ *   [Ptr T]            -> "Ptr{T}"
+ *   [Slice T]          -> "Slice{T}"
+ *   [Arr T]            -> "Arr{T}"
+ *   [FnPtr {P...} R]   -> "FnPtr{P1,P2->R}"
+ * Consumes through the matching ']'. */
+static const char* parser__parse_compound_field_type(Parser* p, uint32_t* out_len) {
+  parser__advance(p); /* consume '[' */
   Token* head = parser__peek(p);
-  if (head->type != TOKEN_WORD || head->length != 3 ||
-      memcmp(head->payload.text, "Buf", 3) != 0) {
-    parser__error(p, "expected 'Buf' after '[' in field type", head);
+  if (head->type != TOKEN_WORD) {
+    parser__error(p, "expected compound type name after '[' in field type", head);
     return NULL;
   }
+  const char* h = head->payload.text;
+  uint32_t hl = head->length;
   parser__advance(p);
-  /* N: int literal */
-  Token* n_tok = parser__peek(p);
-  if (n_tok->type != TOKEN_INT || n_tok->payload.int_val <= 0) {
-    parser__error(p, "[Buf N T] N must be a positive integer literal", n_tok);
+
+  char buf[256];
+  int n = -1;
+
+  if (hl == 3 && memcmp(h, "Buf", 3) == 0) {
+    Token* n_tok = parser__peek(p);
+    if (n_tok->type != TOKEN_INT || n_tok->payload.int_val <= 0) {
+      parser__error(p, "[Buf N T] N must be a positive integer literal", n_tok);
+      return NULL;
+    }
+    parser__advance(p);
+    const char* inner = NULL;
+    uint32_t inner_len = 0;
+    Token* t_tok = parser__peek(p);
+    if (t_tok->type == TOKEN_WORD) {
+      inner = t_tok->payload.text;
+      inner_len = t_tok->length;
+      parser__advance(p);
+    } else if (t_tok->type == TOKEN_LBRACKET) {
+      inner = parser__parse_compound_field_type(p, &inner_len);
+      if (!inner) return NULL;
+    } else {
+      parser__error(p, "[Buf N T] T must be a type keyword or struct name", t_tok);
+      return NULL;
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+      parser__error(p, "expected ']' to close [Buf N T]", parser__peek(p));
+      return NULL;
+    }
+    parser__advance(p);
+    n = snprintf(buf, sizeof(buf), "Buf{%d,%.*s}",
+                 (int)n_tok->payload.int_val, (int)inner_len, inner);
+  } else if ((hl == 3 && memcmp(h, "Ptr", 3) == 0) ||
+             (hl == 5 && memcmp(h, "Slice", 5) == 0) ||
+             (hl == 3 && memcmp(h, "Arr", 3) == 0)) {
+    const char* inner = NULL;
+    uint32_t inner_len = 0;
+    Token* t_tok = parser__peek(p);
+    if (t_tok->type == TOKEN_WORD) {
+      inner = t_tok->payload.text;
+      inner_len = t_tok->length;
+      parser__advance(p);
+    } else if (t_tok->type == TOKEN_LBRACKET) {
+      inner = parser__parse_compound_field_type(p, &inner_len);
+      if (!inner) return NULL;
+    } else {
+      parser__error(p, "expected element type inside compound field type", t_tok);
+      return NULL;
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+      parser__error(p, "expected ']' to close compound field type", parser__peek(p));
+      return NULL;
+    }
+    parser__advance(p);
+    n = snprintf(buf, sizeof(buf), "%.*s{%.*s}", (int)hl, h, (int)inner_len, inner);
+  } else if (hl == 5 && memcmp(h, "FnPtr", 5) == 0) {
+    int pos = snprintf(buf, sizeof(buf), "FnPtr{");
+    if (!parser__at_end(p) && parser__peek(p)->type == TOKEN_LBRACE) {
+      parser__advance(p);
+      int first = 1;
+      while (!parser__at_end(p) && parser__peek(p)->type != TOKEN_RBRACE) {
+        if (parser__peek(p)->type == TOKEN_COMMA) { parser__advance(p); continue; }
+        const char* pt = NULL;
+        uint32_t ptl = 0;
+        if (parser__peek(p)->type == TOKEN_WORD) {
+          pt = parser__peek(p)->payload.text;
+          ptl = parser__peek(p)->length;
+          parser__advance(p);
+        } else if (parser__peek(p)->type == TOKEN_LBRACKET) {
+          pt = parser__parse_compound_field_type(p, &ptl);
+          if (!pt) return NULL;
+        } else {
+          parser__error(p, "expected parameter type in [FnPtr {P...} R]", parser__peek(p));
+          return NULL;
+        }
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s%.*s",
+                        first ? "" : ",", (int)ptl, pt);
+        first = 0;
+      }
+      if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACE) {
+        parser__error(p, "expected '}' in [FnPtr {P...} R]", parser__peek(p));
+        return NULL;
+      }
+      parser__advance(p);
+    }
+    const char* rt = "nil";
+    uint32_t rtl = 3;
+    if (!parser__at_end(p) && parser__peek(p)->type != TOKEN_RBRACKET) {
+      if (parser__peek(p)->type == TOKEN_WORD) {
+        rt = parser__peek(p)->payload.text;
+        rtl = parser__peek(p)->length;
+        parser__advance(p);
+      } else if (parser__peek(p)->type == TOKEN_LBRACKET) {
+        rt = parser__parse_compound_field_type(p, &rtl);
+        if (!rt) return NULL;
+      }
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+      parser__error(p, "expected ']' to close [FnPtr ...]", parser__peek(p));
+      return NULL;
+    }
+    parser__advance(p);
+    n = pos + snprintf(buf + pos, sizeof(buf) - (size_t)pos, "->%.*s}", (int)rtl, rt);
+  } else {
+    parser__error(p, "unsupported compound type in struct field (expected Buf, Ptr, Slice, Arr, or FnPtr)", head);
     return NULL;
   }
-  parser__advance(p);
-  /* T: type keyword or struct name */
-  Token* t_tok = parser__peek(p);
-  if (t_tok->type != TOKEN_WORD) {
-    parser__error(p, "[Buf N T] T must be a type keyword or struct name", t_tok);
-    return NULL;
-  }
-  parser__advance(p);
-  /* Closing ']' */
-  if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
-    parser__error(p, "expected ']' to close [Buf N T]", parser__peek(p));
-    return NULL;
-  }
-  parser__advance(p);
-  /* Build "Buf{N,T}" */
-  char buf[128];
-  int n = snprintf(buf, sizeof(buf), "Buf{%d,%.*s}",
-                   (int)n_tok->payload.int_val,
-                   (int)t_tok->length, t_tok->payload.text);
+
   if (n < 0 || (uint32_t)n >= sizeof(buf)) {
-    parser__error(p, "[Buf N T] canonical form too long", head);
+    parser__error(p, "compound field type canonical form too long", head);
     return NULL;
   }
   char* result = (char*)arena_alloc(p->arena, (uint32_t)n + 1);
@@ -1128,8 +1214,8 @@ AstNode* parser__parse_defstruct(Parser* p) {
         type_len = type_tok->length;
         parser__advance(p);
       } else if (type_tok->type == TOKEN_LBRACKET) {
-        /* Bracketed compound type: [struct [type name, …]] inline struct,
-         * or [Buf N T]. Disambiguate by the head word after '['. */
+        /* Bracketed compound type: [struct { ... }] inline struct,
+         * or [Buf N T] / [Ptr T] / [Slice T] / [Arr T] / [FnPtr {P...} R]. */
         if (p->pos + 1 < p->count &&
             (p->tokens[p->pos + 1].type == TOKEN_STRUCT ||
              (p->tokens[p->pos + 1].type == TOKEN_WORD &&
@@ -1142,12 +1228,12 @@ AstNode* parser__parse_defstruct(Parser* p) {
           }
           type_len = inline_len;
         } else {
-          uint32_t buf_len = 0;
-          type_str = parser__parse_buf_field_type(p, &buf_len);
+          uint32_t comp_len = 0;
+          type_str = parser__parse_compound_field_type(p, &comp_len);
           if (!type_str) {
-            return parser__error(p, "invalid [Buf N T] field type", type_tok);
+            return parser__error(p, "invalid compound field type", type_tok);
           }
-          type_len = buf_len;
+          type_len = comp_len;
         }
       } else {
         return parser__error(p, "expected field type", type_tok);
