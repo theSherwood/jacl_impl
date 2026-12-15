@@ -68,8 +68,10 @@ jobs:
         shard:
           - name: heavy
             args: "-E 'test(=every_expect_error_program_fails_with_its_message) | test(=repl_eval_reclaims_jit_code_across_100000_lines)'"
-          - name: repl
-            args: "-E 'binary(repl) & not test(=repl_eval_reclaims_jit_code_across_100000_lines)'"
+          - name: repl 1/2
+            args: "-E 'binary(repl) & not test(=repl_eval_reclaims_jit_code_across_100000_lines)' --partition count:1/2"
+          - name: repl 2/2
+            args: "-E 'binary(repl) & not test(=repl_eval_reclaims_jit_code_across_100000_lines)' --partition count:2/2"
           - name: rest 1/4
             args: "-E 'not binary(repl) & not test(=every_expect_error_program_fails_with_its_message)' --partition count:1/4"
           - name: rest 2/4
