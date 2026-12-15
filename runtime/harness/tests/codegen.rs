@@ -3048,7 +3048,7 @@ const PANE_SCRIPT: &[(&str, &str, usize)] = &[
     // Ctrl-Z, once the view has changed in the foreground.
     ("\x1a", "dangling: none", 1),
     ("add f1 use c\r", "job 1 stopped", 1),
-    ("fg\r", "added f1", 2),
+    ("fg\r", "job 1 has output waiting", 1),
     ("quit\r", "dangling: f1 c", 1),
 ];
 
@@ -3091,8 +3091,9 @@ fn a_jacl_program_runs_in_a_terminal_pane() {
         );
         // The view, live: the definition added in the foreground shows at once.
         assert!(at("dangling: f0 b") < at("dangling: none"), "{backend:?}");
-        // In the background the job's output waits for `fg`: no frame the terminal drew before
-        // the one that shows the job continued shows it. Compared by frame, not by place in the
+        // In the background the job's output waits for `fg`: the job actively produces output
+        // while stopped (signaled by "job 1 has output waiting") and no frame before the one
+        // that shows the job continued shows it (#278). Compared by frame, not by place in the
         // stream: a frame that shows both draws the job's block, above, first.
         let frame = |s: &str| {
             frames
@@ -3100,7 +3101,8 @@ fn a_jacl_program_runs_in_a_terminal_pane() {
                 .position(|f| f.contains(s))
                 .unwrap_or_else(|| panic!("{backend:?}: no frame shows {s:?}: {out:?}"))
         };
-        assert!(frame("job 1 stopped") < frame("job 1 continued"), "{backend:?}");
+        assert!(frame("job 1 stopped") < frame("job 1 has output waiting"), "{backend:?}");
+        assert!(frame("job 1 has output waiting") < frame("job 1 continued"), "{backend:?}");
         assert!(
             frame("job 1 continued") <= frame("dangling: f1 c"),
             "{backend:?}: shown while stopped: {frames:?}"

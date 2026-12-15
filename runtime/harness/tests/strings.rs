@@ -8,7 +8,7 @@ fn strings() {
 
 #[test]
 fn strings_gc() {
-    for n in [1, 5, 50, 300] {
+    for n in [1, 5, 50, 300, 1000] {
         assert_eq!(run_test("test_strings_gc.c", n), 707,
             "interned string survives GC via the table; {n} non-interned reclaimed");
     }
