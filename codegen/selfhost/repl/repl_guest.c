@@ -736,8 +736,18 @@ static long repl_compile(long arg) {
 static __attribute__((aligned(16))) char repl_stack[2u << 20];
 static int repl_compiling;   /* repl_stack's one user: a line compiles at a time */
 
-/* `src` is a string (runtime/interpcap.c checks). */
-JaclVal jacl_repl_eval_impl(JaclVal src) {
+extern void jacl_task_set_budgets(int64_t fuel, int64_t mem, int64_t *prev_fuel, int64_t *prev_mem);
+extern void jacl_task_set_repl_unit(int32_t unit, void (*on_cancel)(int32_t));
+extern int  jacl_task_is_ending(void);
+extern void jacl_ctl_point(void);
+
+static void repl_unit_release_cb(int32_t unit) {
+  if (unit > 0 && (uint32_t)unit <= repl_units_cap)
+    (void)__vm_atomic_add32(&repl_units[unit - 1].running, -1);
+}
+
+/* `src` is a string (runtime/interpcap.c checks). `fuel` / `mem` <= 0 mean unlimited. */
+JaclVal jacl_repl_eval_budget_impl(JaclVal src, int64_t fuel, int64_t mem) {
   uint32_t slen = jacl_str_len(src);
   ReplLine ln = {0};
   ln.src = (char *)arena_alloc(&ln.arena, (size_t)slen + 1);   /* the AST points into it */
@@ -758,20 +768,29 @@ JaclVal jacl_repl_eval_impl(JaclVal src) {
    * is passed on: a macro's body that waits leaves the line unfinished. */
   while (!done && r == 0) r = __vm_fiber_resume(k, __vm_fiber_suspend(0), &done);
   __vm_atomic_store32(&repl_compiling, 0);
+  if (jacl_task_is_ending()) {
+    if (!ln.keep) arena_destroy(&ln.arena);
+    jacl_ctl_point();
+  }
   const char *why = ln.why ? ln.why : ln.slot <= 0 ? "repl-eval: the compiler did not finish" : 0;
   JaclVal err = why ? repl_error(why) : 0;   /* `why` may lie in the line's arena */
   if (!ln.keep) arena_destroy(&ln.arena);
   if (why) return err;
 
   /* The entry has the guest ABI `(sp, unit) -> value`: called through a pointer, it runs on this
-   * fiber, over this frame's data stack, so a line may await and park as the shell does. */
+   * fiber, over this frame's data stack, so a line may await and park as the shell does.
+   * Install the line's fuel/mem budgets and active unit handle so a fuel, call-depth, or OOM
+   * abort ends only this task and still decrements repl_units[].running (#216, #217). */
+  int64_t prev_fuel = -1, prev_mem = -1;
+  if (ln.unit) jacl_task_set_repl_unit((int32_t)ln.unit, repl_unit_release_cb);
+  jacl_task_set_budgets(fuel > 0 ? fuel : -1, mem > 0 ? mem : -1, &prev_fuel, &prev_mem);
   long (*line)(long) = (long (*)(long))(uintptr_t)ln.slot;
   JaclVal v = (JaclVal)line(ln.unit);
-  /* A leaf line has returned, and nothing it made refers to its code: its slot goes back to the
-   * table, so a session runs as many such lines as it likes. Another line's unit keeps its slots
-   * until nothing reaches it (repl_reclaim). Once enough uninstalled units accumulate, recompact
-   * dead JIT code at this quiescent point between lines (#260). */
-  if (ln.unit) (void)__vm_atomic_add32(&repl_units[ln.unit - 1].running, -1);
+  jacl_task_set_budgets(prev_fuel, prev_mem, 0, 0);
+  if (ln.unit) {
+    jacl_task_set_repl_unit(0, 0);
+    (void)__vm_atomic_add32(&repl_units[ln.unit - 1].running, -1);
+  }
   if (ln.leaf) {
     (void)__vm_jit_uninstall(ln.slot);
     repl_uninstalled_since_compact++;
@@ -780,4 +799,8 @@ JaclVal jacl_repl_eval_impl(JaclVal src) {
     if (__vm_jit_compact() > 0) repl_uninstalled_since_compact = 0;
   }
   return v;
+}
+
+JaclVal jacl_repl_eval_impl(JaclVal src) {
+  return jacl_repl_eval_budget_impl(src, -1, -1);
 }

@@ -831,5 +831,86 @@ fn shell_read_secret_and_live_vault_round_trip() {
     });
 }
 
+#[test]
+fn repl_eval_isolates_fuel_depth_and_oom_across_tasks() {
+    // jacl_impl#216 + #217: per-line fuel exhaustion, REPL call-depth overflow, and allocation
+    // exhaustion end only that line's task while sibling jobs and subsequent lines keep running.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/services/repl_isolation.jacl"
+    );
+    let (image, _) =
+        jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("the image");
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let inst = temen_run::instantiate(image.clone()).expect("instantiate repl_isolation");
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .expect("run");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "isolation-ok\n",
+            "{backend:?}: {:?}",
+            run.outcome
+        );
+    }
+}
+
+#[test]
+fn shell_isolates_line_fuel_depth_and_oom() {
+    // jacl_impl#216 + #217: in live `shell.jacl`, a line that overflows call depth, exhausts its
+    // fuel budget, or exceeds its allocation budget ends as its own error block while the shell
+    // and its background jobs keep running (on both Bytecode and JIT).
+    let programs: Vec<(&'static str, temen_ir::Module)> = ["forever", "sink"]
+        .into_iter()
+        .map(|name| {
+            let path = format!("{PROGRAMS}/{name}.jacl");
+            (
+                name,
+                jacl_runtime_harness::child_image(Path::new(&path))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"))
+                    .0,
+            )
+        })
+        .collect();
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        ("!forever | !sink &\rjobs\r", "$ ", 1),
+        ("proc b {n} { + 1 [b [+ $n 1]] }; b 0\r", "running  !forever | !sink", 1),
+        ("set-line-fuel 2000; print [concat \"f\" \"ok\"]\r", "error: call depth exceeded", 1),
+        ("while $true {}\r", "fok", 1),
+        ("set-line-fuel -1; set-line-mem 131072; print [concat \"m\" \"ok\"]\r", "error: fuel exhausted", 1),
+        (
+            "mut v [vec]; while $true { set v [vec-push $v \"0123456789abcdef\"] }\r",
+            "mok",
+            1,
+        ),
+        ("set-line-mem -1; + 40 2\r", "error: out of memory", 1),
+        ("jobs\r", "42", 1),
+        ("quit\r", "running  !forever | !sink", 2),
+    ];
+    shell_sessions(programs, SCRIPT, |backend, out| {
+        assert!(
+            out.contains("error: call depth exceeded"),
+            "{backend:?}: missing call depth error: {out:?}"
+        );
+        assert!(
+            out.contains("error: fuel exhausted"),
+            "{backend:?}: missing fuel exhausted error: {out:?}"
+        );
+        assert!(
+            out.contains("error: out of memory"),
+            "{backend:?}: missing out of memory error: {out:?}"
+        );
+        assert!(
+            out.contains("42"),
+            "{backend:?}: shell did not survive after isolated errors: {out:?}"
+        );
+        assert!(
+            out.matches("running  !forever | !sink").count() >= 2,
+            "{backend:?}: background job did not survive isolated line errors: {out:?}"
+        );
+    });
+}
+
+
 
 

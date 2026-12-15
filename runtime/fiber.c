@@ -80,6 +80,11 @@ JaclVal jacl_gen_next(JaclVal gen) {
   JaclRootFrame *cur = jacl_root_swap(saved);
   jacl_gen_roots[slot] = done ? 0 : cur;
   p[4] = done;
+  if (jacl_task_is_ending()) {
+    p[4] = 1;
+    jacl_gen_roots[slot] = 0;
+    jacl_ctl_point();
+  }
   return (JaclVal)v;
 }
 

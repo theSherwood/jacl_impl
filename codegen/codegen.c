@@ -238,6 +238,7 @@ typedef struct {
                       * incrementally from immediate bytes via synrt_str_* — see compile_string_literal. */
   int repl;          /* compiling a REPL line (temen_codegen_repl): a global may hold a closure an
                       * earlier line defined, so a command headed by one calls it. */
+  int in_repl_proc;  /* inside a non-generator REPL proc body: balance jacl_repl_call_enter/leave */
 } Cx;
 typedef struct SDef SDef;
 
@@ -897,11 +898,15 @@ static IrVal emit_binop_call(Cx *cx, const char *fn, IrVal lhs, IrVal rhs) {
 }
 
 /* Emit a `void`-returning runtime call `fn(sp)` (e.g. an init routine). */
-static void emit_void_call(Cx *cx, const char *fn) {
+static void emit_void_call_sp(Cx *cx, IrVal sp, const char *fn) {
   IrType sig[] = {IRB_I64};
   IrVal h = irb_const_i32(cx->f, cx->cur, 0);
-  IrVal args[] = {cx->sp};
+  IrVal args[] = {sp};
   (void)irb_call_import(cx->f, cx->cur, fn, sig, 1, NULL, 0, h, args, 1);
+}
+
+static void emit_void_call(Cx *cx, const char *fn) {
+  emit_void_call_sp(cx, cx->sp, fn);
 }
 
 /* #215 — in a REPL unit's closure function (entry block: v0 sp, v1 self), keep the closure live to
@@ -3202,6 +3207,7 @@ static void emit_error_branch_if(Cx *cx, IrVal truth, IrVal errv) {
     IrVal ef[2] = {cx->sp, errv};
     irb_br_if(cx->f, cx->cur, truth, err_blk, ef, 2, cont, frame, w);
     cx->cur = err_blk;
+    if (cx->in_repl_proc) emit_void_call_sp(cx, (IrVal)0, "jacl_repl_call_leave");
     /* err_blk's param 0 is sp (for shadow-root unlink on return) and param 1 (v1) is the error
      * value. A raw entry returns it as the pair's error word, with a 0 value word. */
     if (cx->ret_raw == REP_TAGGED) {
@@ -5959,6 +5965,8 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_HANDLER_OPEN, "jacl_handler_open", 5},
       {HEAD_LEGACY_JOB, "jacl_legacy_job", 4},
       {HEAD_REPL_EVAL,  "jacl_repl_eval",  1},
+      {HEAD_REPL_EVAL,  "jacl_repl_eval_fuel", 2},
+      {HEAD_REPL_EVAL,  "jacl_repl_eval_budget", 3},
       {HEAD_REPL_ANALYZE, "jacl_repl_analyze", 1},
       {HEAD_REPL_ENV,   "jacl_repl_env",   0},
       {HEAD_TYPEOF,     "jacl_typeof",     1},
@@ -6360,6 +6368,7 @@ static void compile_tail(Cx *cx, AstNode *node);
  * `err` is 0 on the normal path; when it is non-zero `raw` must be 0, so a caller that does
  * not look at the error cannot read a plausible number out of a failed call (V7). */
 static void emit_return_pair(Cx *cx, IrVal raw, IrVal err) {
+  if (cx->in_repl_proc) emit_void_call(cx, "jacl_repl_call_leave");
   IrVal r[] = {raw, err};
   irb_return(cx->f, cx->cur, r, 2);
 }
@@ -6387,6 +6396,7 @@ static IrVal compile_early_return(Cx *cx, AstNode *rv) {
 
 static void emit_return_value(Cx *cx, IrVal v) {
   if (cx->ret_raw == REP_TAGGED) {
+    if (cx->in_repl_proc) emit_void_call(cx, "jacl_repl_call_leave");
     IrVal r[] = {v};
     irb_return(cx->f, cx->cur, r, 1);
     return;
@@ -6510,6 +6520,7 @@ static void compile_tail(Cx *cx, AstNode *node) {
         if (argc && !compile_operands(cx, node->data.command.args, argc, args + 1)) return;
         args[0] = cx->sp;
         emit_trace_line(cx, node->start.line);  /* tail call: record site on caller frame */
+        if (cx->in_repl_proc) emit_void_call(cx, "jacl_repl_call_leave");
         irb_return_call(cx->f, cx->cur, p->func, args, (int)argc + 1);
         return;
       }
@@ -6881,7 +6892,10 @@ static void compile_procs(Cx *cx) {
 
     cx->cur_proc = p->name; cx->cur_proc_len = p->len;
     if (!p->is_generator) emit_trace_push(cx, p->name, p->len);  /* call-stack frame (tracing) */
+    cx->in_repl_proc = (cx->repl && !p->is_generator);
+    if (cx->in_repl_proc) emit_void_call(cx, "jacl_repl_call_enter");
     compile_tail(cx, body); /* emits the proc's return / return_call (done) */
+    cx->in_repl_proc = 0;
     scope_exit(cx);
     if (cx->failed) return;
 
@@ -6931,12 +6945,15 @@ static void compile_pending_closures(Cx *cx) {
     cx->cur = irb_block(p.func, ptypes, 2 + nfp);
     if (cx->repl) {
       /* The closure's function calls its body, then keeps the closure live (emit_keep_self),
-       * however the body returns: a tail call out of it included. */
+       * however the body returns: a tail call out of it included. Also bracket with REPL
+       * depth + fuel guards so recursive closures never overflow the shell's stack (#216, #217). */
       IrType r1[] = {IRB_I64};
       IrFunc *body = irb_func_new(cx->m, ptypes, 2 + nfp, r1, 1);
       IrVal args[2 + CG_MAX_PARAMS];
       for (int k = 0; k < 2 + nfp; k++) args[k] = (IrVal)k;
+      emit_void_call_sp(cx, (IrVal)0, "jacl_repl_call_enter");
       IrVal r = irb_call(p.func, cx->cur, body, args, 2 + nfp);
+      emit_void_call_sp(cx, (IrVal)0, "jacl_repl_call_leave");
       emit_keep_self(cx);
       irb_return(p.func, cx->cur, &r, 1);
       cx->f = body;

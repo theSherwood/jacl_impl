@@ -1290,6 +1290,90 @@ static void test_for_vec_enumerate(void) {
   arena_destroy(&a);
 }
 
+static TyperResult run_typer_checked(const char* src, arena_t* arena) {
+  TyperResult tr = {0};
+  LexResult lex = lexer_lex(src, arena);
+  if (lex.error_count) { tr.error_count = 1; return tr; }
+  ParseResult parse = parser_parse(lex, arena);
+  if (parse.error_count) { tr.error_count = 1; return tr; }
+  typer_infer(parse.nodes, parse.count, &tr, NULL, 0, NULL, 0);
+  return tr;
+}
+
+static void assert_typer_err(const char* label, const char* src, const char* want_sub) {
+  current_test = label;
+  arena_t a = {0};
+  TyperResult tr = run_typer_checked(src, &a);
+  if (tr.error_count == 0) {
+    fprintf(stderr, "  FAIL %s: expected compile error containing '%s', got 0 errors\n",
+            label, want_sub);
+    failures++;
+  } else if (!strstr(tr.first_error, want_sub)) {
+    fprintf(stderr, "  FAIL %s: expected '%s', got '%s'\n",
+            label, want_sub, tr.first_error);
+    failures++;
+  } else {
+    passes++;
+  }
+  arena_destroy(&a);
+}
+
+static void assert_typer_ok(const char* label, const char* src) {
+  current_test = label;
+  arena_t a = {0};
+  TyperResult tr = run_typer_checked(src, &a);
+  if (tr.error_count != 0) {
+    fprintf(stderr, "  FAIL %s: expected 0 errors, got '%s'\n",
+            label, tr.first_error);
+    failures++;
+  } else {
+    passes++;
+  }
+  arena_destroy(&a);
+}
+
+static void test_int_const_overflow_commitment_sites(void) {
+  /* #147: overflowing constant integer expressions fail at compile time across all
+   * commitment sites (def, mut, set, struct field-set, typed return, typed param). */
+  assert_typer_err("const_ovf_def_i64",
+                   "def i64 z [* 4000000000 4000000000]",
+                   "out of range for i64");
+  assert_typer_err("const_ovf_mut_i64",
+                   "mut i64 z [* 4000000000 4000000000]",
+                   "out of range for i64");
+  assert_typer_err("const_ovf_set_i64",
+                   "mut i64 z 0\nset z [* 4000000000 4000000000]",
+                   "out of range for i64");
+  assert_typer_err("const_ovf_mut_i32",
+                   "mut i32 w [* 100000 100000]",
+                   "out of range for i32");
+  assert_typer_err("const_ovf_set_i32",
+                   "mut i32 w 0\nset w [* 100000 100000]",
+                   "out of range for i32");
+  assert_typer_err("const_ovf_u32_underflow",
+                   "def u32 u [- 1 2]",
+                   "out of range for u32");
+  assert_typer_err("const_ovf_return_i32",
+                   "proc f {} i32 { * 100000 100000 }",
+                   "out of range for i32");
+  assert_typer_err("const_ovf_explicit_return_i32",
+                   "proc f {} i32 { return [* 100000 100000] }",
+                   "out of range for i32");
+  assert_typer_err("const_ovf_param_i32",
+                   "proc take {i32 x} { $x }\ntake [* 100000 100000]",
+                   "out of range for i32");
+  assert_typer_err("const_ovf_struct_field",
+                   "struct S {mut i32 x}\nmut s [S x 0]\nset $s->x [* 100000 100000]",
+                   "out of range for i32");
+  /* In-range constant expressions adopt the declared width cleanly everywhere, incl. set. */
+  assert_typer_ok("const_ok_def_i64", "def i64 ok [* 3000000000 2]");
+  assert_typer_ok("const_ok_mut_i64", "mut i64 ok [* 3000000000 2]");
+  assert_typer_ok("const_ok_set_i64", "mut i64 ok 0\nset ok [* 3000000000 2]");
+  assert_typer_ok("const_ok_set_i32", "mut i32 ok 0\nset ok [* 1000 2000]");
+  assert_typer_ok("const_ok_return_i64", "proc f {} i64 { * 3000000000 2 }");
+  assert_typer_ok("const_ok_param_i64", "proc take {i64 x} i64 { $x }\ntake [* 3000000000 2]");
+}
+
 int main(void) {
   printf("=== test_typer ===\n");
 
@@ -1372,6 +1456,7 @@ int main(void) {
   test_transform_elem_proc_literal();
   test_filter_preserves_transformed_elem();
   test_transform_mixed_width_mapper_stays_dyn();
+  test_int_const_overflow_commitment_sites();
 
   printf("\n%d/%d passed", passes, passes + failures);
   if (failures > 0) {

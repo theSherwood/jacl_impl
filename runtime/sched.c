@@ -210,10 +210,15 @@ static void mark_task_stacks(void) {
  *         takes (jacl_event_wait); else 0
  *   i64@(p+26) the job this one is parked on in an await (0 otherwise)
  *   i64@(p+28) with JOB_ENDS set, the value a cancelled job ends with (jacl_task_end)
+ *   i64@(p+30) fuel_left: per-task REPL loop/call budget (-1 = unlimited; #216)
+ *   p[32]      call_depth: REPL proc/closure call nesting depth (#217)
+ *   p[33]      repl_unit: active 1-based repl_units slot for cancel cleanup
+ *   i64@(p+34) mem_left: per-task allocation byte budget (-1 = unlimited; #217)
  * Conservative tracing keeps prime/closure, result, resume_arg, and the waiter chain alive;
  * fn/fiber/stack are out-of-heap small/addresses and are ignored. */
 enum { JACL_JOB_NEW = 0, JACL_JOB_DONE = 2 };
-#define JOB_PAYLOAD 120    /* p[18]=in_rq, p[19]=resuming, p[20]=owner worker; i64@22=ctx snapshot */
+#define JOB_PAYLOAD 144    /* p[18]=in_rq, p[19]=resuming, p[20]=owner worker; i64@22=ctx snapshot */
+#define JACL_REPL_MAX_DEPTH 256
 enum { JOB_HELD = 4, JOB_ENDS = 8 };   /* p[24] also holds JACL_CTL_CANCEL / JACL_CTL_SUSPEND (jaclrt.h) */
 static inline int32_t *jp(JaclObj *j)              { return (int32_t *)jacl_obj_payload(j); }
 static inline long  job_get(JaclObj *j, int i)     { return *(int64_t *)(jp(j) + i); }
@@ -230,6 +235,7 @@ static JaclObj *make_job(long fn, long prime, int is_root, int owner) {
   p[18] = 0; p[19] = 0; p[20] = owner; p[21] = 0;
   job_set(j, 22, (long)jacl_ctx_cur);   /* snapshot the spawner's $ctx (nil for the root) */
   p[24] = 0; p[25] = 0; job_set(j, 26, 0); job_set(j, 28, 0);
+  job_set(j, 30, -1); p[32] = 0; p[33] = 0; job_set(j, 34, -1);
   JACL_ROOTS_END();
   return j;
 }
@@ -271,9 +277,13 @@ static JaclObj *jacl_root_job;
  * its idle cadence, so a parked fiber never busy-spins and never blocks its sibling jobs. */
 static JaclObj *jacl_blocked_head[JACL_SCHED_MAX_WORKERS];
 /* Suspended jobs (JOB_HELD), linked through p[12] like the blocked list; `resume` re-queues one.
- * The value a cancelled job completes with. Both under slock, and GC roots. */
+ * Pre-allocated terminal error values (rooted so OOM/fuel/depth aborts never allocate). */
 static JaclObj *jacl_suspended_head;
 static JaclVal  jacl_cancelled_err = JACL_NIL;
+static JaclVal  jacl_fuel_err      = JACL_NIL;
+static JaclVal  jacl_depth_err     = JACL_NIL;
+static JaclVal  jacl_oom_err       = JACL_NIL;
+static void   (*jacl_repl_unit_release_cb)(int32_t) = 0;
 
 /* Jobs are ordinary GC objects — no global registry, no cap, no leak. Root coverage, per the
  * Ask 3 contract (docs/TEMEN_PHASE3_ASKS.md; temen >= vm#217):
@@ -366,6 +376,11 @@ static void list_unlink(JaclObj **head, JaclObj *j) {   /* under slock; links th
 
 /* Ends a job that is not running, at a point where its fiber holds nothing. Under slock. */
 static void job_cancel_now(JaclObj *j) {
+  int32_t ru = jp(j)[33];
+  if (ru > 0) {
+    jp(j)[33] = 0;
+    if (jacl_repl_unit_release_cb) jacl_repl_unit_release_cb(ru);
+  }
   if (job_get(j, 16)) release_task_stack((void *)job_get(j, 16));
   job_set(j, 16, 0);
   int ends = __vm_atomic_load32(&jp(j)[24]) & JOB_ENDS;
@@ -714,6 +729,9 @@ void jacl_sched_mark_roots(void) {
   for (JaclObj *b = jacl_suspended_head; b; b = (JaclObj *)job_get(b, 12))
     jacl_gc_mark(jaclrt_from_ptr(JACL_TAG_STREAM, b));
   jacl_gc_mark(jacl_cancelled_err);
+  jacl_gc_mark(jacl_fuel_err);
+  jacl_gc_mark(jacl_depth_err);
+  jacl_gc_mark(jacl_oom_err);
   { extern JaclVal jacl_ctx_cur; jacl_gc_mark(jacl_ctx_cur); }   /* the ambient $ctx map */
   { extern JaclVal jacl_stage_ends[3]; for (int i = 0; i < 3; i++) jacl_gc_mark(jacl_stage_ends[i]); }   /* a stage's stdio */
   { extern JaclVal jacl_env_cur; jacl_gc_mark(jacl_env_cur); }   /* this vat's $env */
@@ -725,10 +743,20 @@ void jacl_sched_mark_roots(void) {
   for (long i = 0; i < jacl_batch_n; i++) { jacl_gc_mark_word(jacl_batch_arg[i]); jacl_gc_mark_word(jacl_batch_result[i]); }
 }
 
+static void ensure_task_errs(void) {
+  if (jaclrt_is_nil(jacl_fuel_err))
+    jacl_fuel_err  = jacl_error_new(jacl_str_new("fuel exhausted", 14));
+  if (jaclrt_is_nil(jacl_depth_err))
+    jacl_depth_err = jacl_error_new(jacl_str_new("call depth exceeded", 19));
+  if (jaclrt_is_nil(jacl_oom_err))
+    jacl_oom_err   = jacl_error_new(jacl_str_new("out of memory", 13));
+}
+
 /* Run the program body as the root job on the persistent pool; main is worker 0 and returns
  * the root job's result once it (and thus the program) completes. */
 JaclVal jacl_sched_run_main(JaclVal fnref) {
   sched_init();
+  ensure_task_errs();
   JaclObj *root = make_job((long)(uintptr_t)(uint64_t)fnref, 0, /*is_root=*/1, /*owner=*/0);
   jacl_root_job = root;
   slock(); rq_push(root); sunlock(); pool_wake();
@@ -822,18 +850,110 @@ void jacl_ctl_point(void) {
   if (jacl_ctl_pending()) (void)__vm_fiber_suspend(JACL_SCHED_CTL);
 }
 
-/* #218 — a loop's header, in code the shell compiles from a line. Once a slice of
- * JACL_LOOP_SLICE headers has run, the next on the job's own fiber is a job-control point,
- * pending request or not: the scheduler ends or holds the job, or queues it behind the ready ones
- * and re-polls the parked ones (worker_loop). So a line that computes without reaching another
- * job-control point can still be stopped, and doesn't starve the shell's own task, which reads the
- * Ctrl-C: with one worker, the default, both run on it. The slice is a count, since the runtime
- * reads no clock. */
+static JaclObj *current_task_job(void) {
+  int self = jacl_sched_self();
+  if (!__vm_atomic_load32(&jacl_gc_in_task[self])) return 0;
+  return jacl_running_job[self];
+}
+
+int jacl_task_is_ending(void) {
+  JaclObj *j = current_task_job();
+  return j ? ((__vm_atomic_load32(&jp(j)[24]) & (JACL_CTL_CANCEL | JOB_ENDS)) ==
+              (JACL_CTL_CANCEL | JOB_ENDS))
+           : 0;
+}
+
+/* Aborts job `j` with pre-allocated error `err` without allocating (safe under OOM).
+ * Suspends the running fiber with JACL_SCHED_CTL so worker_loop (or an enclosing
+ * jacl_gen_next / repl_compile driver) ends only this job and keeps the shell alive. */
+static void jacl_task_abort_err(JaclObj *j, JaclVal err) {
+  jacl_gc_reset_pins();
+  slock();
+  job_set(j, 28, (long)err);
+  __vm_atomic_store32(&jp(j)[24], __vm_atomic_load32(&jp(j)[24]) | JACL_CTL_CANCEL | JOB_ENDS);
+  sunlock();
+  (void)__vm_fiber_suspend(JACL_SCHED_CTL);
+}
+
+/* #216 / #218 — a loop's header, in code the shell compiles from a line. Charges per-job fuel
+ * when budgeted, and once a slice of JACL_LOOP_SLICE headers has run, yields so Ctrl-C and
+ * sibling jobs stay responsive. */
 void jacl_loop_point(void) {
   int self = jacl_sched_self();
+  JaclObj *j = current_task_job();
+  if (j) {
+    int64_t f = job_get(j, 30);
+    if (f >= 0) {
+      if (f == 0) { jacl_task_abort_err(j, jacl_fuel_err); return; }
+      job_set(j, 30, f - 1);
+    }
+  }
   if (jacl_loop_count[self]++ < JACL_LOOP_SLICE || !ctl_job()) return;
   jacl_loop_count[self] = 0;
   (void)__vm_fiber_suspend(JACL_SCHED_CTL);
+}
+
+/* #216 / #217 — REPL proc/closure entry and exit: charges per-job fuel and caps non-tail call
+ * depth so accidental infinite recursion or tail loops end only that line, never the shell. */
+void jacl_repl_call_enter(void) {
+  JaclObj *j = current_task_job();
+  if (!j) return;
+  int64_t f = job_get(j, 30);
+  if (f >= 0) {
+    if (f == 0) { jacl_task_abort_err(j, jacl_fuel_err); return; }
+    job_set(j, 30, f - 1);
+  }
+  int32_t d = jp(j)[32] + 1;
+  jp(j)[32] = d;
+  if (d > JACL_REPL_MAX_DEPTH) {
+    jp(j)[32] = 0;
+    jacl_task_abort_err(j, jacl_depth_err);
+  }
+}
+
+void jacl_repl_call_leave(void) {
+  JaclObj *j = current_task_job();
+  if (j && jp(j)[32] > 0) jp(j)[32]--;
+}
+
+void jacl_task_set_budgets(int64_t fuel, int64_t mem, int64_t *prev_fuel, int64_t *prev_mem) {
+  JaclObj *j = current_task_job();
+  if (!j) {
+    if (prev_fuel) *prev_fuel = -1;
+    if (prev_mem) *prev_mem = -1;
+    return;
+  }
+  if (prev_fuel) *prev_fuel = job_get(j, 30);
+  if (prev_mem)  *prev_mem  = job_get(j, 34);
+  job_set(j, 30, fuel);
+  job_set(j, 34, mem);
+}
+
+void jacl_task_set_repl_unit(int32_t unit, void (*on_cancel)(int32_t)) {
+  if (on_cancel) jacl_repl_unit_release_cb = on_cancel;
+  JaclObj *j = current_task_job();
+  if (j) jp(j)[33] = unit;
+}
+
+int jacl_task_charge_mem(uint32_t bytes) {
+  JaclObj *j = current_task_job();
+  if (!j) return 1;
+  int64_t m = job_get(j, 34);
+  if (m < 0) return 1;
+  if ((int64_t)bytes > m) {
+    job_set(j, 34, 0);
+    return 0;
+  }
+  job_set(j, 34, m - (int64_t)bytes);
+  return 1;
+}
+
+void jacl_sched_try_oom_abort(void) {
+  JaclObj *j = current_task_job();
+  if (!j || jaclrt_is_nil(jacl_oom_err)) return;
+  if (!jp(j)[1] || job_get(j, 34) == 0) {
+    jacl_task_abort_err(j, jacl_oom_err);
+  }
 }
 
 /* Ends the running task where it stands, as a cancel would, but with the value `v`: its fiber is
