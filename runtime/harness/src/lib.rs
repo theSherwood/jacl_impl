@@ -199,7 +199,18 @@ pub fn link(units: &[temen_ir::LinkUnit]) -> Result<temen_ir::Module, temen_ir::
         data_exports: &base.module.data_exports,
         live: Some(live),
     });
-    let refs: Vec<_> = base.into_iter().chain(units.iter().map(temen_ir::LinkUnitRef::from)).collect();
+    let needs_gc = units
+        .iter()
+        .any(|u| u.module.imports.iter().any(|i| i.name.starts_with("temen_gc_")))
+        && !units
+            .iter()
+            .any(|u| u.exports.iter().any(|(n, _)| n == "temen_gc_alloc"));
+    let gc = needs_gc.then(|| temen_ir::LinkUnitRef::from(temen_runtime::gc_library_unit()));
+    let refs: Vec<_> = base
+        .into_iter()
+        .chain(gc)
+        .chain(units.iter().map(temen_ir::LinkUnitRef::from))
+        .collect();
     temen_ir::link_with_manifest_ref(&refs)
 }
 
@@ -614,45 +625,93 @@ pub fn translate_runtime() -> temen_llvm::Translated {
     clone_translated(CACHE.get_or_init(|| {
         let rt_dir = std::path::Path::new(RUNTIME_DIR);
         let unir_dir = rt_dir.join("unir");
-        let fp = fingerprint_inputs("jaclrt_unir_v1", &[rt_dir, &unir_dir], &[]);
-        load_or_build_unit_cache(&format!("jaclrt_unir_{fp}"), || translate_runtime_with(&[]))
+        let gc_asset = rt_dir.join("../vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
+        let fp = fingerprint_inputs("jaclrt_unir_v2", &[rt_dir, &unir_dir], &[&gc_asset]);
+        load_or_build_unit_cache(&format!("jaclrt_unir_{fp}"), || {
+            translate_runtime_with(&["JACL_LINK_LIBTEMEN_GC"])
+        })
     }))
 }
 
-/// Translate the pure-core JACL runtime (`runtime/jaclrt.c` **without** `-DJACL_UNIR`) as a link
-/// unit (`jacl_impl#250`, `#241`). Used for programs that do not use Unir edges/services/pipelines
-/// so `unir_cabi.temeno` is not pulled into the linked image.
+fn compile_core_unit(defines: &[&str]) -> temen_llvm::Translated {
+    let tag = format!("core_{}_{:?}", std::process::id(), std::thread::current().id());
+    let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let ll = std::env::temp_dir().join(format!("jaclrt_{tag}.ll"));
+    let mut cmd = Command::new("clang");
+    cmd.args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
+        .args(["--target=x86_64-unknown-linux-gnu"]);
+    for d in defines {
+        cmd.arg(format!("-D{d}"));
+    }
+    let status = cmd
+        .arg("-I").arg(RUNTIME_DIR)
+        .arg(format!("{RUNTIME_DIR}/jaclrt.c"))
+        .arg("-o").arg(&ll)
+        .status()
+        .expect("spawn clang (is clang installed?)");
+    assert!(status.success(), "clang failed to compile core jaclrt.c");
+    let t = translate_unit(&ll);
+    let _ = std::fs::remove_file(&ll);
+    t
+}
+
+/// Translate the pure-core JACL runtime (`runtime/jaclrt.c` **without** `-DJACL_UNIR`, linked
+/// against TEMEN's `libtemen_gc`) as a link unit (`jacl_impl#250`, `#241`, `#339`).
 pub fn translate_runtime_core() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
     clone_translated(CACHE.get_or_init(|| {
         let rt_dir = std::path::Path::new(RUNTIME_DIR);
-        let fp = fingerprint_inputs("jaclrt_core_v1", &[rt_dir], &[]);
+        let gc_asset = rt_dir.join("../vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
+        let fp = fingerprint_inputs("jaclrt_core_v2", &[rt_dir], &[&gc_asset]);
         load_or_build_unit_cache(&format!("jaclrt_core_{fp}"), || {
-            let tag = format!("core_{}_{:?}", std::process::id(), std::thread::current().id());
-            let tag: String =
-                tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-            let ll = std::env::temp_dir().join(format!("jaclrt_{tag}.ll"));
-            let status = Command::new("clang")
-                .args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
-                .args(["--target=x86_64-unknown-linux-gnu"])
-                .arg("-I").arg(RUNTIME_DIR)
-                .arg(format!("{RUNTIME_DIR}/jaclrt.c"))
-                .arg("-o").arg(&ll)
-                .status()
-                .expect("spawn clang (is clang installed?)");
-            assert!(status.success(), "clang failed to compile core jaclrt.c");
-            let t = translate_unit(&ll);
-            let _ = std::fs::remove_file(&ll);
-            t
+            compile_core_unit(&["JACL_LINK_LIBTEMEN_GC"])
         })
     }))
+}
+
+/// Translate the single-threaded pure-core JACL runtime (`-DJACL_SINGLE_THREADED`, zero atomics,
+/// zero futexes, zero fibers) for whole-program wasm-tier emission in the browser (`jacl_impl#96`).
+pub fn translate_runtime_single_threaded() -> temen_llvm::Translated {
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| {
+        let rt_dir = std::path::Path::new(RUNTIME_DIR);
+        let gc_src = rt_dir.join("../vendor/temen/crates/temen-llvm/gc/libtemen_gc.c");
+        let fp = fingerprint_inputs("jaclrt_st_v1", &[rt_dir], &[&gc_src]);
+        load_or_build_unit_cache(&format!("jaclrt_st_{fp}"), || {
+            compile_core_unit(&["JACL_SINGLE_THREADED"])
+        })
+    }))
+}
+
+/// True when a compiled JACL program imports concurrent/fiber/sleep runtime operations and
+/// therefore needs the cooperative/multi-worker scheduler rather than the single-threaded
+/// wasm-tier runtime (`jacl_impl#96`).
+pub fn program_uses_concurrency(program: &temen_ir::Module) -> bool {
+    const CONC: &[&str] = &[
+        "jacl_spawn",
+        "jacl_await",
+        "jacl_parallel",
+        "jacl_race",
+        "jacl_sleep",
+        "jacl_gen_new",
+        "jacl_gen_next",
+        "jacl_cancel",
+        "jacl_suspend",
+        "jacl_resume",
+        "jacl_timeout_begin",
+    ];
+    program.imports.iter().any(|imp| CONC.contains(&imp.name.as_str()))
 }
 
 /// The runtime as [`translate_runtime`] translates it, compiled with `defines` besides: the build
 /// of an application that serves unir's heap itself (`JACL_UNIR_APP_HEAP`, `chan_unir.c`, #301),
 /// or a test's, such as one whose scheduler holds its lock longer (`JACL_SCHED_HOLD`, `sched.c`).
 pub fn translate_runtime_with(defines: &[&str]) -> temen_llvm::Translated {
-    translate_unir_c(&format!("{RUNTIME_DIR}/jaclrt.c"), defines)
+    let mut all: Vec<&str> = defines.to_vec();
+    if !all.iter().any(|d| *d == "JACL_LINK_LIBTEMEN_GC" || d.starts_with("JACL_SINGLE_THREADED")) {
+        all.push("JACL_LINK_LIBTEMEN_GC");
+    }
+    translate_unir_c(&format!("{RUNTIME_DIR}/jaclrt.c"), &all)
 }
 
 /// The C at `src` compiled as the runtime is ([`compile_unir_c`]) and translated as a link unit

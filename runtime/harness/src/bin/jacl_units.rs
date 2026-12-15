@@ -54,6 +54,10 @@ fn main() {
         &out.join(if repl { "jaclrt_repl.temeno" } else { "jaclrt.temeno" }),
         &rt_bytes,
     );
+    write(
+        &out.join("libtemen_gc.temeno"),
+        temen_runtime::LIBTEMEN_GC_BYTES,
+    );
     if pic {
         write(&out.join("libjaclrt.temeno"), &rt_bytes);
         write(

@@ -43,7 +43,7 @@ clang -O2 -fno-vectorize -fno-slp-vectorize -S -emit-llvm --target=x86_64-unknow
 #    on PATH. It passes the program's modules alone, on the POSIX edge (theSherwood/temen#3182), so
 #    the temen-link here adds the units and the capability edge to the program's own link, as unir's
 #    e2e does (`e2e/temen/src/nim.rs`).
-UNITS="$OUT/jaclrt.temeno $OUT/app.temeno $OUT/unir_cabi.temeno $OUT/app_c.temeno"
+UNITS="$OUT/libtemen_gc.temeno $OUT/jaclrt.temeno $OUT/app.temeno $OUT/unir_cabi.temeno $OUT/app_c.temeno"
 mkdir -p "$OUT/bin"
 cat > "$OUT/bin/temen-link" <<EOF
 #!/bin/sh

@@ -873,14 +873,22 @@ JaclVal jacl_box_cas(JaclVal b, JaclVal cur, JaclVal nv) {
   if (t != 0x0B && t != 0x0A && t != 0x0C) return JACL_TRUE;
   int64_t *slot = (int64_t *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(b));
   int64_t expected = (int64_t)cur;
+#ifdef JACL_SINGLE_THREADED
+  if (*slot != expected) return JACL_FALSE;
+  *slot = (int64_t)nv;
+  return JACL_TRUE;
+#else
   return jaclrt_bool(__atomic_compare_exchange_n(slot, &expected, (int64_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+#endif
 }
 JaclVal jacl_is_box_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x0B); }
 /* [sleep S] — S seconds (i32 or f32): one wait to the deadline, on the running task's cancel word
  * (sched.c), so a cancel ends it at once. A suspend holds the task at the job-control point after
  * it, so the sleep keeps its deadline. The wait parks the fiber, not its worker, which answers
  * stop-the-world requests meanwhile. */
+#ifndef JACL_SINGLE_THREADED
 int __vm_wait32(void *p, int expected, long timeout_ns);
+#endif
 /* A word nothing moves, for a wait that only its timeout ends (io.c's poll of stdin). */
 static int32_t jacl_sleep_word;
 
@@ -924,12 +932,16 @@ JaclVal jacl_sleep(JaclVal secs) {
     if (total > jacl_to_budget[lvl]) { total = jacl_to_budget[lvl]; jacl_to_fired[lvl] = 1; }
     jacl_to_budget[lvl] -= total;
   }
+#ifndef JACL_SINGLE_THREADED
   if (total > 0) {
     jacl_ctl_point();                            /* stopped or cancelled before it sleeps */
     int32_t *cancelled = jacl_cancel_word();
     if (!__vm_atomic_load32(cancelled)) (void)__vm_wait32(cancelled, 0, total);
     jacl_ctl_point();                            /* ... or while it slept */
   }
+#else
+  (void)jacl_sleep_word;
+#endif
   return JACL_NIL;
 }
 /* Atoms: a mutable ref like box, tagged JACL_TAG_ATOM (deref/reset accept both). Unlike a

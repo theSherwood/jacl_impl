@@ -61,6 +61,9 @@ pub fn link_unit_from_module(module: Module) -> LinkUnit {
 /// Canonical Stage 4 PIC library name for Temen's shared guest allocator (`temen#3271`).
 pub const LIB_TEMEN_ALLOC: &str = "libtemen_alloc";
 
+/// Canonical Stage 4 PIC library name for Temen's shared non-moving GC (`temen#3427`).
+pub const LIB_TEMEN_GC: &str = "libtemen_gc";
+
 /// Canonical Stage 4 PIC library name for the JACL runtime (`jacl_impl#250`).
 pub const LIB_JACLRT: &str = "libjaclrt";
 
@@ -126,6 +129,13 @@ impl PicLibraryCache {
         self.get_or_compile(engine, LIB_TEMEN_ALLOC, unit)
     }
 
+    /// Compiles Temen's embedded Stage 4 PIC GC (`libtemen_gc`, `temen#3427`) once per engine
+    /// and returns the cached shared [`CompiledLibrary`].
+    pub fn get_or_compile_gc(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
+        let unit = temen_runtime::gc_library_unit();
+        self.get_or_compile(engine, LIB_TEMEN_GC, unit)
+    }
+
     /// Compiles the translated JACL runtime (`libjaclrt`) once per engine into a domain-independent
     /// Stage 4 PIC [`CompiledLibrary`] shared across guest domains (`jacl_impl#250`).
     pub fn get_or_compile_jaclrt(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
@@ -154,8 +164,8 @@ impl PicLibraryCache {
     }
 
     /// Compiles only the user JACL `program`, dynamically links it against the cached Stage 4 PIC
-    /// `libjaclrt_core` (with zero runtime recompilation across calls), and runs `__jacl_entry`
-    /// with standard powerbox I/O and `AddressSpace` grants (`jacl_impl#334`).
+    /// `libtemen_gc` + `libjaclrt_core` (with zero runtime/GC recompilation across calls), and
+    /// runs `__jacl_entry` with standard powerbox I/O and `AddressSpace` grants (`#334`, `#339`).
     pub fn run_jacl_program(
         &mut self,
         engine: PicEngine,
@@ -164,6 +174,7 @@ impl PicLibraryCache {
         stdin: Vec<u8>,
         env: Vec<Vec<u8>>,
     ) -> Result<PicRunOutput, PicError> {
+        let gc_lib = self.get_or_compile_gc(engine)?;
         let jaclrt = self.get_or_compile_jaclrt_core(engine)?;
         // `pic_link` only adds `POWERBOX_STACK_RESERVE` above `entry_sp` when a library uses
         // `data.top`; JACL passes `sp` explicitly into `__jacl_entry`, so ensure the window is
@@ -175,7 +186,6 @@ impl PicLibraryCache {
             None => {
                 program.memory = Some(temen_ir::Memory {
                     size_log2: min_log2,
-                    shadow: None,
                 });
             }
         }
@@ -189,9 +199,9 @@ impl PicLibraryCache {
             PicEngine::Bytecode => compile_library_bytecode(&prog_unit)?,
         };
         let _ = program_name;
-        // Put `jaclrt` first so `prog_lib`'s local offset-0 data segments are rebased above
-        // `jaclrt`'s static image (well clear of the `[0, POWERBOX_NULL_GUARD)` unmapped guard).
-        let linked = link_libraries(&[jaclrt, prog_lib], Some("__jacl_entry"))?;
+        // Put `gc_lib` and `jaclrt` first so `prog_lib`'s local offset-0 data segments are rebased
+        // well clear of the `[0, POWERBOX_NULL_GUARD)` unmapped guard.
+        let linked = link_libraries(&[gc_lib, jaclrt, prog_lib], Some("__jacl_entry"))?;
 
         let pb = temen_runtime::StdPowerbox::new(stdin);
         let args_blob = (!env.is_empty()).then(|| {

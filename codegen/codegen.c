@@ -6716,8 +6716,17 @@ static int node_uses_concurrency(AstNode *node) {
   if (node->type == AST_COMMAND) {
     uint8_t hid = node->data.command.head_id;
     if (hid == HEAD_SPAWN || hid == HEAD_AWAIT || hid == HEAD_PARALLEL ||
-        hid == HEAD_RACE || hid == HEAD_YIELD || hid == HEAD_SLEEP)
+        hid == HEAD_RACE || hid == HEAD_YIELD || hid == HEAD_SLEEP ||
+        hid == HEAD_CANCEL || hid == HEAD_SUSPEND || hid == HEAD_RESUME ||
+        hid == HEAD_DONE_Q || hid == HEAD_PIPE || hid == HEAD_CHANNEL ||
+        hid == HEAD_MUX || hid == HEAD_REPL_EVAL)
       return 1;
+    if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {
+      const char *s = node->data.command.head->data.lit_string.value;
+      uint32_t l = node->data.command.head->data.lit_string.length;
+      if (l == 7 && memcmp(s, "timeout", 7) == 0) return 1;
+    }
+    if (node_uses_concurrency(node->data.command.head)) return 1;
     for (uint32_t i = 0; i < node->data.command.arg_count; i++)
       if (node_uses_concurrency(node->data.command.args[i])) return 1;
     return 0;
@@ -6727,14 +6736,21 @@ static int node_uses_concurrency(AstNode *node) {
       if (node_uses_concurrency(node->data.block.commands[i])) return 1;
     return 0;
   }
+  if (node->type == AST_INTERP_STRING) {
+    for (uint32_t i = 0; i < node->data.interp_string.count; i++)
+      if (node_uses_concurrency(node->data.interp_string.segments[i])) return 1;
+    return 0;
+  }
+  if (node->type == AST_SPREAD)
+    return node_uses_concurrency(node->data.spread.expr);
   if (node->type == AST_RETURN)
     return node->data.return_stmt.value ? node_uses_concurrency(node->data.return_stmt.value) : 0;
   return 0;
 }
 
-/* Whole-program predicate: does any top-level form reach a concurrency/suspension op? The
- * in-guest `interpret` bridge uses this to choose temen_codegen_program's `in_guest` mode — 1
- * (inline, no fiber authority) for straight-line source, 2 (scheduler root fiber) otherwise. */
+/* Whole-program predicate: does any top-level form reach a concurrency/suspension op? Used to
+ * run non-concurrent programs inline in __jacl_entry (zero root fiber / cont.suspend, #96) and
+ * to pick the in-guest `interpret` entry ABI (inline vs scheduler). */
 int temen_program_uses_concurrency(AstNode **nodes, uint32_t count) {
   for (uint32_t i = 0; i < count; i++)
     if (node_uses_concurrency(nodes[i])) return 1;
@@ -7146,11 +7162,15 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
   /* The object names its entry, so an application's linker binds the `__jacl_entry` its own code
    * imports to it, as it binds a C library's functions (#290). */
   irb_export(m, "__jacl_entry", entry);
-  /* Inline (in_guest==1) runs the body directly in the entry; native (0) and guest-scheduler (2)
-   * run it in a separate __jacl_main as the scheduler root fiber. */
+  /* Inline (in_guest==1) runs the body directly in the entry; non-concurrent native programs
+   * (jacl_impl#96) run __jacl_main directly via a normal function call from __jacl_entry (zero
+   * root fiber / cont.suspend — GC roots use the #304 in-window shadow stack, and calling mainf
+   * directly guarantees every early error return passes through jacl_main_finish); concurrent
+   * programs (native or guest-scheduler in_guest==2) run __jacl_main on the scheduler root fiber. */
   int inline_guest = (in_guest == 1);
-  IrFunc *mainf = inline_guest ? entry : irb_func_new(m, i64_2, 2, r1, 1);
-  IrBlock main_block = inline_guest ? entry_block : irb_block(mainf, i64_2, 2);
+  int direct_main = (!in_guest && !temen_program_uses_concurrency(nodes, count));
+  IrFunc *mainf = inline_guest ? entry : irb_func_new(m, direct_main ? i64_1 : i64_2, direct_main ? 1 : 2, r1, 1);
+  IrBlock main_block = inline_guest ? entry_block : irb_block(mainf, direct_main ? i64_1 : i64_2, direct_main ? 1 : 2);
 
   for (uint32_t i = 0; i < count; i++)                /* pass 0: struct declarations */
     if (nodes[i]->type == AST_DEFSTRUCT) sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
@@ -7162,8 +7182,7 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
   register_procs(&cx, m, nodes, count); /* pass 1 */
   if (!cx.failed) compile_procs(&cx);   /* pass 2: proc bodies */
 
-  /* The program body — the non-proc top-level forms, in order; value = last. Runs on the scheduler
-   * root fiber (native, in __jacl_main) or directly in the entry (in_guest). */
+  /* The program body — the non-proc top-level forms, in order; value = last. */
   if (!cx.failed) {
     cx.f = mainf; cx.cur = main_block; cx.sp = 0;
     if (inline_guest) {
@@ -7171,7 +7190,7 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
       emit_void_call(&cx, "jacl_heap_init");
       emit_void_call(&cx, "jacl_intern_init");
       emit_void_call(&cx, "jacl_map_init");
-    } else {
+    } else if (!direct_main) {
       /* Prime the root fiber: one entry-block `suspend(-1)` forces a full round-trip through
        * the scheduler loop before the body runs, so a later `await` in a non-entry block
        * resumes in place instead of replaying the fiber from the top (see worker_loop). */
@@ -7201,20 +7220,28 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
     if (!cx.failed) { IrVal ret[] = {last}; irb_return(cx.f, cx.cur, ret, 1); }
   }
 
-  /* Scheduler entry (native func 0, or guest-scheduler in_guest==2): init the runtime, then run
-   * __jacl_main as the root task on a fiber and return its result. (Guest-inline ran it all inline in
-   * the entry above.) Native uses an arity-1 `(sp)` entry; guest-scheduler an arity-2 `(sp, _)` for
-   * `__vm_jit_invoke2` — the entry body is otherwise identical (cx.sp is param 0 either way). */
+  /* Entry wrapper (native func 0, or guest-scheduler in_guest==2): init the runtime, then either
+   * call __jacl_main directly (non-concurrent native, zero fiber) or run it on the scheduler root
+   * fiber via jacl_sched_run_main (concurrent programs). */
   if (!inline_guest && !cx.failed) {
     cx.f = entry; cx.cur = entry_block; cx.sp = 0;
     emit_void_call(&cx, "jacl_heap_init");
     emit_void_call(&cx, "jacl_intern_init");
     emit_void_call(&cx, "jacl_map_init");
-    IrVal fnref = irb_ref_func(entry, entry_block, mainf);
-    IrVal fnref64 = irb_convert(entry, entry_block, IRB_EXTEND_I32U, fnref); /* funcref i32 -> i64 (JaclVal) */
-    IrVal a[] = {cx.sp, fnref64};
-    IrVal v = emit_rt_call(&cx, "jacl_sched_run_main", a, 2);
-    if (!cx.failed) { IrVal ret[] = {v}; irb_return(cx.f, cx.cur, ret, 1); }
+    if (direct_main) {
+      emit_void_call(&cx, "jacl_main_begin");
+      IrVal ma[] = {cx.sp};
+      IrVal v = irb_call(entry, entry_block, mainf, ma, 1);
+      IrVal fa[] = {cx.sp, v};
+      v = emit_rt_call(&cx, "jacl_main_finish", fa, 2);
+      if (!cx.failed) { IrVal ret[] = {v}; irb_return(cx.f, cx.cur, ret, 1); }
+    } else {
+      IrVal fnref = irb_ref_func(entry, entry_block, mainf);
+      IrVal fnref64 = irb_convert(entry, entry_block, IRB_EXTEND_I32U, fnref); /* funcref i32 -> i64 (JaclVal) */
+      IrVal a[] = {cx.sp, fnref64};
+      IrVal v = emit_rt_call(&cx, "jacl_sched_run_main", a, 2);
+      if (!cx.failed) { IrVal ret[] = {v}; irb_return(cx.f, cx.cur, ret, 1); }
+    }
   }
 
   if (!cx.failed) compile_pending_closures(&cx); /* closure bodies (incl. nested) */

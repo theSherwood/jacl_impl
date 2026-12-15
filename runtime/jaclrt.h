@@ -268,6 +268,8 @@ typedef long (*JaclTaskFn)(long);
 void   jacl_sched_run_batch(JaclTaskFn *fn, long *arg, long *result, long n, int nworkers);
 JaclVal jacl_parallel(JaclVal closures);   /* run each 0-arg closure on the pool → vector of results */
 JaclVal jacl_race(JaclVal closures);       /* run each on the pool → first block's result */
+void    jacl_main_begin(void);             /* inline prologue for non-concurrent programs (#96) */
+JaclVal jacl_main_finish(JaclVal result);  /* inline epilogue: stage finish + uncaught error print */
 JaclVal jacl_sched_run_main(JaclVal fnref);/* run the program body as the root task fiber (program-as-a-job) */
 JaclVal jacl_spawn(JaclVal closure);       /* record a pending task; returns a future */
 JaclVal jacl_await(JaclVal future);        /* flush pending tasks onto the pool; return this one's result */
@@ -325,12 +327,22 @@ JaclVal  jacl_map_empty(void);
  * rebuilds from the winner's map (`for (;;) { seen = jacl_root_peek(&r); next = f(jacl_root_map(seen));
  * if (jacl_root_replace(&r, seen, next)) break; }`). Maps are persistent, so an older root a reader
  * still holds is a whole map. */
+#ifdef JACL_SINGLE_THREADED
+static inline JaclVal jacl_root_peek(JaclVal *root) { return *root; }
+static inline JaclVal jacl_root_map(JaclVal seen) { return jaclrt_is_nil(seen) ? jacl_map_empty() : seen; }
+static inline bool jacl_root_replace(JaclVal *root, JaclVal seen, JaclVal next) {
+  if (*root != seen) return false;
+  *root = next;
+  return true;
+}
+#else
 static inline JaclVal jacl_root_peek(JaclVal *root) { return __atomic_load_n(root, __ATOMIC_ACQUIRE); }
 /* The map a peeked root denotes: nil (never written) is the empty map. */
 static inline JaclVal jacl_root_map(JaclVal seen) { return jaclrt_is_nil(seen) ? jacl_map_empty() : seen; }
 static inline bool jacl_root_replace(JaclVal *root, JaclVal seen, JaclVal next) {
   return __atomic_compare_exchange_n(root, &seen, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
+#endif
 JaclVal  jacl_map_set(JaclVal map, JaclVal key, JaclVal val);   /* persistent: returns a new map */
 JaclVal  jacl_map_get(JaclVal map, JaclVal key);     /* value, or JACL_NIL if absent */
 int      jacl_map_has(JaclVal map, JaclVal key);

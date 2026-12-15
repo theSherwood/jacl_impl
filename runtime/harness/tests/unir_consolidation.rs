@@ -367,7 +367,11 @@ fn pic_libjaclrt_runs_programs_and_shares_code() {
             "{engine:?} p1 exit={:?}",
             o1.exit
         );
-        assert_eq!(cache.compile_count(), 1, "{engine:?}: libjaclrt_core compiled once");
+        assert_eq!(
+            cache.compile_count(),
+            2,
+            "{engine:?}: libtemen_gc + libjaclrt_core compiled once each"
+        );
 
         let o2 = cache
             .run_jacl_program(engine, "p2", m2.clone(), Vec::new(), Vec::new())
@@ -380,8 +384,8 @@ fn pic_libjaclrt_runs_programs_and_shares_code() {
         );
         assert_eq!(
             cache.compile_count(),
-            1,
-            "{engine:?}: second program must reuse cached libjaclrt_core without recompiling it"
+            2,
+            "{engine:?}: second program must reuse cached libtemen_gc + libjaclrt_core without recompiling"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -417,3 +421,90 @@ fn standalone_non_shell_repl_eval_works() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// jacl_impl#96: linking pure JACL programs against the `-DJACL_SINGLE_THREADED` runtime
+/// (built over `TEMEN_GC_SINGLE_THREADED` `libtemen_gc` with zero atomics/futexes/fibers)
+/// makes the entire linked program admit whole-program wasm-tier emission (`mixed_ok == true`)
+/// after `optimize_module` + `outline_cap_calls`, and runs with exact expected output.
+#[test]
+fn single_threaded_runtime_admits_whole_program_wasm_emit() {
+    let dir = std::env::temp_dir().join(format!("jacl_wasm_emit_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let fib_path = dir.join("fib.jacl");
+    std::fs::write(
+        &fib_path,
+        "proc fib {n} {\n\
+           if [<= $n 1] { return $n }\n\
+           + [fib [- $n 1]] [fib [- $n 2]]\n\
+         }\n\
+         print [fib 20]\n",
+    )
+    .expect("write fib.jacl");
+
+    let program = emit_program(&fib_path).expect("emit fib");
+    assert!(
+        !jacl_runtime_harness::program_uses_concurrency(&program),
+        "fib should be detected as non-concurrent"
+    );
+    let rt = jacl_runtime_harness::translate_runtime_single_threaded();
+    let (mut image, _log2) =
+        jacl_runtime_harness::link_image(program, rt, false).expect("link single-threaded fib");
+
+    // Verify execution matches interp == JIT first.
+    let inst = temen_run::instantiate(image.clone()).expect("instantiate fib");
+    let run = inst
+        .run_diff(&temen_run::RunConfig::default())
+        .expect("run fib interp==jit");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "6765\n");
+
+    // Run the exact browser wasm-tier emission pipeline (`optimize_module` + `outline_cap_calls` +
+    // `compile_module_tierup_b2_paged`, matching `temen-browser::coop_emit_for`).
+    let _ = temen_opt::optimize_module(&mut image);
+    let orig_funcs = image.funcs.len();
+    temen_wasm_jit::outline_cap_calls(&mut image);
+    let analysis = temen_wasm_jit::analyze(&image);
+
+    // Every original (non-cap-wrapper) reachable function must be in the wasm-JIT subset:
+    // zero atomics, zero futexes, zero fibers in user code, runtime, or GC.
+    let non_cap_blockers: Vec<usize> = (0..orig_funcs)
+        .filter(|&i| analysis.reachable[i] && !analysis.in_subset[i])
+        .collect();
+    assert!(
+        non_cap_blockers.is_empty(),
+        "single-threaded fib must have zero non-cap wasm-tier blockers; got {non_cap_blockers:?}"
+    );
+
+    // Emit the real WebAssembly binary via `compile_module_tierup_b2_paged` and assert every
+    // reachable original function (including user `fib`, `__jacl_entry`, `jacl_alloc`, GC) is emitted!
+    let table_log2 =
+        10u32.max((image.funcs.len().max(1) as u64).next_power_of_two().trailing_zeros());
+    let host = temen_wasm_jit::BounceHost { spill: false, parks: false, ..Default::default() };
+    let (wasm, emit) = temen_wasm_jit::compile_module_tierup_b2_paged(
+        &image,
+        false,
+        table_log2,
+        12,
+        host,
+    )
+    .expect("compile_module_tierup_b2_paged must emit single-threaded fib");
+
+    let n_emit = emit.iter().filter(|&&e| e).count();
+    let unemitted_orig: Vec<usize> = (0..orig_funcs)
+        .filter(|&i| analysis.reachable[i] && !emit[i])
+        .collect();
+    eprintln!(
+        "wasm-tier emit (fib, -DJACL_SINGLE_THREADED): wasm={} bytes, emit={}/{orig_funcs} original funcs (+{} cap bounce wrappers), _start_emitted={}",
+        wasm.len(),
+        n_emit,
+        image.funcs.len() - orig_funcs,
+        emit[0]
+    );
+    assert!(wasm.len() > 1024, "emitted wasm binary must be non-empty");
+    assert!(emit[0], "_start (calling __jacl_entry and user fib) must be emitted to WebAssembly");
+    assert!(
+        unemitted_orig.is_empty(),
+        "every reachable original function (user + runtime + GC) must be emitted; missed={unemitted_orig:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
