@@ -77,19 +77,21 @@ int run(int n) {
      * under test are the ones ordinary arithmetic produces. xorshift, so the set is fixed
      * across runs — a flaky property test is worse than none. */
     uint64_t st = 0x243F6A8885A308D3ull;
+    JACL_KEEP(keep, 4);
     for (int i = 0; i < 4000; i++) {
       st ^= st << 13; st ^= st >> 7; st ^= st << 17;
       int wa = 2 + (int)(st % 4);
       st ^= st << 13; st ^= st >> 7; st ^= st << 17;
       int wb = 1 + (int)(st % 3);
-      JaclVal a = jaclrt_i32(1), b = jaclrt_i32(1);
+      keep[0] = jaclrt_i32(1); keep[1] = jaclrt_i32(1);
+      keep[2] = JACL_NIL; keep[3] = JACL_NIL;
       for (int k = 0; k < wa; k++) {
         st ^= st << 13; st ^= st >> 7; st ^= st << 17;
-        a = jacl_mul(a, jaclrt_i32((int32_t)(st | 1u)));
+        keep[0] = jacl_mul(keep[0], jaclrt_i32((int32_t)(st | 1u)));
       }
       for (int k = 0; k < wb; k++) {
         st ^= st << 13; st ^= st >> 7; st ^= st << 17;
-        b = jacl_mul(b, jaclrt_i32((int32_t)(st | 1u)));
+        keep[1] = jacl_mul(keep[1], jaclrt_i32((int32_t)(st | 1u)));
       }
       /* Every third divisor is scaled down so its top limb has leading zeros. Without this
        * the divisor is almost always already normalized, and the whole D1/D8 shift is dead
@@ -97,27 +99,28 @@ int run(int n) {
        * this loop keep passing, which is how the first version of it was wrong. */
       if (i % 3 == 0) {
         st ^= st << 13; st ^= st >> 7; st ^= st << 17;
-        b = jacl_div(b, jaclrt_i32((int32_t)(1 + (st % 0xFFFFFu))));
+        keep[1] = jacl_div(keep[1], jaclrt_i32((int32_t)(1 + (st % 0xFFFFFu))));
       }
       st ^= st << 13; st ^= st >> 7; st ^= st << 17;
-      if (st & 1) a = jacl_neg(a);
-      if (st & 2) b = jacl_neg(b);
-      if (jacl_val_equal(b, jaclrt_i32(0))) continue;
-      if (jaclrt_is_error(a) || jaclrt_is_error(b)) { return 201; }
+      if (st & 1) keep[0] = jacl_neg(keep[0]);
+      if (st & 2) keep[1] = jacl_neg(keep[1]);
+      if (jacl_val_equal(keep[1], jaclrt_i32(0))) continue;
+      if (jaclrt_is_error(keep[0]) || jaclrt_is_error(keep[1])) { JACL_KEEP_END(keep); return 201; }
 
-      JaclVal q = jacl_div(a, b);
-      JaclVal r = jacl_mod(a, b);
-      if (jaclrt_is_error(q)) { return 202; }
-      if (jaclrt_is_error(r)) { return 203; }
-      if (!jacl_val_equal(jacl_add(jacl_mul(q, b), r), a)) { return 204; }
-      if (!jaclrt_as_bool(jacl_lt(absv(r), absv(b)))) { return 205; }
+      keep[2] = jacl_div(keep[0], keep[1]);
+      keep[3] = jacl_mod(keep[0], keep[1]);
+      if (jaclrt_is_error(keep[2])) { JACL_KEEP_END(keep); return 202; }
+      if (jaclrt_is_error(keep[3])) { JACL_KEEP_END(keep); return 203; }
+      if (!jacl_val_equal(jacl_add(jacl_mul(keep[2], keep[1]), keep[3]), keep[0])) { JACL_KEEP_END(keep); return 204; }
+      if (!jaclrt_as_bool(jacl_lt(absv(keep[3]), absv(keep[1])))) { JACL_KEEP_END(keep); return 205; }
       /* The remainder takes the dividend's sign (or is zero). */
-      if (!jacl_val_equal(r, jaclrt_i32(0))) {
-        int rneg = jaclrt_as_bool(jacl_lt(r, jaclrt_i32(0)));
-        int aneg = jaclrt_as_bool(jacl_lt(a, jaclrt_i32(0)));
-        if (rneg != aneg) { return 206; }
+      if (!jacl_val_equal(keep[3], jaclrt_i32(0))) {
+        int rneg = jaclrt_as_bool(jacl_lt(keep[3], jaclrt_i32(0)));
+        int aneg = jaclrt_as_bool(jacl_lt(keep[0], jaclrt_i32(0)));
+        if (rneg != aneg) { JACL_KEEP_END(keep); return 206; }
       }
     }
+    JACL_KEEP_END(keep);
   }
 
   if (!ok) return 102;

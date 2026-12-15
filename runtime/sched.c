@@ -71,11 +71,10 @@ JaclVal jacl_root_env(void) {
 }
 
 /* Inline program prologue/epilogue for non-concurrent programs (zero root fiber / cont.suspend,
- * jacl_impl#96). Mirrors jacl_sched_run_main's env seeding, pipeline stage finish, and uncaught
- * error reporting. */
+ * jacl_impl#96). Mirrors jacl_sched_run_main's pipeline stage finish and uncaught error reporting.
+ * Note: do NOT seed jacl_env_cur here — jacl_env() lazily checks jacl_stage() so pipeline stages
+ * receive their spawner's with-env map rather than the root host environment. */
 void jacl_main_begin(void) {
-  extern JaclVal jacl_env_cur;
-  if (jaclrt_is_nil(jacl_env_cur)) jacl_env_cur = jacl_root_env();
 }
 
 JaclVal jacl_main_finish(JaclVal result) {
@@ -107,8 +106,6 @@ void jacl_sched_mark_roots(void) {
 }
 
 JaclVal jacl_sched_run_main(JaclVal fnref) {
-  { extern JaclVal jacl_env_cur;
-    if (jaclrt_is_nil(jacl_env_cur)) jacl_env_cur = jacl_root_env(); }
   long (*entry)(long) = (long (*)(long))(uintptr_t)(uint64_t)fnref;
   JaclVal result = (JaclVal)entry(0);
   { extern JaclVal jacl_stage_finish(JaclVal); result = jacl_stage_finish(result); }

@@ -18,6 +18,61 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef JACL_NATIVE_SHIM
+#include <stdlib.h>
+/* Native off-TEMEN test shim (e.g. codegen/selfhost/macro_staging/rt_roundtrip.c):
+ * runs in CI jobs that do not check out vendor/temen. Provide a simple calloc-backed
+ * allocator and no-op GC/root hooks so codec round-trip tests need zero submodules. */
+#define JACL_MAX_WORKERS        64
+#define JACL_DYN_TASK_OFF       (0ul << 20)
+#define JACL_DYN_GEN_OFF        (4ul << 20)
+#define JACL_DYN_VCPU_OFF       (6ul << 20)
+#define JACL_DYN_UNIR_POOL_OFF  (8ul << 20)
+#define JACL_DYN_UNIR_MAP_OFF   (24ul << 20)
+static int32_t jacl_dyn_enabled;
+static int32_t jacl_gc_in_task[JACL_MAX_WORKERS];
+static uint64_t jacl_dyn_va_for(uint64_t off) { (void)off; return 0; }
+static void *jacl_dyn_map_slot(uint64_t off, uint32_t len) { (void)off; (void)len; return 0; }
+void jacl_root_enter(JaclRootFrame *f) { (void)f; }
+void jacl_root_leave(JaclRootFrame *f) { (void)f; }
+JaclRootFrame *jacl_root_swap(JaclRootFrame *n) { (void)n; return 0; }
+uint32_t jacl_pin_scope_enter(void) { return 0; }
+void jacl_pin_scope_leave(uint32_t s) { (void)s; }
+void jacl_gc_reset_pins(void) {}
+void jacl_gc_mark_root_chain(JaclRootFrame *h) { (void)h; }
+long jacl_gc_zeroized_count(void) { return 0; }
+void jacl_gc_mark_secret(JaclVal v) { (void)v; }
+void jacl_gc_mark(JaclVal v) { (void)v; }
+void jacl_gc_mark_raw(void *p) { (void)p; }
+void jacl_gc_mark_word(long w) { (void)w; }
+void jacl_gc_note_code_slot(uint32_t s) { (void)s; }
+void jacl_gc_worker_register(void) {}
+void jacl_gc_worker_unregister(void) {}
+void jacl_gc_worker_park_if_requested(void) {}
+void jacl_gc_task_begin(void) {}
+void jacl_gc_task_end(void) {}
+void jacl_gc_task_enter(void) {}
+void jacl_gc_task_leave(void) {}
+int  jacl_gc_take_handoff(void) { return 0; }
+void jacl_gc_finish_handoff(void) {}
+void jacl_gc_safepoint(void) {}
+long jacl_gc_violation_count(void) { return 0; }
+long jacl_gc_collect_with_seen(uint8_t *s, uint32_t l) { (void)s; (void)l; return 0; }
+long jacl_gc_collect(void) { return 0; }
+void jacl_heap_init(void) { jacl_prov_reset(); }
+long jacl_heap_lo(void) { return 0; }
+long jacl_heap_hi(void) { return 0; }
+long jacl_live_count(void) { return 0; }
+void *jacl_alloc(uint32_t obj_type, uint32_t payload) {
+  uint32_t cell = ((uint32_t)sizeof(JaclObj) + payload + 15u) & ~15u;
+  JaclObj *o = (JaclObj *)calloc(1, cell);
+  if (!o) abort();
+  o->size = cell;
+  o->obj_type = (uint8_t)obj_type;
+  return o;
+}
+#else /* !JACL_NATIVE_SHIM */
+
 #ifdef JACL_SINGLE_THREADED
 #define TEMEN_GC_SINGLE_THREADED 1
 #endif
@@ -464,3 +519,4 @@ void *jacl_alloc(uint32_t obj_type, uint32_t payload) {
 long jacl_live_count(void) {
   return temen_gc_live_count();
 }
+#endif /* JACL_NATIVE_SHIM */
