@@ -30,7 +30,7 @@ proc main {} {
 
   def items [vec "alpha" "beta" "gamma"]
   def headers [vec "Name" "Role"]
-  def col_widths [vec [Part kind 0 n 12 d 0] [Part kind 2 n 8 d 0]]
+  def col_widths [[Vec Part] [Part kind 0 n 12 d 0] [Part kind 2 n 8 d 0]]
   def tbl_rows [vec [vec "alice" "admin"] [vec "bob" "user"]]
   def lstate [ListState selected 0]
   def tstate [ListState selected 0]
@@ -38,7 +38,7 @@ proc main {} {
   def istate [InputState len 0]
   def hdr_style [Style style 1 fg 0 bg 0]
   def star_cell [Cell c 42 fg 0 bg 0 style 1]
-  def layout [vec [Part kind 0 n 1 d 0] [Part kind 0 n 3 d 0] [Part kind 0 n 4 d 0] [Part kind 0 n 1 d 0] [Part kind 0 n 1 d 0]]
+  def layout [[Vec Part] [Part kind 0 n 1 d 0] [Part kind 0 n 3 d 0] [Part kind 0 n 4 d 0] [Part kind 0 n 1 d 0] [Part kind 0 n 1 d 0]]
 
   mut done $false
   mut need_draw $true
