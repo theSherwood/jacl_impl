@@ -405,6 +405,17 @@ void    jacl_prov_mark_roots(void);                /* GC root walker for provena
 void    jacl_prov_drop_obj(JaclObj *o);            /* drop weak provenance entries for swept cell */
 void    jacl_prov_reset(void);                     /* clear provenance table on heap init */
 JaclVal jacl_exec_capture(JaclVal argv);           /* `!cmd args...` host exec capture */
+void    jacl_repl_call_enter(void);                /* REPL proc/closure entry: depth + fuel (#216, #217) */
+void    jacl_repl_call_leave(void);                /* REPL proc/closure exit: depth-- */
+void    jacl_task_set_budgets(int64_t fuel, int64_t mem, int64_t *prev_fuel, int64_t *prev_mem);
+void    jacl_task_set_repl_unit(int32_t unit, void (*on_cancel)(int32_t));
+int     jacl_task_charge_mem(uint32_t bytes);      /* 0 when per-task mem budget exhausted */
+void    jacl_sched_try_oom_abort(void);            /* aborts non-root job with OOM error instead of trapping */
+void    jacl_gc_reset_pins(void);                  /* reset current worker's GC pin stack on task abort */
+int     jacl_task_is_ending(void);                 /* non-zero when owning job is aborting (JOB_ENDS) */
+JaclVal jacl_repl_eval(JaclVal src);               /* [repl-eval SRC] */
+JaclVal jacl_repl_eval_fuel(JaclVal src, JaclVal fuel);
+JaclVal jacl_repl_eval_budget(JaclVal src, JaclVal fuel, JaclVal mem);
 JaclVal jacl_struct_new(JaclVal typename_, JaclVal nfields);
 JaclVal jacl_struct_init_field(JaclVal s, JaclVal idx, JaclVal name, JaclVal value);
 JaclVal jacl_struct_get(JaclVal s, JaclVal name);

@@ -314,7 +314,9 @@ int64_t jacl_i64_unbox(JaclVal v) {
   if (jaclrt_is_i32(v)) return (int64_t)jaclrt_as_i32(v);
   if (jacl_is_iwide(v)) return jacl_wide_bits(v);
   if (jacl_is_anyfloat(v)) return (int64_t)jacl_num_f64(v);
-  return 0;                      /* not a number: the typer should have refused this */
+  /* Non-number or out-of-range bigint: int64_t has no error channel, so the crossing (typer
+   * or explicit [to i64 ...]) is responsible for refusing values that do not fit in i64 (#147). */
+  return 0;
 }
 JaclVal jacl_i64_box(int64_t x) { return jacl_int_result(x); }
 /* Did `a * b` overflow 64 bits? Add and subtract are checked inline in the emitted code from

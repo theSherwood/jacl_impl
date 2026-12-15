@@ -1,0 +1,52 @@
+# mode: concurrent
+#
+# Per-line REPL isolation (#216, #217):
+# A line that exhausts its fuel budget, overflows REPL call depth, or hits OOM ends ONLY its own
+# task with a clean error while sibling jobs and later lines keep running.
+
+def sibling [spawn { sleep 0.02; + 40 2 }]
+
+# 1. Loop fuel exhaustion (#216).
+def t_loop [spawn { repl-eval "while \$true {}" 2000 }]
+def r_loop [await $t_loop]
+assert [error? $r_loop]
+assert [== [to-string [error-val $r_loop]] "fuel exhausted"]
+
+# 2. Infinite tail-recursion hits fuel budget without overflowing stack (#216).
+def t_tail [spawn { repl-eval "proc inf {} { inf }; inf" 2000 }]
+def r_tail [await $t_tail]
+assert [error? $r_tail]
+assert [== [to-string [error-val $r_tail]] "fuel exhausted"]
+
+# 3. Finite deep tail recursion (> JACL_REPL_MAX_DEPTH = 256) succeeds cleanly.
+def t_ok_tail [spawn { repl-eval "proc down {n} { if [== \$n 0] { 99 } else { down [- \$n 1] } }; down 600" 5000 }]
+assert [== [await $t_ok_tail] 99]
+
+# 4. Non-tail infinite recursion hits REPL call-depth guard instead of trapping (#217).
+def t_depth [spawn { repl-eval "proc boom {n} { + 1 [boom [+ \$n 1]] }; boom 0" }]
+def r_depth [await $t_depth]
+assert [error? $r_depth]
+assert [== [to-string [error-val $r_depth]] "call depth exceeded"]
+
+# 5. Recursive closure also hits REPL call-depth guard (#217).
+def t_cdepth [spawn { repl-eval "def rb [box 0]; reset \$rb [proc {n} { def f [deref \$rb]; + 1 [f [+ \$n 1]] }]; def f0 [deref \$rb]; f0 0" }]
+def r_cdepth [await $t_cdepth]
+assert [error? $r_cdepth]
+assert [== [to-string [error-val $r_cdepth]] "call depth exceeded"]
+
+# 6. Per-line allocation budget hits clean OOM instead of trapping (#217).
+def t_oom [spawn { repl-eval "mut v [vec]; while \$true { set v [vec-push \$v \"0123456789abcdef\"] }" -1 131072 }]
+def r_oom [await $t_oom]
+assert [error? $r_oom]
+assert [== [to-string [error-val $r_oom]] "out of memory"]
+
+# 7. Runaway generator inside a budgeted REPL line also aborts cleanly (#216).
+def t_gen [spawn { repl-eval "proc spin {} { while \$true { yield 1 } }; for [spin] x { \$x }" 1000 }]
+def r_gen [await $t_gen]
+assert [error? $r_gen]
+assert [== [to-string [error-val $r_gen]] "fuel exhausted"]
+
+# 8. Sibling job and subsequent REPL lines remain healthy.
+assert [== [await $sibling] 42]
+assert [== [repl-eval "+ 100 23"] 123]
+print "isolation-ok"

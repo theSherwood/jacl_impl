@@ -217,7 +217,7 @@ static void typer__error(TyperCtx* tc, uint32_t line, uint32_t col,
 }
 
 static void typer__infer_node(TyperCtx* tc, AstNode* node);
-static void typer__check_lit_range(TyperCtx* tc, AstNode* node, JaclType want);
+static bool typer__check_lit_range(TyperCtx* tc, AstNode* node, JaclType want);
 static bool typer__is_int_width(JaclType t);
 static JaclType typer__retype_literal(TyperCtx* tc, AstNode* v, JaclType want);
 static const TyperStruct* typer__find_struct(TyperCtx* tc, const char* name, uint32_t name_len);
@@ -2354,6 +2354,7 @@ static bool typer__handle_set(TyperCtx* tc, AstNode* node) {
   tc->expected_type = target_type;
   typer__infer_node(tc, value);
   tc->expected_type = saved_et;
+  if (value) (void)typer__retype_literal(tc, value, target_type);
 
   /* Type-check value vs. target binding's type. Mirrors compiler.c:
    * 6204-6221 (local mut path) etc. Same rules as def: skip when
@@ -3148,6 +3149,8 @@ static bool typer__handle_proc(TyperCtx* tc, AstNode* node) {
     }
     if (!tail_mono) typer__infer_node(tc, tail_stmt);
     tc->expected_type = saved_et;
+    if (!tail_mono && return_type != TYPE_DYN && tail_stmt)
+      (void)typer__retype_literal(tc, tail_stmt, return_type);
     if (!body->data.block.trailing_semi) {
       AstNode* last = body->data.block.commands[body_count - 1];
       body->inferred_type = last->inferred_type;
@@ -6592,8 +6595,10 @@ for (uint32_t i = 0; i < node->data.command.arg_count; i++) {
       continue;  /* ctor branch monomorphizes this element */
     }
   }
+  JaclType arg_et = tc->expected_type;
   typer__infer_node(tc, arg);
   tc->expected_type = saved_et;
+  if (arg_et != TYPE_DYN && arg) (void)typer__retype_literal(tc, arg, arg_et);
 }
 }
 
@@ -7255,11 +7260,107 @@ static bool typer__is_int_const_expr(AstNode* n) {
   return true;
 }
 
-static void typer__retype_int_const(TyperCtx* tc, AstNode* n, JaclType want) {
+static bool typer__check_lit_range(TyperCtx* tc, AstNode* node, JaclType want);
+
+static bool typer__eval_retype_int_const(TyperCtx* tc, AstNode* n, JaclType want,
+                                         int64_t lo, uint64_t hi,
+                                         int64_t* out_s, uint64_t* out_u) {
   n->inferred_type = want;
-  if (n->type == AST_LIT_INT) { typer__check_lit_range(tc, n, want); return; }
-  for (uint32_t i = 0; i < n->data.command.arg_count; i++)
-    typer__retype_int_const(tc, n->data.command.args[i], want);
+  if (n->type == AST_LIT_INT) {
+    if (!typer__check_lit_range(tc, n, want)) return false;
+    if (lo < 0) {
+      *out_s = n->data.lit_int.value;
+    } else if (n->data.lit_int.big) {
+      uint64_t u = 0;
+      if (!typer__big_lit_u64(n, &u)) return false;
+      *out_u = u;
+    } else {
+      *out_u = (uint64_t)n->data.lit_int.value;
+    }
+    return true;
+  }
+  uint8_t hid = n->data.command.head_id;
+  uint32_t argc = n->data.command.arg_count;
+  int64_t acc_s = 0;
+  uint64_t acc_u = 0;
+  bool ok = true;
+  for (uint32_t i = 0; i < argc; i++) {
+    int64_t cs = 0;
+    uint64_t cu = 0;
+    bool cok = typer__eval_retype_int_const(tc, n->data.command.args[i], want, lo, hi, &cs, &cu);
+    if (!cok) { ok = false; continue; }
+    if (!ok) continue;
+    if (i == 0) {
+      if (argc == 1 && hid == HEAD_MINUS) {
+        if (lo < 0) {
+          int64_t r = 0;
+          if (__builtin_sub_overflow((int64_t)0, cs, &r) || r < lo || r > (int64_t)hi) {
+            ok = false;
+            char err[160];
+            snprintf(err, sizeof(err),
+                     "type error: integer constant expression out of range for %s",
+                     type_name(want));
+            typer__error(tc, n->start.line, n->start.column, err);
+          } else {
+            acc_s = r;
+          }
+        } else {
+          if (cu != 0) {
+            ok = false;
+            char err[160];
+            snprintf(err, sizeof(err),
+                     "type error: integer constant expression out of range for %s",
+                     type_name(want));
+            typer__error(tc, n->start.line, n->start.column, err);
+          } else {
+            acc_u = 0;
+          }
+        }
+      } else {
+        acc_s = cs;
+        acc_u = cu;
+      }
+      continue;
+    }
+    bool ovf = false;
+    if (lo < 0) {
+      int64_t r = 0;
+      if (hid == HEAD_PLUS) ovf = __builtin_add_overflow(acc_s, cs, &r);
+      else if (hid == HEAD_MINUS) ovf = __builtin_sub_overflow(acc_s, cs, &r);
+      else ovf = __builtin_mul_overflow(acc_s, cs, &r);
+      if (!ovf && (r < lo || r > (int64_t)hi)) ovf = true;
+      acc_s = r;
+    } else {
+      uint64_t r = 0;
+      if (hid == HEAD_PLUS) ovf = __builtin_add_overflow(acc_u, cu, &r);
+      else if (hid == HEAD_MINUS) ovf = __builtin_sub_overflow(acc_u, cu, &r);
+      else ovf = __builtin_mul_overflow(acc_u, cu, &r);
+      if (!ovf && r > hi) ovf = true;
+      acc_u = r;
+    }
+    if (ovf) {
+      ok = false;
+      char err[160];
+      snprintf(err, sizeof(err),
+               "type error: integer constant expression out of range for %s",
+               type_name(want));
+      typer__error(tc, n->start.line, n->start.column, err);
+    }
+  }
+  if (ok) {
+    *out_s = acc_s;
+    *out_u = acc_u;
+  }
+  return ok;
+}
+
+static void typer__retype_int_const(TyperCtx* tc, AstNode* n, JaclType want) {
+  int64_t lo = 0;
+  uint64_t hi = 0;
+  if (!typer__int_range(want, &lo, &hi)) return;
+  int64_t s = 0;
+  uint64_t u = 0;
+  (void)typer__eval_retype_int_const(tc, n, want, lo, hi, &s, &u);
 }
 
 static JaclType typer__retype_literal(TyperCtx* tc, AstNode* v, JaclType want) {
@@ -7268,7 +7369,7 @@ static JaclType typer__retype_literal(TyperCtx* tc, AstNode* v, JaclType want) {
   int64_t lo; uint64_t hi;
   bool int_want = typer__int_range(want, &lo, &hi);
   if (v->type == AST_LIT_INT) {
-    if (int_want) typer__check_lit_range(tc, v, want);  /* a width that cannot hold it errors */
+    if (int_want) (void)typer__check_lit_range(tc, v, want);  /* a width that cannot hold it errors */
     v->inferred_type = want;
     return want;
   }
@@ -7306,25 +7407,26 @@ static JaclType typer__retype_literal(TyperCtx* tc, AstNode* v, JaclType want) {
   return have;
 }
 
-static void typer__check_lit_range(TyperCtx* tc, AstNode* node, JaclType want) {
+static bool typer__check_lit_range(TyperCtx* tc, AstNode* node, JaclType want) {
   int64_t lo; uint64_t hi;
-  if (!typer__int_range(want, &lo, &hi)) return;
+  if (!typer__int_range(want, &lo, &hi)) return true;
   char err[160];
   if (node->data.lit_int.big) {
     /* A digit-span literal, so `value` is 0 and means nothing. Only a width whose top is
      * `UINT64_MAX` can hold one, and only up to it. */
     uint64_t u;
-    if (hi == UINT64_MAX && typer__big_lit_u64(node, &u)) return;
+    if (hi == UINT64_MAX && typer__big_lit_u64(node, &u)) return true;
     snprintf(err, sizeof(err), "type error: integer literal %.*s out of range for %s",
              (int)node->data.lit_int.big_len, node->data.lit_int.big, type_name(want));
     typer__error(tc, node->start.line, node->start.column, err);
-    return;
+    return false;
   }
   int64_t v = node->data.lit_int.value;
-  if (v >= lo && (v < 0 || (uint64_t)v <= hi)) return;
+  if (v >= lo && (v < 0 || (uint64_t)v <= hi)) return true;
   snprintf(err, sizeof(err), "type error: integer literal %lld out of range for %s",
            (long long)v, type_name(want));
   typer__error(tc, node->start.line, node->start.column, err);
+  return false;
 }
 
 static void typer__infer_node(TyperCtx* tc, AstNode* node) {
@@ -7371,7 +7473,12 @@ static void typer__infer_node(TyperCtx* tc, AstNode* node) {
       node->inferred_type = TYPE_NIL;
       break;
     case AST_RETURN:
-      if (node->data.return_stmt.value) typer__infer_node(tc, node->data.return_stmt.value);
+      if (node->data.return_stmt.value) {
+        JaclType ret_et = tc->expected_type;
+        typer__infer_node(tc, node->data.return_stmt.value);
+        if (ret_et != TYPE_DYN)
+          (void)typer__retype_literal(tc, node->data.return_stmt.value, ret_et);
+      }
       node->inferred_type = TYPE_NIL;
       break;
     case AST_QUOTE:
@@ -7419,6 +7526,8 @@ static void typer__infer_node(TyperCtx* tc, AstNode* node) {
         tc->expected_type = declared;
         typer__infer_node(tc, node->data.ctx_decl.default_expr);
         tc->expected_type = saved_et;
+        if (declared != TYPE_DYN)
+          (void)typer__retype_literal(tc, node->data.ctx_decl.default_expr, declared);
         node->inferred_type = node->data.ctx_decl.default_expr->inferred_type;
         node->inferred_struct_idx = node->data.ctx_decl.default_expr->inferred_struct_idx;
       } else {

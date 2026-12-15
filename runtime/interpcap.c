@@ -144,18 +144,44 @@ JaclVal jacl_interpret2(JaclVal prelude, JaclVal src) {
  * the shell's compiler is linked into has one (JACL_REPL, codegen/selfhost/repl/); elsewhere it is
  * an error, since a program has no compiler of its own. */
 #ifdef JACL_REPL
-JaclVal jacl_repl_eval_impl(JaclVal src);
+JaclVal jacl_repl_eval_budget_impl(JaclVal src, int64_t fuel, int64_t mem);
 uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_out,
                                uint32_t max_spans, int *is_open);
 uint32_t jacl_repl_env_raw(char *buf, uint32_t cap);
 
-JaclVal jacl_repl_eval(JaclVal src) {
+static int repl_parse_budget(JaclVal v, int64_t *out) {
+  if (jaclrt_is_nil(v)) { *out = -1; return 1; }
+  if (jaclrt_is_i32(v)) { int64_t n = (int64_t)jaclrt_as_i32(v); *out = n <= 0 ? -1 : n; return 1; }
+  if (jacl_is_iwide(v)) { int64_t n = jacl_wide_bits(v); *out = n <= 0 ? -1 : n; return 1; }
+  return 0;
+}
+
+JaclVal jacl_repl_eval_budget(JaclVal src, JaclVal fuel, JaclVal mem) {
   if (jaclrt_is_error(src)) return src;
+  if (jaclrt_is_error(fuel)) return fuel;
+  if (jaclrt_is_error(mem)) return mem;
   if (!jaclrt_is_string(src)) {
     static const char msg[] = "repl-eval: SRC is not a string";
     return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
   }
-  return jacl_repl_eval_impl(src);
+  int64_t f = -1, m = -1;
+  if (!repl_parse_budget(fuel, &f)) {
+    static const char msg[] = "repl-eval: FUEL is not an integer";
+    return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+  }
+  if (!repl_parse_budget(mem, &m)) {
+    static const char msg[] = "repl-eval: MEM is not an integer";
+    return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+  }
+  return jacl_repl_eval_budget_impl(src, f, m);
+}
+
+JaclVal jacl_repl_eval_fuel(JaclVal src, JaclVal fuel) {
+  return jacl_repl_eval_budget(src, fuel, JACL_NIL);
+}
+
+JaclVal jacl_repl_eval(JaclVal src) {
+  return jacl_repl_eval_budget(src, JACL_NIL, JACL_NIL);
 }
 
 /* [repl-analyze SRC]: runs the shell's lexer on SRC (#231), returning
@@ -224,6 +250,14 @@ JaclVal jacl_repl_eval(JaclVal src) {
   (void)src;
   static const char msg[] = "repl-eval: no compiler in this image";
   return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+}
+JaclVal jacl_repl_eval_fuel(JaclVal src, JaclVal fuel) {
+  (void)fuel;
+  return jacl_repl_eval(src);
+}
+JaclVal jacl_repl_eval_budget(JaclVal src, JaclVal fuel, JaclVal mem) {
+  (void)fuel; (void)mem;
+  return jacl_repl_eval(src);
 }
 JaclVal jacl_repl_analyze(JaclVal src) {
   (void)src;

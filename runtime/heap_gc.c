@@ -579,16 +579,28 @@ void jacl_gc_worker_park_if_requested(void) {
 
 long jacl_gc_violation_count(void) { return __vm_atomic_load32(&jacl_gc_violations); }
 
+void jacl_gc_reset_pins(void) {
+  int pw = jacl_gc_self();
+  jacl_pin_depth[pw] = 0;
+  jacl_pin_sp[pw] = 0;
+}
+
 /* The heap is exhausted: a collection reclaimed nothing and no cell fits. Every caller writes
  * into the cell it gets back — often immediately, often deep inside the HAMT or vector code —
- * so returning NULL turned out-of-memory into a write through address 0 (jacl #159). Stop the
- * guest here instead, with this function's name on the backtrace. */
-__attribute__((noinline, noreturn)) static void jacl_heap_exhausted(void) { __builtin_trap(); }
+ * so returning NULL turned out-of-memory into a write through address 0 (jacl #159). For a
+ * spawned task (e.g. a REPL line, #217), abort only that job with `<error: out of memory>` so
+ * the shell and sibling jobs survive and the next GC reclaims its allocations; otherwise stop
+ * the guest here with this function's name on the backtrace. */
+__attribute__((noinline, noreturn)) static void jacl_heap_exhausted(void) {
+  jacl_sched_try_oom_abort();
+  __builtin_trap();
+}
 
 __attribute__((noinline))
 void* jacl_alloc(uint32_t obj_type, uint32_t payload) {
   if (!jacl_heap_base) jacl_heap_init();
   uint32_t cell = round_granule((uint32_t)sizeof(JaclObj) + payload);
+  if (!jacl_task_charge_mem(cell)) jacl_heap_exhausted();
   jacl_gc_safepoint();                                 /* yield if another worker is collecting */
   uint32_t off = jacl_alloc_off(cell);
   for (int tries = 0; !off && tries < 64; tries++) {

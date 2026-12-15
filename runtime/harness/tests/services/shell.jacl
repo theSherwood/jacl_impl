@@ -414,8 +414,12 @@ proc start {t, sv, line, src, n, quiet} {
   def mount [map-get $sv "mount"]
   def vault [map-get $sv "vault"]
   def pane [map-get $sv "pane"]
+  def lfuel [map-get $sv "line-fuel"]
+  def lmem [map-get $sv "line-mem"]
+  def fuel [deref $lfuel]
+  def mem [deref $lmem]
   def t0 [now-ns]
-  def f [with-ctx {out $s; in $in; store $store; mount $mount; vault $vault; pane $pane} { spawn { repl-eval $src } }]
+  def f [with-ctx {out $s; in $in; store $store; mount $mount; vault $vault; pane $pane; line_fuel $lfuel; line_mem $lmem} { spawn { repl-eval $src $fuel $mem } }]
   map "f" $f "s" $s "in" $in "line" $hdr "stopped" $false "quiet" $quiet "t0" $t0
 }
 
@@ -524,11 +528,13 @@ proc main {} {
   ## Optional encrypted secret vault (`sec/vault`, unir#683): -1 when not granted.
   def vsvc [service "sec/vault"]
   def vault [if [error? $vsvc] { -1 } else { $vsvc }]
-  def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p]
+  def line-fuel [atom -1]
+  def line-mem [atom -1]
+  def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p "line-fuel" $line-fuel "line-mem" $line-mem]
   def bin-names [list-bins]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
   assert [not [error? [repl-eval "ctx i32 store -1; ctx i32 mount -1; ctx i32 vault -1; ctx i32 pane -1"]]]
-  ## Ergonomic volatile secret prompt & vault helpers exposed to interactive REPL lines (#325).
+  ## Ergonomic volatile secret prompt, vault, and per-line budget helpers (#325, #216, #217).
   def secret-helpers "
 proc read-secret {label} {
   if [< \$ctx->pane 0] { error \"read-secret: no pane\" } else {
@@ -612,6 +618,14 @@ proc vault-delete {name} {
       if [== \$rep \"Ok\"] { \"ok\" } else { error \$rep }
     }
   }
+}
+proc set-line-fuel {n} {
+  reset \$ctx->line_fuel \$n
+  \$n
+}
+proc set-line-mem {n} {
+  reset \$ctx->line_mem \$n
+  \$n
 }
 "
   assert [not [error? [repl-eval $secret-helpers]]]
