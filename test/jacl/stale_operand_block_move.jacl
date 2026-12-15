@@ -17,7 +17,7 @@
 # (jacl #100). Only a non-FIRST operand position is affected, since operands are
 # compiled left to right.
 
-struct Point {i32 x, i32 y}
+struct Point {mut i32 x, i32 y}
 
 proc add2 {a, b} {+ $a $b}
 proc addv {a, ..rest} {+ $a [first $rest]}
