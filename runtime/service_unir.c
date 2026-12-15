@@ -125,7 +125,7 @@ JaclVal jacl_service_call(JaclVal svc, JaclVal req) {
   if (!s) return chan_err("service-call: not an open service");
   uint8_t buf[JACL_SERVICE_SLOT];
   JaclVal err = JACL_NIL;
-  uint64_t n = jv_encode_into(req, buf, sizeof buf, &err);
+  uint64_t n = jv_encode_into_service(req, buf, sizeof buf, &err);
   if (!n) return err;
   unir_vat *vat = vat_take();
   int64_t r = unir_service_call(vat, s, buf, n);
@@ -201,7 +201,7 @@ JaclVal jacl_service_send(JaclVal svc, JaclVal msg) {
   if (!s) return chan_err("service-send: not an open service");
   uint8_t buf[JACL_SERVICE_SLOT];
   JaclVal err = JACL_NIL;
-  uint64_t n = jv_encode_into(msg, buf, sizeof buf, &err);
+  uint64_t n = jv_encode_into_service(msg, buf, sizeof buf, &err);
   if (!n) return err;
   unir_vat *vat = vat_take();
   int64_t r = unir_service_send(vat, s, buf, n);

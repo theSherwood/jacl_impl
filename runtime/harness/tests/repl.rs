@@ -703,4 +703,54 @@ fn a_runtime_built_without_unir_has_no_tui_builtins() {
     );
 }
 
+const TUI_PASSWORD_JACL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/services/tui_password.jacl"
+);
+
+#[test]
+fn shell_redacts_secret_values_and_tui_password_masks_input() {
+    // jacl_impl#124:
+    // 1. A secret value returned in the shell REPL redacts as `[secret]` in the transcript
+    //    (its bytes are never persisted into the transcript value block).
+    // 2. `tui-password` masks typed characters as `•` and never renders plaintext on screen.
+    let (image, _) = jacl_runtime_harness::child_image(Path::new(TUI_PASSWORD_JACL))
+        .unwrap_or_else(|e| panic!("tui_password.jacl: {e}"));
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        ("def tok [set-secret [concat \"sec\" \"ret99\"]]; $tok\r", "$ ", 1),
+        (
+            "full-screen \"bin.tui_password\" \"\" 10000000000 1073741824; print [concat \"pw-\" \"done\"]\r",
+            "[secret]",
+            1,
+        ),
+        // Type "xyz" into focused password input once PW-BOX mounts; wait for 3 bullets, then Enter.
+        ("xyz", "PW-BOX", 1),
+        ("\r", "\u{2022}\u{2022}\u{2022}", 1),
+        ("quit\r", "pw-done", 1),
+    ];
+    shell_sessions(vec![("tui_password", image)], SCRIPT, |backend, out| {
+        assert!(
+            out.contains("[secret]"),
+            "{backend:?}: missing [secret] in shell output: {out:?}"
+        );
+        assert!(
+            !out.contains("secret99"),
+            "{backend:?}: secret value leaked into shell transcript: {out:?}"
+        );
+        assert!(
+            out.contains("\u{2022}\u{2022}\u{2022}"),
+            "{backend:?}: missing masked bullets from tui-password: {out:?}"
+        );
+        assert!(
+            !out.contains("xyz"),
+            "{backend:?}: tui-password leaked plaintext 'xyz' on screen: {out:?}"
+        );
+        assert!(
+            out.contains("pw-done"),
+            "{backend:?}: missing pw-done: {out:?}"
+        );
+    });
+}
+
+
 

@@ -202,7 +202,11 @@ typedef enum {
   HEAD_TUI_NEW, HEAD_TUI_FREE, HEAD_TUI_EVENT, HEAD_TUI_PENDING,
   HEAD_TUI_BEGIN, HEAD_TUI_SPLIT, HEAD_TUI_PUT, HEAD_TUI_FILL,
   HEAD_TUI_TEXT, HEAD_TUI_LIST, HEAD_TUI_TABLE, HEAD_TUI_INPUT,
-  HEAD_TUI_BUTTON, HEAD_TUI_KEY, HEAD_TUI_PRESENT,
+  HEAD_TUI_PASSWORD, HEAD_TUI_BUTTON, HEAD_TUI_KEY, HEAD_TUI_PRESENT,
+
+  /* Taint and secret flag producers, predicates, and declassifiers (jacl_impl#124) */
+  HEAD_SET_TAINT, HEAD_CLEAR_TAINT, HEAD_TAINTED_Q,
+  HEAD_SET_SECRET, HEAD_CLEAR_SECRET, HEAD_SECRET_Q,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -341,6 +345,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-new", 7) == 0) return HEAD_TUI_NEW;
       if (memcmp(s, "tui-put", 7) == 0) return HEAD_TUI_PUT;
       if (memcmp(s, "tui-key", 7) == 0) return HEAD_TUI_KEY;
+      if (memcmp(s, "secret?", 7) == 0) return HEAD_SECRET_Q;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -366,6 +371,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-fill", 8) == 0) return HEAD_TUI_FILL;
       if (memcmp(s, "tui-text", 8) == 0) return HEAD_TUI_TEXT;
       if (memcmp(s, "tui-list", 8) == 0) return HEAD_TUI_LIST;
+      if (memcmp(s, "tainted?", 8) == 0) return HEAD_TAINTED_Q;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -390,6 +396,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-split", 9) == 0) return HEAD_TUI_SPLIT;
       if (memcmp(s, "tui-table", 9) == 0) return HEAD_TUI_TABLE;
       if (memcmp(s, "tui-input", 9) == 0) return HEAD_TUI_INPUT;
+      if (memcmp(s, "set-taint", 9) == 0) return HEAD_SET_TAINT;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -406,6 +413,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mux-accept", 10) == 0) return HEAD_MUX_ACCEPT;
       if (memcmp(s, "mux-finish", 10) == 0) return HEAD_MUX_FINISH;
       if (memcmp(s, "tui-button", 10) == 0) return HEAD_TUI_BUTTON;
+      if (memcmp(s, "set-secret", 10) == 0) return HEAD_SET_SECRET;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -424,6 +432,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "embed-reply", 11) == 0) return HEAD_EMBED_REPLY;
       if (memcmp(s, "tui-pending", 11) == 0) return HEAD_TUI_PENDING;
       if (memcmp(s, "tui-present", 11) == 0) return HEAD_TUI_PRESENT;
+      if (memcmp(s, "clear-taint", 11) == 0) return HEAD_CLEAR_TAINT;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
@@ -435,6 +444,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "service-send", 12) == 0) return HEAD_SERVICE_SEND;
       if (memcmp(s, "region-close", 12) == 0) return HEAD_REGION_CLOSE;
       if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
+      if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
+      if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;

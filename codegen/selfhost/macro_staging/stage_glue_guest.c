@@ -207,8 +207,10 @@ size_t synrt_build_symtab(unsigned char *out, size_t cap) {
     SYM(jacl_stack_trace); SYM(jacl_trace_push); SYM(jacl_trace_line); SYM(jacl_trace_snapshot); \
     /* comparisons + remaining arithmetic (the operator lowering table) */ \
     SYM(jacl_div); SYM(jacl_mod); SYM(jacl_lt); SYM(jacl_gt); SYM(jacl_le); SYM(jacl_ge); SYM(jacl_ne); \
-    /* errors */ \
+    /* errors + taint/secret flags */ \
     SYM(jacl_error_new); SYM(jacl_error_val); \
+    SYM(jacl_set_taint_v); SYM(jacl_set_taint_v2); SYM(jacl_clear_taint_v); SYM(jacl_clear_taint_v2); SYM(jacl_is_tainted_v); \
+    SYM(jacl_set_secret_v); SYM(jacl_set_secret_v2); SYM(jacl_clear_secret_v); SYM(jacl_clear_secret_v2); SYM(jacl_is_secret_v); \
     /* more predicates + atoms + watchers */ \
     SYM(jacl_is_atom_v); SYM(jacl_is_box_v); SYM(jacl_is_future_v); \
     SYM(jacl_atom_new); SYM(jacl_watch); SYM(jacl_unwatch); \

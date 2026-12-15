@@ -2637,10 +2637,11 @@ fn a_sync_held_elsewhere_carries_its_frames_through_a_home() {
     let core = LinkUnit { module: core.module, exports: core.exports, ..Default::default() };
     serve_twice(HELD_JACL, vec![core], |backend, [first, second]| {
         // `hello`; the writer's outcome (theSherwood/unir#187), in the outcomes ref the home makes
-        // empty for its first, then that row; and the System's two (theSherwood/unir#262).
-        assert_eq!(first, ["doc \"hello\"", "versions 5"], "{backend:?}");
+        // empty for its first, then that row; the move-log entry `doc@moves` the home appends when
+        // creating the ref (theSherwood/unir#559); and the System's two (theSherwood/unir#262).
+        assert_eq!(first, ["doc \"hello\"", "versions 6"], "{backend:?}");
         // ` world` and its outcome's row, and the second session's System, two more.
-        assert_eq!(second, ["doc \"hello world\"", "versions 9"], "{backend:?}");
+        assert_eq!(second, ["doc \"hello world\"", "versions 10"], "{backend:?}");
     });
 }
 
@@ -3258,3 +3259,16 @@ fn map_ops_guard_against_non_map_values() {
     let (_, out) = run_jacl_file(path);
     assert_eq!(String::from_utf8_lossy(&out), want);
 }
+
+#[test]
+fn secret_taint_flags_end_to_end() {
+    // #124: taint/secret producers, scrubbers, predicates, propagation, V3 coercion refusal,
+    // `[secret]` output redaction, and `write-file`/`append-file` refusal.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/secret_taint_flags.jacl");
+    let src = std::fs::read_to_string(path).expect("read secret_taint_flags.jacl");
+    let want: String =
+        src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
+    let (_, out) = run_jacl_file(path);
+    assert_eq!(String::from_utf8_lossy(&out), want);
+}
+

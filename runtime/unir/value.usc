@@ -24,6 +24,7 @@ sum Value: u8 {
   Map(list<Entry>),
   Error(list<Value>),
   Cap(CapRef),
+  Secret(list<Value>),
 }
 
 connection Values { values: Value }

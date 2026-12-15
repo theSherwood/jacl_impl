@@ -147,13 +147,43 @@ typedef struct unir_changes {
   uint64_t stamp;
 } unir_changes;
 
+/* Failure codes written to `*version` when a write returns -1 (`unir_store_vat::fail`, #590). */
+#define UNIR_STORE_FAIL_KIND 5
+#define UNIR_STORE_FAIL_NOT_UTF8 9
+
+/* What kind of document a version holds (`unir_store_kind`, #590). */
+#define UNIR_STORE_KIND_BYTES 0
+#define UNIR_STORE_KIND_TEXT 1
+#define UNIR_STORE_KIND_TYPED 2
+#define UNIR_STORE_KIND_DIRECTORY 3
+#define UNIR_STORE_KIND_COMPOSITION 4
+
 /* Commits `changes` to ref `name` as one version, from version `base` (UNIR_STORE_NONE to make
- * the ref). 0, with `*version` the ref's new head; 1 if the ref was not at `base`, with
+ * a bytes document). 0, with `*version` the ref's new head; 1 if the ref was not at `base`, with
  * `*version` its head (UNIR_STORE_NONE if none); -1 if the store refused it, with `*version`
  * its failure code (`unir_store_vat::fail`), or UNIR_STORE_NONE for an edge policy or an edit
  * kind that is no code. Followers hear of it at once. */
 int32_t unir_store_commit(unir_store *store, const char *name, uint64_t base,
                           const unir_changes *changes, uint64_t *version);
+
+/* As unir_store_commit, for a UTF-8 text document (#590): makes a text document when `base` is
+ * UNIR_STORE_NONE, and requires `base` to be a text document otherwise. Refuses any edit that
+ * would leave invalid UTF-8 with -1 and `*version` = UNIR_STORE_FAIL_NOT_UTF8, or a non-text
+ * base with -1 and `*version` = UNIR_STORE_FAIL_KIND. */
+int32_t unir_store_commit_text(unir_store *store, const char *name, uint64_t base,
+                               const unir_changes *changes, uint64_t *version);
+
+/* Converts document `base` on ref `name` to UTF-8 text (`utf8` == 1) or plain bytes (`utf8` == 0)
+ * as a new version (#590), sharing its pieces and keeping its annotations. Returns as
+ * unir_store_commit does: 0 with `*version` the new head, 1 on conflict, -1 if refused (with
+ * `*version` = UNIR_STORE_FAIL_NOT_UTF8 when converting non-UTF-8 bytes to text, or
+ * UNIR_STORE_NONE if `utf8` is neither 0 nor 1). */
+int32_t unir_store_convert(unir_store *store, const char *name, uint64_t base, uint8_t utf8,
+                           uint64_t stamp, uint64_t *version);
+
+/* The kind of version `version` (UNIR_STORE_KIND_*, #590), or -1 if the store holds no such
+ * version with its body. */
+int32_t unir_store_kind(unir_store *store, uint64_t version);
 
 /* Moves ref `name` from version `expected` (UNIR_STORE_NONE: it must not exist) to version `to`,
  * an earlier version or a later one: undo and redo (§9.5). The move is logged in the ref's move
@@ -180,6 +210,10 @@ int32_t unir_store_find(unir_store *store, const uint8_t id[16], uint64_t *versi
  * versions with one digest hold the same content. 0 with `digest` set; -1 if the store holds no
  * such version with its body. */
 int32_t unir_store_digest(unir_store *store, uint64_t version, uint8_t digest[32]);
+
+/* Version `version`'s parents, in order (#559): how many there are, of which up to `cap` are
+ * copied to `out` (may be NULL when `cap` is 0); -1 if the store holds no such version. */
+int64_t unir_store_parents(unir_store *store, uint64_t version, uint64_t *out, size_t cap);
 
 /* Up to `cap` bytes of text document `version` from offset `at`, read in place: how many; -1
  * if `version` is no text document here, or `at` is past its end. */

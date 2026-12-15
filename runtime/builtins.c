@@ -565,6 +565,43 @@ JaclVal jacl_map_has_v(JaclVal m, JaclVal k) {
 JaclVal jacl_is_error_v(JaclVal v) { return jaclrt_bool(jaclrt_is_error(v)); }
 JaclVal jacl_error_new(JaclVal v) { return jaclrt_set_error(v); }          /* [error V] */
 JaclVal jacl_error_val(JaclVal v) { return v & ~JACL_FLAG_ERROR; }         /* payload, flag cleared */
+/* Taint & secret producers/declassifiers/predicates (jacl_impl#124). The optional 2-arg form
+ * accepts a provenance / declassification-reason value (error-propagated, otherwise reserved
+ * for future audit tracking without changing call sites). */
+JaclVal jacl_set_taint_v(JaclVal v) {
+  return jaclrt_is_error(v) ? v : (v | JACL_FLAG_TAINTED);
+}
+JaclVal jacl_set_taint_v2(JaclVal v, JaclVal p) {
+  if (jaclrt_is_error(v)) return v;
+  if (jaclrt_is_error(p)) return p;
+  return v | JACL_FLAG_TAINTED;
+}
+JaclVal jacl_clear_taint_v(JaclVal v) {
+  return jaclrt_is_error(v) ? v : (v & ~JACL_FLAG_TAINTED);
+}
+JaclVal jacl_clear_taint_v2(JaclVal v, JaclVal p) {
+  if (jaclrt_is_error(v)) return v;
+  if (jaclrt_is_error(p)) return p;
+  return v & ~JACL_FLAG_TAINTED;
+}
+JaclVal jacl_is_tainted_v(JaclVal v) { return jaclrt_bool(jaclrt_is_tainted(v)); }
+JaclVal jacl_set_secret_v(JaclVal v) {
+  return jaclrt_is_error(v) ? v : (v | JACL_FLAG_SECRET);
+}
+JaclVal jacl_set_secret_v2(JaclVal v, JaclVal p) {
+  if (jaclrt_is_error(v)) return v;
+  if (jaclrt_is_error(p)) return p;
+  return v | JACL_FLAG_SECRET;
+}
+JaclVal jacl_clear_secret_v(JaclVal v) {
+  return jaclrt_is_error(v) ? v : (v & ~JACL_FLAG_SECRET);
+}
+JaclVal jacl_clear_secret_v2(JaclVal v, JaclVal p) {
+  if (jaclrt_is_error(v)) return v;
+  if (jaclrt_is_error(p)) return p;
+  return v & ~JACL_FLAG_SECRET;
+}
+JaclVal jacl_is_secret_v(JaclVal v) { return jaclrt_bool(jaclrt_is_secret(v)); }
 /* Build an error carrying the message `prefix` + decimal(n) — for runtime errors the corpus
  * surfaces with a specific message (e.g. "vec-set: negative index -1"). */
 JaclVal jacl_error_msg_i(const char *prefix, int32_t n) {
@@ -659,7 +696,7 @@ JaclVal jacl_struct_get(JaclVal s, JaclVal name) {
   if (jaclrt_is_error(s)) return s;
   if (jaclrt_is_error(name)) return name;
   JaclVal *slot = struct_field_slot(s, name);
-  return slot ? *slot : jaclrt_error();
+  return slot ? (*slot | jaclrt_data_flags(s)) : jaclrt_error();
 }
 JaclVal jacl_struct_put(JaclVal s, JaclVal name, JaclVal v) {   /* in-place field mutation */
   if (jaclrt_is_error(s)) return s;
@@ -689,6 +726,7 @@ JaclVal jacl_deep_copy(JaclVal v) {
   uint32_t t = jaclrt_type_index(v);
   if (t == 0x1A) return jacl_arr_copy(v);
   if (t == 0x12) {
+    uint64_t flags = jaclrt_data_flags(v);
     JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(v));
     JaclVal ns = jacl_struct_new(p[0], p[1]);
     int32_t n = jaclrt_as_i32(p[1]);
@@ -698,7 +736,7 @@ JaclVal jacl_deep_copy(JaclVal v) {
       np[2 + 2 * k] = p[2 + 2 * k];                     /* field name (shared string) */
       np[3 + 2 * k] = fv;
     }
-    return ns;
+    return ns | flags;
   }
   return v;
 }
@@ -715,7 +753,7 @@ JaclVal jacl_box_get(JaclVal b) {
   if (jaclrt_is_error(b)) return b;
   uint32_t t = jaclrt_type_index(b);
   if (t != 0x0B && t != 0x0A && t != 0x0C) return jaclrt_error();  /* box / cell / atom */
-  return jacl_cell_get(jaclrt_from_ptr(JACL_TAG_CELL, jaclrt_as_ptr(b)));
+  return jacl_cell_get(jaclrt_from_ptr(JACL_TAG_CELL, jaclrt_as_ptr(b))) | jaclrt_data_flags(b);
 }
 JaclVal jacl_box_set(JaclVal b, JaclVal v) {
   if (jaclrt_is_error(b)) return b;
@@ -1229,7 +1267,7 @@ JaclVal jacl_vec_slice(JaclVal v, JaclVal start, JaclVal end) {
   if (e > n) e = n;
   JaclVal out = jacl_vec_empty();
   for (int32_t i = s; i < e; i++) out = jacl_vec_push(out, jacl_vec_get(v, (uint32_t)i));
-  return out;
+  return out | jaclrt_data_flags(v);
 }
 /* `[index X i]` — a string yields its i-th byte as a 1-char string; a vector/arr
  * yields element i. `[slice X a b]` — a string yields the substring, a vector the
@@ -1515,7 +1553,7 @@ JaclVal jacl_map_keys_v(JaclVal m) {
   uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
   JaclVal out = jacl_vec_empty();
   for (uint32_t i = 0; i < n; i++) out = jacl_vec_push(out, ks[i]);
-  return out;
+  return out | jaclrt_data_flags(m);
 }
 JaclVal jacl_map_vals_v(JaclVal m) {
   if (jaclrt_is_error(m)) return m;
@@ -1524,13 +1562,13 @@ JaclVal jacl_map_vals_v(JaclVal m) {
   uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
   JaclVal out = jacl_vec_empty();
   for (uint32_t i = 0; i < n; i++) out = jacl_vec_push(out, vs[i]);
-  return out;
+  return out | jaclrt_data_flags(m);
 }
 /* Recursive text form (constructor syntax for collections, matching the old VM's
  * print: `[vec 1 2 3]`, `[map "a" 1]` — strings QUOTED inside collections, raw at
  * top level). Renders into a bounded buffer (truncates past cap; corpus-scale
  * values are small). */
-typedef struct { char *p; uint32_t n, cap; } JaclRepr;
+typedef struct { char *p; uint32_t n, cap; uint64_t flags; } JaclRepr;
 static void repr_put(JaclRepr *rb, const char *s, uint32_t n) {
   for (uint32_t i = 0; i < n && rb->n < rb->cap; i++) rb->p[rb->n++] = s[i];
 }
@@ -1605,7 +1643,12 @@ static void repr_i32(JaclRepr *rb, int32_t x) {
   if (neg) repr_put(rb, "-", 1);
   while (j) { j--; repr_put(rb, &tmp[j], 1); }
 }
-static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
+static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secrets) {
+  rb->flags |= (v & JACL_FLAG_TAINTED);
+  if (redact_secrets && jaclrt_is_secret(v)) {
+    repr_put(rb, "[secret]", 8);
+    return;
+  }
   if (jaclrt_is_string(v)) {
     char sb[1024];
     uint32_t len = jacl_str_len(v);
@@ -1644,7 +1687,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
     uint32_t n = jacl_vec_count(v);
     for (uint32_t i = 0; i < n; i++) {
       repr_put(rb, " ", 1);
-      repr_val(rb, jacl_vec_get(v, i), 1);
+      repr_val(rb, jacl_vec_get(v, i), 1, 1);
     }
     repr_put(rb, "]", 1);
     return;
@@ -1654,14 +1697,14 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
     uint32_t n = jacl_vec_count(v);
     for (uint32_t i = 0; i < n; i++) {
       if (i) repr_put(rb, ", ", 2);
-      repr_val(rb, jacl_vec_get(v, i), 1);
+      repr_val(rb, jacl_vec_get(v, i), 1, 1);
     }
     repr_put(rb, "]", 1);
     return;
   }
   if (t == 0x08) {                                       /* CLOSURE / proc value */
     JaclVal sig = jacl_proc_sig_get(jacl_closure_fn(v));
-    if (jaclrt_is_string(sig)) { repr_val(rb, sig, 0); return; }
+    if (jaclrt_is_string(sig)) { repr_val(rb, sig, 0, redact_secrets); return; }
     repr_put(rb, "<closure>", 9);
     return;
   }
@@ -1670,7 +1713,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
     JaclVal addr = jacl_vec_get(vec, 0);
     JaclVal name = jacl_vec_get(vec, 1);
     repr_put(rb, "Ptr<", 4);
-    repr_val(rb, name, 0);                               /* pointee type name, unquoted */
+    repr_val(rb, name, 0, 1);                             /* pointee type name, unquoted */
     repr_put(rb, ">(0x", 4);
     uint64_t u = (uint64_t)jacl_int_val(addr);
     char tmp[16]; int j = 0;
@@ -1682,13 +1725,14 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
   }
   if (t == 0x07) {                                       /* MAP: [map k0 v0 …] */
     repr_put(rb, "[map", 4);
+    uint64_t mf = jaclrt_data_flags(v);
     JaclVal ks[JACL_EQ_MAP_CAP], vs[JACL_EQ_MAP_CAP];
     uint32_t m = jacl_map_entries(v, ks, vs, JACL_EQ_MAP_CAP);
     for (uint32_t i = 0; i < m; i++) {
       repr_put(rb, " ", 1);
-      repr_val(rb, ks[i], 1);
+      repr_val(rb, ks[i] | mf, 1, 1);
       repr_put(rb, " ", 1);
-      repr_val(rb, vs[i], 1);
+      repr_val(rb, vs[i] | mf, 1, 1);
     }
     repr_put(rb, "]", 1);
     return;
@@ -1698,34 +1742,35 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings) {
     uint32_t n = (uint32_t)jaclrt_as_i32(jacl_len(v));
     for (uint32_t i = 0; i < n; i++) {
       repr_put(rb, " ", 1);
-      repr_val(rb, jacl_arr_get_at(v, jaclrt_i32((int32_t)i)), 1);
+      repr_val(rb, jacl_arr_get_at(v, jaclrt_i32((int32_t)i)), 1, 1);
     }
     repr_put(rb, "]", 1);
     return;
   }
   if (t == 0x12) {                                       /* STRUCT: [Type f0 v0 …] */
+    uint64_t sf = jaclrt_data_flags(v);
     JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(v));
     repr_put(rb, "[", 1);
-    repr_val(rb, p[0], 0);                               /* type name, unquoted */
+    repr_val(rb, p[0], 0, 1);                             /* type name, unquoted */
     int32_t n = jaclrt_as_i32(p[1]);
     for (int32_t k = 0; k < n; k++) {
       repr_put(rb, " ", 1);
-      repr_val(rb, p[2 + 2 * k], 0);                     /* field name, unquoted */
+      repr_val(rb, p[2 + 2 * k], 0, 1);                   /* field name, unquoted */
       repr_put(rb, " ", 1);
-      repr_val(rb, p[3 + 2 * k], 1);
+      repr_val(rb, p[3 + 2 * k] | sf, 1, 1);
     }
     repr_put(rb, "]", 1);
     return;
   }
   if (t == 0x0B) {                                       /* BOX: <box: CONTENTS> */
     repr_put(rb, "<box: ", 6);
-    repr_val(rb, jacl_box_get(v), 1);
+    repr_val(rb, jacl_box_get(v), 1, 1);
     repr_put(rb, ">", 1);
     return;
   }
   if (t == 0x0C) {                                       /* ATOM: <atom: CONTENTS> */
     repr_put(rb, "<atom: ", 7);
-    repr_val(rb, jacl_box_get(v), 1);
+    repr_val(rb, jacl_box_get(v), 1, 1);
     repr_put(rb, ">", 1);
     return;
   }
@@ -1736,9 +1781,9 @@ JaclVal jacl_to_string(JaclVal v) {
   uint32_t t = jaclrt_type_index(v);
   if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x12 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
   char buf[2048];
-  JaclRepr rb = {buf, 0, sizeof buf};
-  repr_val(&rb, v, 1);
-  return jacl_str_new(buf, rb.n);
+  JaclRepr rb = {buf, 0, sizeof buf, jaclrt_data_flags(v)};
+  repr_val(&rb, v, 1, 0);
+  return jacl_str_new(buf, rb.n) | rb.flags;
 }
 
 /* ----- Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304) ----- */

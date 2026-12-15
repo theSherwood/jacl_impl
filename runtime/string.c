@@ -152,7 +152,7 @@ JaclVal jacl_str_index(JaclVal s, JaclVal idx) {
     end = unicode_grapheme_next(p, n, pos);
   }
   JACL_ROOTS_1(s);
-  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start));
+  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start)) | jaclrt_data_flags(s);
   JACL_ROOTS_END();
   return res;
 }
@@ -160,16 +160,17 @@ JaclVal jacl_str_index(JaclVal s, JaclVal idx) {
 JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b) {
   if (jaclrt_is_error(s)) return s;
   if (!jaclrt_is_i32(a) || !jaclrt_is_i32(b)) return jaclrt_error();
+  uint64_t flags = jaclrt_data_flags(s);
   int32_t lo = jaclrt_as_i32(a), hi = jaclrt_as_i32(b);
   if (lo < 0) lo = 0;
-  if (lo >= hi) return jacl_str_new("", 0);
+  if (lo >= hi) return jacl_str_new("", 0) | flags;
   uint32_t n = jacl_str_len(s);
   char buf[8];
   const uint8_t *p = (const uint8_t *)str_bytes_at(s, buf);
   size_t start, end;
   if (str_is_plain_ascii(p, n)) {
     if (hi > (int32_t)n) hi = (int32_t)n;
-    if (lo >= hi) return jacl_str_new("", 0);
+    if (lo >= hi) return jacl_str_new("", 0) | flags;
     start = (size_t)lo;
     end = (size_t)hi;
   } else {
@@ -179,10 +180,10 @@ JaclVal jacl_str_slice(JaclVal s, JaclVal a, JaclVal b) {
     start = pos;
     while (k < hi && pos < n) { pos = unicode_grapheme_next(p, n, pos); k++; }
     end = pos;
-    if (start >= end) return jacl_str_new("", 0);
+    if (start >= end) return jacl_str_new("", 0) | flags;
   }
   JACL_ROOTS_1(s);
-  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start));
+  JaclVal res = jacl_str_new(str_bytes_at(s, buf) + start, (uint32_t)(end - start)) | flags;
   JACL_ROOTS_END();
   return res;
 }
@@ -196,13 +197,14 @@ JaclVal jacl_str_concat(JaclVal a, JaclVal b) {
   jacl_root_enter(&rf.hdr); rf.hdr.count = 2;
   if (!jaclrt_is_string(a)) { a = jacl_to_string(a); rf.slots[0] = (int64_t)a; if (jaclrt_is_error(a)) { jacl_root_leave(&rf.hdr); return a; } }
   if (!jaclrt_is_string(b)) { b = jacl_to_string(b); rf.slots[1] = (int64_t)b; if (jaclrt_is_error(b)) { jacl_root_leave(&rf.hdr); return b; } }
+  uint64_t flags = jaclrt_data_flags(a) | jaclrt_data_flags(b);
   uint32_t la = jacl_str_len(a), lb = jacl_str_len(b), n = la + lb;
   if (n <= 7) {
     char tmp[8];
     jacl_str_bytes(a, tmp, la + 1);
     jacl_str_bytes(b, tmp + la, lb + 1);
     jacl_root_leave(&rf.hdr);
-    return jaclrt_inline_string(tmp, n);
+    return jaclrt_inline_string(tmp, n) | flags;
   }
   JaclObj *o = (JaclObj*)jacl_alloc(JOBJ_STR, (uint32_t)sizeof(JaclStr) + n + 1);
   JaclStr *st = (JaclStr*)jacl_obj_payload(o);
@@ -212,7 +214,7 @@ JaclVal jacl_str_concat(JaclVal a, JaclVal b) {
   jacl_str_bytes(b, d + la, lb + 1);     /* lb bytes + NUL at d[n]  */
   d[n] = '\0';
   jacl_root_leave(&rf.hdr);
-  return jaclrt_from_ptr(JACL_TAG_STRING, o);
+  return jaclrt_from_ptr(JACL_TAG_STRING, o) | flags;
 }
 
 /* Hash of a string's bytes (inline or heap) — shared by interning and map keys. */

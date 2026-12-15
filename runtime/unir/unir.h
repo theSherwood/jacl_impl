@@ -72,6 +72,30 @@ int64_t unir_clock_now(int64_t clock);
  * capability's. */
 int64_t unir_entropy_fill(int64_t entropy, void *buf, uint64_t len);
 
+/* Copies `len` UTF-8 bytes of plain text into the host clipboard via the write-only `clipboard`
+ * capability (endowed as `clipboard`: unir_endowed; #360, decision #360.1). Paste is never a read
+ * call — the host delivers pasted text per-act as `UNIR_EVENT_TEXT` to the focused surface alone.
+ * Returns 0, UNIR_EINVALID, or UNIR_ESUBSTRATE. */
+int64_t unir_clipboard_copy(int64_t clipboard, const uint8_t *text, uint64_t len);
+
+/* Copies up to `cap` UTF-8 bytes of the machine's stable name into `buf` via the read-only
+ * `machine` capability (endowed as `machine`: unir_endowed; #630, decision #630.1). Returns the
+ * full byte length of the name (if greater than `cap`, only `cap` bytes were written),
+ * UNIR_EINVALID, or UNIR_ESUBSTRATE. */
+int64_t unir_machine_name(int64_t machine, uint8_t *buf, uint64_t cap);
+
+/* Host subprocess execution via the allowlisted `exec` capability (endowed as `exec`:
+ * unir_endowed; #376, #700). `argv` is `argv_len` bytes of NUL-separated UTF-8 tokens (`argv[0]`
+ * the program); `stdin` is `stdin_len` input bytes. `unir_exec_start` returns a non-negative job
+ * handle, UNIR_EREFUSED if `argv[0]` is outside the allowlist, UNIR_ENOCAP if not found on the
+ * host, UNIR_ETOO_SMALL on memory cap, UNIR_EINVALID, or UNIR_ESUBSTRATE. */
+int64_t unir_exec_start(int64_t exec, const uint8_t *argv, uint64_t argv_len, const uint8_t *stdin,
+                        uint64_t stdin_len);
+int64_t unir_exec_read_out(int64_t exec, int64_t job, uint8_t *buf, uint64_t cap);
+int64_t unir_exec_read_err(int64_t exec, int64_t job, uint8_t *buf, uint64_t cap);
+int64_t unir_exec_status(int64_t exec, int64_t job);
+int64_t unir_exec_close(int64_t exec, int64_t job);
+
 /* A fresh zeroed region of `len` bytes; returns its capability. */
 int64_t unir_region_create(unir_vat *vat, uint64_t len);
 
@@ -81,6 +105,17 @@ int64_t unir_region_create(unir_vat *vat, uint64_t len);
  * capability. */
 int64_t unir_spawn(unir_vat *vat, int64_t module, const uint8_t *args, uint64_t args_len,
                    const unir_grant *grants, uint32_t grants_n, uint64_t fuel);
+
+/* Like `unir_spawn`, and when `end_post >= 0` attaches that notification post capability (for
+ * example `adm.end` from `unir_ns_admit`) so temen signals it when the child exits or traps
+ * (#704). */
+int64_t unir_spawn_watched(unir_vat *vat, int64_t module, const uint8_t *args, uint64_t args_len,
+                           const unir_grant *grants, uint32_t grants_n, uint64_t fuel,
+                           int64_t end_post);
+
+/* Non-blocking probe of whether `child` has ended (returned, trapped, or been killed): returns
+ * 0 while running, 1 once ended, or a negative UNIR_E* error code (#704). */
+int64_t unir_poll(unir_vat *vat, int64_t child);
 
 /* Waits for a child and returns its status; a negative status reads as an error code. A child
  * that ran out of fuel, trapped or was killed joins as UNIR_ESUBSTRATE. */
@@ -690,6 +725,9 @@ int64_t unir_tui_list(unir_tui *t, uint32_t id, const unir_rect *r, const uint8_
  * What is not UTF-8 is cut. Returns 1 if the text changed, else 0. */
 int64_t unir_tui_input(unir_tui *t, uint32_t id, const unir_rect *r, uint8_t *buf, uint64_t cap,
                        uint64_t *len);
+/* Masked password input (#315): edits `buf[..*len]` in place, rendering every character as `•`. */
+int64_t unir_tui_password(unir_tui *t, uint32_t id, const unir_rect *r, uint8_t *buf, uint64_t cap,
+                          uint64_t *len);
 /* A button, `[label]` in `*r`'s first row, reversed with the focus or while the pointer holds it
  * down. With the focus it takes Enter and Space, and it takes a click on it. Returns 1 if it was
  * pressed, 0 if not, or UNIR_EINVALID if `label` is not UTF-8. */

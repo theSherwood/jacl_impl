@@ -147,6 +147,62 @@ int run(int n) {
   ok &= !jaclrt_is_heap(cc2) && (jacl_str_len(cc2) == 4);
   jacl_str_bytes(cc2, buf, sizeof buf); ok &= seq(buf, "abcd");
 
+  /* jacl #124: taint/secret producers, predicates, propagation, redaction, and sink checks */
+  {
+    JaclVal raw = jacl_str_new("hunter2", 7);
+    JaclVal prov = jacl_str_new("user-input", 10);
+    JaclVal t = jacl_set_taint_v(raw);
+    JaclVal t2 = jacl_set_taint_v2(raw, prov);
+    ok &= jaclrt_as_bool(jacl_is_tainted_v(t));
+    ok &= jaclrt_as_bool(jacl_is_tainted_v(t2));
+    ok &= !jaclrt_as_bool(jacl_is_tainted_v(raw));
+    ok &= !jaclrt_as_bool(jacl_is_tainted_v(jacl_clear_taint_v(t)));
+    ok &= !jaclrt_as_bool(jacl_is_tainted_v(jacl_clear_taint_v2(t2, prov)));
+
+    JaclVal s = jacl_set_secret_v(raw);
+    JaclVal s2 = jacl_set_secret_v2(raw, prov);
+    ok &= jaclrt_as_bool(jacl_is_secret_v(s));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(s2));
+    ok &= !jaclrt_as_bool(jacl_is_secret_v(raw));
+    ok &= !jaclrt_as_bool(jacl_is_secret_v(jacl_clear_secret_v(s)));
+    ok &= !jaclrt_as_bool(jacl_is_secret_v(jacl_clear_secret_v2(s2, prov)));
+
+    /* string operations propagate taint and secret */
+    JaclVal hdr = jacl_str_concat(jacl_str_new("Bearer ", 7), s);
+    ok &= jaclrt_as_bool(jacl_is_secret_v(hdr));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_str_slice(hdr, jaclrt_i32(0), jaclrt_i32(6))));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_str_index(hdr, jaclrt_i32(0))));
+    ok &= jaclrt_as_bool(jacl_is_tainted_v(jacl_str_concat(t, jacl_str_new("!", 1))));
+    JaclVal snum = jacl_to_string(jacl_set_secret_v(jaclrt_i32(1234)));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(snum));
+    jacl_str_bytes(snum, buf, sizeof buf); ok &= seq(buf, "1234");
+
+    /* containers keep per-element flags without sibling contagion, and propagate container flags down */
+    JaclVal req = jacl_map_set(jacl_map_empty(), jacl_str_new("name", 4), jacl_str_new("gh", 2));
+    req = jacl_map_set(req, jacl_str_new("tok", 3), s);
+    ok &= !jaclrt_as_bool(jacl_is_secret_v(req));
+    ok &= !jaclrt_as_bool(jacl_is_secret_v(jacl_map_get(req, jacl_str_new("name", 4))));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_map_get(req, jacl_str_new("tok", 3))));
+
+    JaclVal sv = jacl_set_secret_v(jacl_vec_push(jacl_vec_empty(), jaclrt_i32(9)));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_vec_get(sv, 0)));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_vec_push(sv, jaclrt_i32(10))));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_vec_slice(sv, jaclrt_i32(0), jaclrt_i32(1))));
+    ok &= jaclrt_as_bool(jacl_is_secret_v(jacl_vec_concat(jacl_vec_empty(), sv)));
+
+    /* container to-string redacts secret elements */
+    JaclVal mv = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), jacl_str_new("ok", 2)), s);
+    JaclVal mvs = jacl_to_string(mv);
+    char rbuf[64];
+    jacl_str_bytes(mvs, rbuf, sizeof rbuf);
+    ok &= seq(rbuf, "[vec \"ok\" [secret]]");
+
+    /* write-file / append-file refuse secret content */
+    JaclVal path = jacl_str_new("/tmp/secret_refuse_test", 23);
+    ok &= jaclrt_is_error(jacl_write_file(s, path));
+    ok &= jaclrt_is_error(jacl_append_file(s, path));
+  }
+
   return ok ? 777 : -1;
 }
 
