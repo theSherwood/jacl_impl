@@ -20,11 +20,10 @@
  * scalar the host wire could carry. Concurrent source (spawn/await/parallel/race/yield/sleep) runs
  * its body on the scheduler root fiber (in_guest=2), which the fiber-hosting Jit grant admits.
  *
- * NB: value predicates/constructors come from the **frontend** (`src/jacl.h`: `jacl_is_string`,
- * `JACL_NIL`/`JACL_FLAG_ERROR`) — the runtime's `jaclrt_*` equivalents are `static inline` in
- * `jaclrt.h` (no external symbol), so declaring them `extern` here would trap under `--stub-externs`.
- * The two worlds share the JaclVal encoding (a heap string is tag 5 in both). */
-#include "../../../src/jacl.h" /* JaclVal, JACL_NIL/JACL_FLAG_ERROR, jacl_is_string, lexer/parser/… */
+ * NB: value predicates/constructors come from `runtime/jaclrt.h` (`jaclrt_is_string`,
+ * `JACL_NIL`/`JACL_FLAG_ERROR`) — `static inline` helpers, no external symbols. */
+#include "../../../src/jacl.h" /* lexer/parser/typer/jacl_interpret_hook */
+#include "../../../runtime/jaclrt.h" /* JaclVal, JACL_NIL/JACL_FLAG_ERROR, jaclrt_is_string */
 #include "../../codegen.h"     /* temen_codegen_program */
 #include "../../irbuilder.h"   /* irb_to_encoded, irb_set_memory, irb_module_free */
 #include <stdint.h>
@@ -41,10 +40,6 @@ extern size_t synrt_build_symtab(unsigned char *out, size_t cap);
 extern unsigned long synrt_macro_dstack_base(void);
 extern unsigned char synrt_resolve_window_log2(void);
 
-/* Real (non-inline) jaclrt string accessors (string.c) — safe to call. */
-extern uint32_t jacl_str_len(JaclVal s);
-extern void jacl_str_bytes(JaclVal s, char *out, uint32_t cap);
-
 /* The frontend's macro expander (emit_jacl.c) — NULL on success, else an error message. Declared
  * here (not implicit) because it returns a pointer: an implicit `int` return would truncate it. */
 extern const char *expand_macros_inplace(AstNode **nodes, uint32_t count, arena_t *arena);
@@ -55,7 +50,7 @@ extern const char *expand_macros_inplace(AstNode **nodes, uint32_t count, arena_
  * JaclVal in this window). An error value on any failure — a bad source is a catchable interpret
  * error, exactly like the ungranted-cap path (interpcap.c). */
 static JaclVal jacl_interpret_on_temen_guest(JaclVal src) {
-  if (!jacl_is_string(src)) return INTERP_ERR;
+  if (!jaclrt_is_string(src)) return INTERP_ERR;
   /* The source copy lives in the arena: the tokens and the AST point into it, so it must last
    * through codegen. */
   arena_t arena = {0};

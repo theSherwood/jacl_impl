@@ -92,6 +92,7 @@ typedef enum {
 typedef struct {
   const char *name;
   uint32_t    len;
+  uint32_t    scope_mark; /* #271 item 6: macro hygiene scope mark (0 = unmarked) */
   IrVal       value;   /* SSA value, or (when is_cell) the cell pointer */
   int         is_mut;
   int         is_cell; /* a captured `mut`: backed by a heap cell, shared on capture */
@@ -154,7 +155,7 @@ typedef struct {
   AstNode    *body;
   const char *pnames[CG_MAX_PARAMS]; uint32_t plens[CG_MAX_PARAMS]; int nparams;
   int rest;   /* the last parameter collects the rest: the function takes (sp, self, args) */
-  const char *cnames[CG_MAX_PARAMS]; uint32_t clens[CG_MAX_PARAMS]; int ccell[CG_MAX_PARAMS]; int ncaps;
+  const char *cnames[CG_MAX_PARAMS]; uint32_t clens[CG_MAX_PARAMS]; uint32_t cmarks[CG_MAX_PARAMS]; int ccell[CG_MAX_PARAMS]; int ncaps;
 } Pending;
 
 typedef struct {
@@ -386,10 +387,27 @@ static void scope_exit(Cx *cx) {
   cx->nlocals = cx->marks[--cx->nmarks];
 }
 
-static Binding *env_lookup(Cx *cx, const char *name, uint32_t len) {
+static Binding *env_lookup_exact(Cx *cx, const char *name, uint32_t len, uint32_t scope_mark) {
   for (int i = cx->nlocals - 1; i >= 0; i--)
-    if (name_eq(&cx->locals[i], name, len)) return &cx->locals[i];
+    if (name_eq(&cx->locals[i], name, len) && cx->locals[i].scope_mark == scope_mark)
+      return &cx->locals[i];
   return NULL;
+}
+
+static Binding *env_lookup_marked(Cx *cx, const char *name, uint32_t len, uint32_t scope_mark) {
+  Binding *exact = env_lookup_exact(cx, name, len, scope_mark);
+  if (exact) return exact;
+  /* Fallback: a macro-introduced reference (scope_mark != 0) may resolve to an unmarked outer
+   * binding (scope_mark == 0), while an unmarked caller reference (scope_mark == 0) must never
+   * capture a macro-introduced binding (scope_mark != 0). Matches typer__scope_resolve. */
+  if (scope_mark != 0) {
+    return env_lookup_exact(cx, name, len, 0);
+  }
+  return NULL;
+}
+
+static Binding *env_lookup(Cx *cx, const char *name, uint32_t len) {
+  return env_lookup_marked(cx, name, len, 0);
 }
 
 static void locals_push(Cx *cx, Binding b) {
@@ -544,19 +562,25 @@ static IrVal lit_int_node(Cx *cx, AstNode *n) {
   return n->data.lit_int.big ? lit_big_val(cx, n) : lit_int_val(cx, n->data.lit_int.value);
 }
 
-static void env_define(Cx *cx, const char *name, uint32_t len, IrVal value, int is_mut, int is_cell) {
+static void env_define_marked(Cx *cx, const char *name, uint32_t len, uint32_t scope_mark,
+                              IrVal value, int is_mut, int is_cell) {
   int mark = cx->nmarks ? cx->marks[cx->nmarks - 1] : 0;
   /* Re-binding is allowed for the throwaway `_`, and at the outermost module scope where a
    * top-level `def` is reassignment (the old VM permits `def y 10` then `def y 42`). Inside
-   * any nested block/proc scope, same-scope shadowing of an immutable binding is an error. */
+   * any nested block/proc scope, same-scope shadowing of an immutable binding with the same
+   * hygiene scope_mark is an error. */
   int module_scope = cx->at_top_level && cx->nmarks <= 1;
   if (!module_scope && !(len == 1 && name[0] == '_'))
   for (int i = mark; i < cx->nlocals; i++)
-    if (name_eq(&cx->locals[i], name, len) && !cx->locals[i].is_mut) {
+    if (name_eq(&cx->locals[i], name, len) && cx->locals[i].scope_mark == scope_mark && !cx->locals[i].is_mut) {
       cx_failf(cx, "codegen: variable '%.*s' already defined in this scope", name, len);
       return;
     }
-  locals_push(cx, (Binding){name, len, value, is_mut, is_cell, NULL, 0, -1, REP_TAGGED});
+  locals_push(cx, (Binding){name, len, scope_mark, value, is_mut, is_cell, NULL, 0, -1, REP_TAGGED});
+}
+
+static void env_define(Cx *cx, const char *name, uint32_t len, IrVal value, int is_mut, int is_cell) {
+  env_define_marked(cx, name, len, 0, value, is_mut, is_cell);
 }
 
 /* ---- operand pins ----
@@ -569,7 +593,7 @@ static void env_define(Cx *cx, const char *name, uint32_t len, IrVal value, int 
  * current SSA id. Pins are LIFO and live only within one expression. */
 static int pin_push(Cx *cx, IrVal v) {
   int slot = cx->nlocals;
-  locals_push(cx, (Binding){"", 0, v, /*is_mut=*/0, /*is_cell=*/0, NULL, 0, -1, REP_TAGGED});
+  locals_push(cx, (Binding){"", 0, 0, v, /*is_mut=*/0, /*is_cell=*/0, NULL, 0, -1, REP_TAGGED});
   return slot;
 }
 static IrVal pin_get(Cx *cx, int slot) { return cx->locals[slot].value; }
@@ -1118,7 +1142,7 @@ static IrVal compile_i32(Cx *cx, AstNode *node, int ovf_slot) {
   /* A raw i32 binding is read straight out of its slot. Only REP_I32 takes this path — a
    * tagged binding keeps the fallback below, so nothing changes for it. */
   if (node->type == AST_VAR_REF) {
-    Binding *bd = env_lookup(cx, node->data.var_ref.name, node->data.var_ref.length);
+    Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd && bd->rep == REP_I32 && !bd->is_cell) return env_raw_i32(cx, bd);
   }
   if (i32_arith(node)) {
@@ -1285,7 +1309,7 @@ static IrVal compile_raw_i64(Cx *cx, AstNode *node, int ovf_slot) {
     return irb_const_i64(cx->f, cx->cur, (int64_t)node->data.lit_int.value);
   }
   if (node->type == AST_VAR_REF) {
-    Binding *bd = env_lookup(cx, node->data.var_ref.name, node->data.var_ref.length);
+    Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd) return env_raw_i64(cx, bd);
   }
   if (i64_arith(node)) {
@@ -1524,7 +1548,7 @@ static IrVal compile_uint(Cx *cx, AstNode *node, int bits, int ovf_slot) {
                       : irb_const_i64(cx->f, cx->cur, v);
   }
   if (node->type == AST_VAR_REF) {
-    Binding *bd = env_lookup(cx, node->data.var_ref.name, node->data.var_ref.length);
+    Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
     if (bd && bd->rep == (bits == 32 ? REP_U32 : REP_U64) && !bd->is_cell)
       return env_raw_uint(cx, bd, bits);
   }
@@ -2257,25 +2281,34 @@ static void collect_bound(AstNode *node, const char **ns, uint32_t *ls, int *n) 
 /* Free variables: var-refs in the body not bound locally but present in the enclosing
  * env (cx) — these become the closure's captured upvalues. Descends into nested
  * closures so a transitively-needed outer var is captured here too. */
+static void set_add_marked(const char **arr, uint32_t *lens, uint32_t *marks, int *n,
+                           const char *s, uint32_t l, uint32_t m) {
+  for (int i = 0; i < *n; i++)
+    if (lens[i] == l && marks[i] == m && memcmp(arr[i], s, l) == 0) return;
+  if (*n < CG_CAP_MAX) { arr[*n] = s; lens[*n] = l; marks[*n] = m; (*n)++; }
+}
+
 static void collect_caps(Cx *cx, AstNode *node, const char **bound, uint32_t *blen, int nb,
-                         const char **caps, uint32_t *clen, int *nc) {
+                         const char **caps, uint32_t *clen, uint32_t *cmarks, int *nc) {
   if (node->type == AST_VAR_REF) {
     const char *nm = node->data.var_ref.name; uint32_t nl = node->data.var_ref.length;
-    if (!set_has(bound, blen, nb, nm, nl) && env_lookup(cx, nm, nl)) set_add(caps, clen, nc, nm, nl);
+    Binding *b = env_lookup_marked(cx, nm, nl, node->scope_mark);
+    if (!set_has(bound, blen, nb, nm, nl) && b) set_add_marked(caps, clen, cmarks, nc, nm, nl, b->scope_mark);
   } else if (node->type == AST_RETURN) {
-    if (node->data.return_stmt.value) collect_caps(cx, node->data.return_stmt.value, bound, blen, nb, caps, clen, nc);
+    if (node->data.return_stmt.value) collect_caps(cx, node->data.return_stmt.value, bound, blen, nb, caps, clen, cmarks, nc);
   } else if (node->type == AST_BLOCK) {
-    for (uint32_t i = 0; i < node->data.block.count; i++) collect_caps(cx, node->data.block.commands[i], bound, blen, nb, caps, clen, nc);
+    for (uint32_t i = 0; i < node->data.block.count; i++) collect_caps(cx, node->data.block.commands[i], bound, blen, nb, caps, clen, cmarks, nc);
   } else if (node->type == AST_COMMAND) {
     /* a `set NAME …` target is a reference (by name), so it captures too */
     if (node->data.command.head_id == HEAD_SET && node->data.command.arg_count >= 1 &&
         node->data.command.args[0]->type == AST_LIT_STRING) {
       const char *nm = node->data.command.args[0]->data.lit_string.value;
       uint32_t nl = node->data.command.args[0]->data.lit_string.length;
-      if (!set_has(bound, blen, nb, nm, nl) && env_lookup(cx, nm, nl)) set_add(caps, clen, nc, nm, nl);
+      Binding *b = env_lookup_marked(cx, nm, nl, node->data.command.args[0]->scope_mark);
+      if (!set_has(bound, blen, nb, nm, nl) && b) set_add_marked(caps, clen, cmarks, nc, nm, nl, b->scope_mark);
     }
-    if (node->data.command.head) collect_caps(cx, node->data.command.head, bound, blen, nb, caps, clen, nc);
-    for (uint32_t i = 0; i < node->data.command.arg_count; i++) collect_caps(cx, node->data.command.args[i], bound, blen, nb, caps, clen, nc);
+    if (node->data.command.head) collect_caps(cx, node->data.command.head, bound, blen, nb, caps, clen, cmarks, nc);
+    for (uint32_t i = 0; i < node->data.command.arg_count; i++) collect_caps(cx, node->data.command.args[i], bound, blen, nb, caps, clen, cmarks, nc);
   }
 }
 
@@ -2485,7 +2518,7 @@ static int is_captured_name(Cx *cx, const char *s, uint32_t l) {
 
 static void pending_add(Cx *cx, IrFunc *func, AstNode *body,
                         const char **pn, uint32_t *pl, int np, int rest,
-                        const char **cn, uint32_t *cl, const int *cc, int nc) {
+                        const char **cn, uint32_t *cl, const uint32_t *cm, const int *cc, int nc) {
   if (cx->npending == cx->cap_pending) {
     cx->cap_pending = cx->cap_pending ? cx->cap_pending * 2 : 8;
     cx->pending = realloc(cx->pending, (size_t)cx->cap_pending * sizeof(Pending));
@@ -2494,7 +2527,7 @@ static void pending_add(Cx *cx, IrFunc *func, AstNode *body,
   Pending *p = &cx->pending[cx->npending++];
   p->func = func; p->body = body; p->nparams = np; p->rest = rest; p->ncaps = nc;
   for (int i = 0; i < np; i++) { p->pnames[i] = pn[i]; p->plens[i] = pl[i]; }
-  for (int i = 0; i < nc; i++) { p->cnames[i] = cn[i]; p->clens[i] = cl[i]; p->ccell[i] = cc[i]; }
+  for (int i = 0; i < nc; i++) { p->cnames[i] = cn[i]; p->clens[i] = cl[i]; p->cmarks[i] = cm[i]; p->ccell[i] = cc[i]; }
 }
 
 /* Compile a closure literal: build the closure object (ref.func + captured values) at
@@ -2508,8 +2541,8 @@ static IrVal compile_closure(Cx *cx, AstNode *pnode, int in_block, AstNode *body
   const char *bound[CG_CAP_MAX]; uint32_t blen[CG_CAP_MAX]; int nb = 0;
   for (int k = 0; k < np; k++) set_add(bound, blen, &nb, pn[k], pl[k]);
   collect_bound(body, bound, blen, &nb);
-  const char *cn[CG_CAP_MAX]; uint32_t cl[CG_CAP_MAX]; int nc = 0;
-  collect_caps(cx, body, bound, blen, nb, cn, cl, &nc);
+  const char *cn[CG_CAP_MAX]; uint32_t cl[CG_CAP_MAX]; uint32_t cm[CG_CAP_MAX]; int nc = 0;
+  collect_caps(cx, body, bound, blen, nb, cn, cl, cm, &nc);
 
   /* closure function: (i64 sp, i64 self, params…) -> i64, or (sp, self, args) when the last
    * parameter collects the rest, every argument in one vector */
@@ -2530,7 +2563,7 @@ static IrVal compile_closure(Cx *cx, AstNode *pnode, int in_block, AstNode *body
   IrVal clos = emit_rt_call(cx, "jacl_closure_new_shape", new_args, 4);
   int ccell[CG_CAP_MAX];
   for (int i = 0; i < nc; i++) {
-    Binding *b = env_lookup(cx, cn[i], cl[i]);
+    Binding *b = env_lookup_marked(cx, cn[i], cl[i], cm[i]);
     if (!b) { cx_failf(cx, "codegen: cannot capture undefined '%.*s'", cn[i], cl[i]); return 0; }
     if (b->is_mut && !b->is_cell) { cx_fail(cx, "internal: captured mutable not boxed"); return 0; }
     ccell[i] = b->is_cell;
@@ -2548,7 +2581,7 @@ static IrVal compile_closure(Cx *cx, AstNode *pnode, int in_block, AstNode *body
     IrVal ra[] = {cx->sp, fnref64, sigv};
     (void)emit_rt_call(cx, "jacl_proc_sig_register", ra, 3);
   }
-  pending_add(cx, fn, body, pn, pl, np, rest, cn, cl, ccell, nc);
+  pending_add(cx, fn, body, pn, pl, np, rest, cn, cl, cm, ccell, nc);
   return clos;
 }
 
@@ -2701,12 +2734,12 @@ static IrVal compile_while(Cx *cx, AstNode *node) {
 
 /* [for GEN_CALL name { body }] — drive a generator (a fiber): resume it each iteration,
  * bind `name` to the yielded value, stop when it returns (done). */
-static IrVal compile_for_generator(Cx *cx, AstNode *gen_call, const char *name, uint32_t nlen, AstNode *body) {
+static IrVal compile_for_generator(Cx *cx, AstNode *gen_call, const char *name, uint32_t nlen, uint32_t nmark, AstNode *body) {
   scope_enter(cx);
   IrVal gen = compile_expr(cx, gen_call); /* jacl_gen_new(...) — the generator object */
   if (cx->failed) { scope_exit(cx); return 0; }
   env_define(cx, FOR_GEN_SENTINEL, FOR_GEN_SENTINEL_LEN, gen, /*is_mut=*/0, /*is_cell=*/0);
-  env_define(cx, name, nlen, gen, /*is_mut=*/1, /*is_cell=*/0); /* loop var, set each iter */
+  env_define_marked(cx, name, nlen, nmark, gen, /*is_mut=*/1, /*is_cell=*/0); /* loop var, set each iter */
   if (cx->failed) { scope_exit(cx); return 0; }
   if (!frame_guard(cx)) { scope_exit(cx); return 0; }
 
@@ -2725,7 +2758,7 @@ static IrVal compile_for_generator(Cx *cx, AstNode *gen_call, const char *name, 
     Binding *bg = env_lookup(cx, FOR_GEN_SENTINEL, FOR_GEN_SENTINEL_LEN);
     IrVal na[] = {cx->sp, bg->value};
     IrVal v = emit_rt_call(cx, "jacl_gen_next", na, 2);
-    env_lookup(cx, name, nlen)->value = v;
+    env_lookup_marked(cx, name, nlen, nmark)->value = v;
     IrVal da[] = {cx->sp, bg->value};
     IrVal d = emit_rt_call(cx, "jacl_gen_done", da, 2);
     IrVal truth = emit_truthy(cx, d);
@@ -3482,7 +3515,7 @@ static void scan_buf_param_sizes(AstNode *plist, int32_t *sizes, int cap) {
 static int32_t arg_static_buf_size(Cx *cx, AstNode *arg) {
   if (!arg) return -1;
   if (arg->type == AST_VAR_REF) {
-    Binding *b = env_lookup(cx, arg->data.var_ref.name, arg->data.var_ref.length);
+    Binding *b = env_lookup_marked(cx, arg->data.var_ref.name, arg->data.var_ref.length, arg->scope_mark);
     return b ? b->buf_size : -1;
   }
   if (arg->type == AST_COMMAND && arg->data.command.head &&
@@ -3582,8 +3615,8 @@ static IrVal emit_type_default(Cx *cx, AstNode *tnode, int depth) {
  * exits when `i < len` is false OR errors (a non-vector's jacl_len yields error, so
  * iteration over an unsupported collection terminates instead of spinning). */
 static IrVal compile_for_each(Cx *cx, AstNode *coll_node, const char *name, uint32_t nlen,
-                              AstNode *body, AstNode *cb_node,
-                              const char *key_name, uint32_t klen) {
+                              uint32_t nmark, AstNode *body, AstNode *cb_node,
+                              const char *key_name, uint32_t klen, uint32_t kmark) {
   scope_enter(cx);
   /* A generator source (`for [gen] $cb`, `for [gen] k v {body}`) has no jacl_len — drain
    * it into a vector first so the index-based iteration below sees the elements. The
@@ -3614,16 +3647,16 @@ static IrVal compile_for_each(Cx *cx, AstNode *coll_node, const char *name, uint
   env_define(cx, FOR_COLL_SENTINEL, FOR_COLL_SENTINEL_LEN, coll, 0, 0);
   if (cb_node) env_define(cx, "\x01""for-cb", 7, cb, 0, 0);
   /* Two-name form `for COLL k v { body }` binds the key alongside the value. */
-  if (key_name) env_define(cx, key_name, klen, zero, /*is_mut=*/1, /*is_cell=*/0);
+  if (key_name) env_define_marked(cx, key_name, klen, kmark, zero, /*is_mut=*/1, /*is_cell=*/0);
   /* A loop variable captured by a closure in the body (e.g. `for … i { spawn { … $i … } }`)
    * is boxed in a heap cell so the closure sees each iteration's value; each step writes the
    * cell rather than rebinding the SSA slot. */
   if (name && is_captured_name(cx, name, nlen)) {
     IrVal zc[] = {cx->sp, zero};
     IrVal cell = emit_rt_call(cx, "jacl_cell_new", zc, 2);
-    env_define(cx, name, nlen, cell, /*is_mut=*/1, /*is_cell=*/1);
+    env_define_marked(cx, name, nlen, nmark, cell, /*is_mut=*/1, /*is_cell=*/1);
   } else if (name) {
-    env_define(cx, name, nlen, zero, /*is_mut=*/1, /*is_cell=*/0);
+    env_define_marked(cx, name, nlen, nmark, zero, /*is_mut=*/1, /*is_cell=*/0);
   }
   /* `break V` result slot: a hidden mutable local (nil by default) that a `break`
    * inside the body writes; the loop evaluates to it. Threaded like any frame local. */
@@ -3665,9 +3698,9 @@ static IrVal compile_for_each(Cx *cx, AstNode *coll_node, const char *name, uint
     if (name) {
       if (key_name) {   /* two-name: bind the key to the i-th key (map key / vec index) */
         IrVal ka[] = {cx->sp, bc->value, bi->value};
-        env_lookup(cx, key_name, klen)->value = emit_rt_call(cx, "jacl_iter_key_at", ka, 3);
+        env_lookup_marked(cx, key_name, klen, kmark)->value = emit_rt_call(cx, "jacl_iter_key_at", ka, 3);
       }
-      Binding *bn = env_lookup(cx, name, nlen);
+      Binding *bn = env_lookup_marked(cx, name, nlen, nmark);
       if (bn->is_cell) { IrVal a[] = {cx->sp, bn->value, elem}; (void)emit_rt_call(cx, "jacl_cell_set", a, 3); }
       else bn->value = elem;
       (void)compile_expr(cx, body);
@@ -3749,8 +3782,8 @@ static IrVal compile_try(Cx *cx, AstNode *node) {
   /* handler: e = error value (flag intact, so error-val / error? work on it) */
   enter_frame_block(cx, err_h);
   scope_enter(cx);
-  env_define(cx, args[1]->data.lit_string.value, args[1]->data.lit_string.length,
-             (IrVal)w, /*is_mut=*/0, /*is_cell=*/0);
+  env_define_marked(cx, args[1]->data.lit_string.value, args[1]->data.lit_string.length,
+                    args[1]->scope_mark, (IrVal)w, /*is_mut=*/0, /*is_cell=*/0);
   IrVal hv = compile_expr(cx, args[2]);
   scope_exit(cx);
   if (cx->failed) return 0;
@@ -3779,30 +3812,32 @@ static IrVal compile_for(Cx *cx, AstNode *node) {
                           args[0]->data.command.head->data.lit_string.length);
     if (p && p->is_generator)
       return compile_for_generator(cx, args[0], args[1]->data.lit_string.value,
-                                   args[1]->data.lit_string.length, args[2]);
+                                   args[1]->data.lit_string.length, args[1]->scope_mark, args[2]);
   }
   /* `for COLL k v { body }` — two-name iteration (map: key + value; vec/arr: index +
    * element). Both names bind per iteration via the iter-key/iter-val accessors. */
   if (argc == 4 && args[1]->type == AST_LIT_STRING && args[2]->type == AST_LIT_STRING &&
       args[3]->type == AST_BLOCK) {
     return compile_for_each(cx, args[0], args[2]->data.lit_string.value,
-                            args[2]->data.lit_string.length, args[3], NULL,
-                            args[1]->data.lit_string.value, args[1]->data.lit_string.length);
+                            args[2]->data.lit_string.length, args[2]->scope_mark, args[3], NULL,
+                            args[1]->data.lit_string.value, args[1]->data.lit_string.length,
+                            args[1]->scope_mark);
   }
   /* `for COLL name { body }` — element iteration (COLL is any expression). */
   if (argc == 3 && args[1]->type == AST_LIT_STRING && args[2]->type == AST_BLOCK) {
     return compile_for_each(cx, args[0], args[1]->data.lit_string.value,
-                            args[1]->data.lit_string.length, args[2], NULL, NULL, 0);
+                            args[1]->data.lit_string.length, args[1]->scope_mark, args[2], NULL,
+                            NULL, 0, 0);
   }
   /* `for COLL { body }` — implicit `$it` element binding (generator or vec-like). */
   if (argc == 2 && args[1]->type == AST_BLOCK) {
     if (generator_call(cx, args[0]))
-      return compile_for_generator(cx, args[0], "it", 2, args[1]);
-    return compile_for_each(cx, args[0], "it", 2, args[1], NULL, NULL, 0);
+      return compile_for_generator(cx, args[0], "it", 2, args[1]->scope_mark, args[1]);
+    return compile_for_each(cx, args[0], "it", 2, args[1]->scope_mark, args[1], NULL, NULL, 0, 0);
   }
   /* `for COLL $cb` — call a closure per element. */
   if (argc == 2 && args[1]->type != AST_BLOCK && args[1]->type != AST_LIT_STRING) {
-    return compile_for_each(cx, args[0], NULL, 0, NULL, args[1], NULL, 0);
+    return compile_for_each(cx, args[0], NULL, 0, 0, NULL, args[1], NULL, 0, 0);
   }
   cx_fail(cx, "for requires: $collection { body }, $collection [enum] value { body }, or $collection $callback");
   return 0;
@@ -4415,8 +4450,9 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
         IrVal cl = compile_closure(cx, node->data.command.args[1], /*in_block=*/0,
                                    node->data.command.args[argc - 1], ret_ann);
         if (cx->failed) return 0;
-        env_define(cx, node->data.command.args[0]->data.lit_string.value,
-                   node->data.command.args[0]->data.lit_string.length, cl, 0, 0);
+        env_define_marked(cx, node->data.command.args[0]->data.lit_string.value,
+                          node->data.command.args[0]->data.lit_string.length,
+                          node->data.command.args[0]->scope_mark, cl, 0, 0);
         return cl;
       }
       return compile_closure(cx, node->data.command.args[1], /*in_block=*/0,
@@ -4429,8 +4465,9 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
   if (hid == HEAD_DOT && node->data.command.arg_count == 2 &&
       node->data.command.args[1]->type == AST_LIT_INT) {
     if (node->data.command.args[0]->type == AST_VAR_REF) {
-      Binding *bb = env_lookup(cx, node->data.command.args[0]->data.var_ref.name,
-                               node->data.command.args[0]->data.var_ref.length);
+      Binding *bb = env_lookup_marked(cx, node->data.command.args[0]->data.var_ref.name,
+                                      node->data.command.args[0]->data.var_ref.length,
+                                      node->data.command.args[0]->scope_mark);
       int64_t ix = node->data.command.args[1]->data.lit_int.value;
       if (bb && bb->buf_size >= 0 && (ix < 0 || ix >= bb->buf_size)) {
         char msg[128];
@@ -4563,8 +4600,9 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       node->data.command.args[1]->type == AST_LIT_STRING &&
       buf_ann_size(node->data.command.args[0]) >= 0) {
     IrVal bv = emit_buf_new(cx, node->data.command.args[0]);
-    env_define(cx, node->data.command.args[1]->data.lit_string.value,
-               node->data.command.args[1]->data.lit_string.length, bv, 0, 0);
+    env_define_marked(cx, node->data.command.args[1]->data.lit_string.value,
+                      node->data.command.args[1]->data.lit_string.length,
+                      node->data.command.args[1]->scope_mark, bv, 0, 0);
     {
       AstNode *tt = ann_elem_type(node->data.command.args[0]);
       if (tt) bind_annotate(cx, node->data.command.args[1]->data.lit_string.value,
@@ -4631,8 +4669,8 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
           }
           IrVal ra[] = {cx->sp, v, irb_const_i64(cx->f, cx->cur, jaclval_i32(pos)), names};
           IrVal rest = emit_rt_call(cx, "jacl_destructure_rest", ra, 4);
-          env_define(cx, rn->data.lit_string.value, rn->data.lit_string.length,
-                     rest, /*is_mut=*/0, /*is_cell=*/0);
+          env_define_marked(cx, rn->data.lit_string.value, rn->data.lit_string.length,
+                            rn->scope_mark, rest, /*is_mut=*/0, /*is_cell=*/0);
           break;   /* rest is always last */
         }
         IrVal fname = compile_string_literal(cx, toks[k]->data.lit_string.value,
@@ -4640,8 +4678,8 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
         IrVal idx = irb_const_i64(cx->f, cx->cur, jaclval_i32(pos));
         IrVal ga[] = {cx->sp, v, fname, idx};   /* struct/map by name, vec/arr by pos */
         IrVal fv = emit_rt_call(cx, "jacl_field_or_index", ga, 4);
-        env_define(cx, toks[k]->data.lit_string.value, toks[k]->data.lit_string.length,
-                   fv, /*is_mut=*/0, /*is_cell=*/0);
+        env_define_marked(cx, toks[k]->data.lit_string.value, toks[k]->data.lit_string.length,
+                          toks[k]->scope_mark, fv, /*is_mut=*/0, /*is_cell=*/0);
         if (cx->failed) return 0;
       }
       return v;
@@ -4659,7 +4697,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       IrVal idx = irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)k));
       IrVal ga[] = {cx->sp, v, fname, idx};   /* struct/map by name, vec/arr by pos */
       IrVal fv = emit_rt_call(cx, "jacl_field_or_index", ga, 4);
-      env_define(cx, nm, nl, fv, /*is_mut=*/0, /*is_cell=*/0);
+      env_define_marked(cx, nm, nl, d->scope_mark, fv, /*is_mut=*/0, /*is_cell=*/0);
       if (cx->failed) return 0;
     }
     return v;
@@ -4677,7 +4715,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       IrVal idx = irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)k));
       IrVal ga[] = {cx->sp, v, idx};
       IrVal ev = emit_rt_call(cx, "jacl_index_get", ga, 3);
-      env_define(cx, nm, nl, ev, /*is_mut=*/0, /*is_cell=*/0);
+      env_define_marked(cx, nm, nl, d->scope_mark, ev, /*is_mut=*/0, /*is_cell=*/0);
       if (cx->failed) return 0;
     }
     return v;
@@ -4707,7 +4745,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
         IrVal big = irb_const_i64(cx->f, cx->cur, jaclval_i32(0x3fffffff));
         IrVal sa[] = {cx->sp, v, start, big};
         IrVal rest = emit_rt_call(cx, "jacl_vec_slice", sa, 4);
-        env_define(cx, rnm, rnl, rest, 0, 0);
+        env_define_marked(cx, rnm, rnl, rn->scope_mark, rest, 0, 0);
         break;
       }
       if (toks[i]->type != AST_LIT_STRING) { cx_fail(cx, "destructuring name must be a bare word"); return 0; }
@@ -4717,7 +4755,8 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
       IrVal idx = irb_const_i32(cx->f, cx->cur, i);
       IrVal ga[] = {cx->sp, v, idx};
       IrVal elem = irb_call_import(cx->f, cx->cur, "jacl_vec_get", sig, 3, r1, 1, h, ga, 3);
-      env_define(cx, toks[i]->data.lit_string.value, toks[i]->data.lit_string.length, elem, /*is_mut=*/0, /*is_cell=*/0);
+      env_define_marked(cx, toks[i]->data.lit_string.value, toks[i]->data.lit_string.length,
+                        toks[i]->scope_mark, elem, /*is_mut=*/0, /*is_cell=*/0);
     }
     return v;
   }
@@ -4813,8 +4852,9 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
      * enclosing `n` (matching the reference VM, where a suspending proc's locals are
      * deduped state fields). Top-level redeclaration keeps its own path (the global
      * mirror); a same-name def is left to error via env_define. */
+    uint32_t name_mark = bargs[tshift]->scope_mark;
     if (hid == HEAD_MUT && !cx->at_top_level) {
-      Binding *ex = env_lookup(cx, name, len);
+      Binding *ex = env_lookup_exact(cx, name, len, name_mark);
       if (ex && ex->is_mut) {
         /* The slot's representation is whatever its FIRST declaration chose; this
          * re-declaration's annotation (or lack of one) decides only how `val` arrives, so
@@ -4830,7 +4870,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
     if (cx->module_mode && hid == HEAD_MUT && cx->at_top_level && is_global_name(cx, name, len)) {
       IrVal ba[] = {cx->sp, val};
       IrVal box = emit_rt_call(cx, "jacl_box_new", ba, 2);
-      env_define(cx, name, len, box, /*is_mut=*/1, /*is_cell=*/0);
+      env_define_marked(cx, name, len, name_mark, box, /*is_mut=*/1, /*is_cell=*/0);
       IrVal key = compile_string_literal(cx, name, len);
       IrVal ga[] = {cx->sp, key, box};
       (void)emit_rt_call(cx, "jacl_global_set", ga, 3);
@@ -4850,11 +4890,11 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
     if (hid == HEAD_MUT && is_captured_name(cx, name, len)) {
       IrVal a[] = {cx->sp, val};
       IrVal cell = emit_rt_call(cx, "jacl_cell_new", a, 2);
-      env_define(cx, name, len, cell, /*is_mut=*/1, /*is_cell=*/1);
+      env_define_marked(cx, name, len, name_mark, cell, /*is_mut=*/1, /*is_cell=*/1);
     } else {
-      env_define(cx, name, len, val, hid == HEAD_MUT, /*is_cell=*/0);
+      env_define_marked(cx, name, len, name_mark, val, hid == HEAD_MUT, /*is_cell=*/0);
       if ((decl_i64 || decl_i32 || decl_u32 || decl_u64) && !cx->failed) {
-        Binding *nb = env_lookup(cx, name, len);   /* an untagged word, not a JaclVal */
+        Binding *nb = env_lookup_marked(cx, name, len, name_mark);   /* an untagged word, not a JaclVal */
         if (nb) nb->rep = decl_i64 ? REP_I64 : decl_i32 ? REP_I32
                         : decl_u32 ? REP_U32 : REP_U64;
       }
@@ -4955,6 +4995,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
     }
     const char *name; uint32_t len;
     if (!binding_name(cx, node, &name, &len)) return 0;
+    uint32_t set_mark = node->data.command.args[0]->scope_mark;
     /* A raw binding keeps its representation across the assignment (#94 item 2): compile the
      * RHS straight to a raw word rather than boxing it here and unboxing on the next read,
      * so a typed accumulator stays unboxed through a loop and its arithmetic stays native.
@@ -4970,7 +5011,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
      * again afterwards (as this path already did). */
     uint8_t srep = REP_TAGGED;
     {
-      Binding *pre = env_lookup(cx, name, len);
+      Binding *pre = env_lookup_marked(cx, name, len, set_mark);
       if (pre && !pre->is_cell && pre->rep != REP_TAGGED &&
           node->data.command.args[1]->inferred_type == type_for_rep(pre->rep))
         srep = pre->rep;
@@ -4987,7 +5028,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
         break;
     }
     if (cx->failed) return 0;
-    Binding *bd = env_lookup(cx, name, len);
+    Binding *bd = env_lookup_marked(cx, name, len, set_mark);
     if (!bd) {
       /* `set` of a top-level (module-global) binding: write the global map. A global is
        * never raw (`decl_raw` excludes top level), so `val` is tagged here. */
@@ -5323,8 +5364,9 @@ static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint8_t hid, int *han
   /* Calling a named BINDING that holds a closure (`def f [\\ …]; [f x]`): the head
    * word resolves in the environment (no proc matched above) → closure call. */
   if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {
-    Binding *hb = env_lookup(cx, node->data.command.head->data.lit_string.value,
-                             node->data.command.head->data.lit_string.length);
+    Binding *hb = env_lookup_marked(cx, node->data.command.head->data.lit_string.value,
+                                    node->data.command.head->data.lit_string.length,
+                                    node->data.command.head->scope_mark);
     if (hb) {
       IrVal cval = hb->value;
       if (hb->is_cell) { IrVal a[] = {cx->sp, cval}; cval = emit_rt_call(cx, "jacl_cell_get", a, 2); }
@@ -6091,8 +6133,9 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&
         node->data.command.args[0]->type == AST_VAR_REF) {
-      Binding *ab = env_lookup(cx, node->data.command.args[0]->data.var_ref.name,
-                               node->data.command.args[0]->data.var_ref.length);
+      Binding *ab = env_lookup_marked(cx, node->data.command.args[0]->data.var_ref.name,
+                                      node->data.command.args[0]->data.var_ref.length,
+                                      node->data.command.args[0]->scope_mark);
       int ann_dyn = ab && ab->elem_type && ab->elem_type_len == 3 &&
                     memcmp(ab->elem_type, "dyn", 3) == 0;
       if (ab && ab->elem_type && !ann_dyn && cg_is_type_kw(ab->elem_type, ab->elem_type_len)) {
@@ -6120,8 +6163,9 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
      * default) rather than nil, so a later in-bounds read returns 0. */
     if ((HeadId)hid == HEAD_ARR_SET && node->data.command.arg_count == 3 &&
         node->data.command.args[0]->type == AST_VAR_REF) {
-      Binding *ab = env_lookup(cx, node->data.command.args[0]->data.var_ref.name,
-                               node->data.command.args[0]->data.var_ref.length);
+      Binding *ab = env_lookup_marked(cx, node->data.command.args[0]->data.var_ref.name,
+                                      node->data.command.args[0]->data.var_ref.length,
+                                      node->data.command.args[0]->scope_mark);
       if (ab && ab->elem_type && cg_is_int_scalar(ab->elem_type, ab->elem_type_len)) {
         IrVal aiv[3];
         if (!compile_operands(cx, node->data.command.args, 3, aiv)) return 0;
@@ -6134,8 +6178,9 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
      * access is checked at compile time; `buf-unchecked-get` skips the check entirely.) */
     if ((HeadId)hid == HEAD_BUF_GET && node->data.command.arg_count == 2 &&
         node->data.command.args[0]->type == AST_VAR_REF) {
-      Binding *bb = env_lookup(cx, node->data.command.args[0]->data.var_ref.name,
-                               node->data.command.args[0]->data.var_ref.length);
+      Binding *bb = env_lookup_marked(cx, node->data.command.args[0]->data.var_ref.name,
+                                      node->data.command.args[0]->data.var_ref.length,
+                                      node->data.command.args[0]->scope_mark);
       if (bb && bb->buf_size >= 0 && bb->elem_type) {
         char ts[96];
         int tn = snprintf(ts, sizeof ts, " out of bounds for [Buf %d %.*s]",
@@ -6251,7 +6296,7 @@ static IrVal compile_expr_node(Cx *cx, AstNode *node) {
     }
 
     case AST_VAR_REF: {
-      Binding *bd = env_lookup(cx, node->data.var_ref.name, node->data.var_ref.length);
+      Binding *bd = env_lookup_marked(cx, node->data.var_ref.name, node->data.var_ref.length, node->scope_mark);
       if (!bd) {
         const char *nm = node->data.var_ref.name; uint32_t nl = node->data.var_ref.length;
         /* Bare constant words: true / false / nil. */
@@ -6417,8 +6462,8 @@ static IrVal compile_expr_node(Cx *cx, AstNode *node) {
         IrVal sa[] = {cx->sp, map, key, val};
         map = emit_rt_call(cx, "jacl_map_set", sa, 4);
       }
-      env_define(cx, node->data.use_decl.binding_name, node->data.use_decl.binding_name_len,
-                 map, /*is_mut=*/0, /*is_cell=*/0);
+      env_define_marked(cx, node->data.use_decl.binding_name, node->data.use_decl.binding_name_len,
+                        node->scope_mark, map, /*is_mut=*/0, /*is_cell=*/0);
       return map;
     }
 
@@ -7062,7 +7107,7 @@ static void compile_pending_closures(Cx *cx) {
       IrVal uargs[] = {cx->sp, /*self=*/1, idx};
       IrVal uv = emit_rt_call(cx, "jacl_closure_upval", uargs, 3);
       /* a captured cell stays a cell (mutable + shared); a by-value capture is immutable */
-      env_define(cx, p.cnames[j], p.clens[j], uv, /*is_mut=*/p.ccell[j], /*is_cell=*/p.ccell[j]);
+      env_define_marked(cx, p.cnames[j], p.clens[j], p.cmarks[j], uv, /*is_mut=*/p.ccell[j], /*is_cell=*/p.ccell[j]);
     }
     compile_tail(cx, p.body);
     scope_exit(cx);

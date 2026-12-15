@@ -10,8 +10,9 @@
 //! translated **once** and cached: translation dominates the cost, and it is identical for
 //! every macro.
 
+use std::collections::HashMap;
 use std::os::raw::c_int;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use temen_ir::{LinkUnit, Module};
 
@@ -28,6 +29,13 @@ fn staging_runtime() -> &'static Option<(Module, Vec<(String, u32)>)> {
         })
         .ok()
     })
+}
+
+/// Compile-once cache of linked+instantiated staged-macro `Instance`s keyed by the encoded
+/// macro object bytes (`jacl_impl#271` item 5).
+fn instance_cache() -> &'static Mutex<HashMap<Vec<u8>, Arc<temen_run::Instance>>> {
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, Arc<temen_run::Instance>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Run a staged-macro module on TEMEN and return the result `syn_wire` bytes.
@@ -90,7 +98,16 @@ pub unsafe extern "C" fn jacl_temen_stage_free(ptr: *mut u8, len: usize) {
     }
 }
 
-fn stage_run(module_bytes: &[u8], stdin_bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn get_or_build_instance(module_bytes: &[u8]) -> Result<Arc<temen_run::Instance>, String> {
+    if let Some(inst) = instance_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(module_bytes)
+        .cloned()
+    {
+        return Ok(inst);
+    }
+
     let program = temen_encode::decode_unit(module_bytes).map_err(|e| format!("decode: {e:?}"))?;
     let (rt_module, rt_exports) = staging_runtime()
         .as_ref()
@@ -113,8 +130,19 @@ fn stage_run(module_bytes: &[u8], stdin_bytes: &[u8]) -> Result<Vec<u8>, String>
     let _ = crate::prune_linked_image(&mut module, &[])?;
 
     let imports = crate::default_imports();
-    let inst = temen_run::instantiate_with_imports(module, imports)
-        .map_err(|e| format!("instantiate: {e}"))?;
+    let inst = Arc::new(
+        temen_run::instantiate_with_imports(module, imports)
+            .map_err(|e| format!("instantiate: {e}"))?,
+    );
+    instance_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(module_bytes.to_vec(), inst.clone());
+    Ok(inst)
+}
+
+fn stage_run(module_bytes: &[u8], stdin_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let inst = get_or_build_instance(module_bytes)?;
     let run = inst.call_with_stdin(stdin_bytes).map_err(|e| format!("run: {e}"))?;
     Ok(run.stdout)
 }

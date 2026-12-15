@@ -1585,6 +1585,61 @@ show $user $count
 }
 
 #[test]
+fn staged_macro_capture_hygiene_and_caching() {
+    // #271 item 5 (compile once per macro across repeated invocations) & item 6 (capture hygiene:
+    // macro-introduced bindings get per-expansion scope marks and do not capture caller bindings
+    // of the same spelling, nor get mutated by/mutate caller bindings).
+    let src = r#"
+defmacro add-tmp {x} {
+  syntax-quote {
+    def tmp 1
+    + $tmp ~x
+  }
+}
+defmacro bump-acc {x} {
+  syntax-quote {
+    mut acc 10
+    set acc [+ $acc ~x]
+    $acc
+  }
+}
+proc run-hygiene {} {
+  def tmp 100
+  mut acc 50
+  def a [add-tmp $tmp]
+  def b [add-tmp $tmp]
+  def c [bump-acc $acc]
+  def d [bump-acc $acc]
+  print "$a $b $c $d $tmp $acc"
+}
+run-hygiene
+"#;
+    assert_eq!(
+        staged_stdout("macro_hygiene", src),
+        "101 101 60 60 100 50\n"
+    );
+}
+
+#[test]
+fn staged_macro_caret_allows_anaphoric_capture() {
+    // #271 item 6: `^name` (`is_caret`) forces scope_mark 0 so intentional anaphoric macros
+    // still expose a binding to caller-supplied expressions.
+    let src = r#"
+defmacro alet {val body} {
+  syntax-quote {
+    def ^it ~val
+    ~body
+  }
+}
+proc run-anaphoric {} {
+  print [alet 21 { * $it 2 }]
+}
+run-anaphoric
+"#;
+    assert_eq!(staged_stdout("macro_caret", src), "42\n");
+}
+
+#[test]
 fn a_macro_quotes_its_argument() {
     // `syntax-str` writes the argument as the frontend's pretty-printer does.
     let src = r#"
