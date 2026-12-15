@@ -55,22 +55,30 @@
 /* Sentinel value for inactive thief slots */
 #define CL_EPOCH_INACTIVE UINT64_MAX
 
-/* Data-slot access mode:
- *   Default: plain reads/writes synchronized via release/acquire on
- *            top/bottom. Correct on TSO and ARM with the per-side fences,
- *            but TSAN flags them because synchronization isn't per-address.
- *   CHASE_LEV_ATOMIC_DATA: use atomic-relaxed ops on buf->data[i]. Lets
- *            TSAN see the synchronization. Only valid when CHASE_LEV_T is
- *            a scalar/pointer type (__atomic_load_n requires scalar).
- *            Required when concurrent readers outside push/take/steal exist
- *            (e.g. gc__scan_deque in runtime.c). */
-#ifdef CHASE_LEV_ATOMIC_DATA
-/* Acquire/release on slot accesses establishes happens-before through
- * the slot pointer itself. Per-location synchronization in addition to
- * the bottom/top release-acquire pair. This is technically more
- * synchronization than the Chase-Lev paper requires (which relies only
- * on bottom/top fences), but TSAN's per-location vector clock tracking
- * is more reliable when each shared location carries its own HB edge. */
+/* Data-slot access mode (Lê et al., PPoPP 2013):
+ *   A thief in `steal` speculatively loads `buf->data[t & mask]` before its
+ *   CAS on `top`. Under C11/TSan, if the thief loses the CAS and the owner has
+ *   wrapped around and written the same slot in `push`, a plain load racing
+ *   with a plain store is a data race even though the thief discards the read
+ *   value. Use atomic acquire/release slot accesses whenever atomic builtins
+ *   are available (generic __atomic_load/__atomic_store on GCC/Clang handle
+ *   both scalar and struct CHASE_LEV_T in GNU99 and C11). */
+#if defined(CHASE_LEV_ATOMIC_DATA)
+#define CL_DATA_LOAD(slot)         ATOMIC_LOAD_EXPLICIT((slot), MEM_ACQUIRE)
+#define CL_DATA_STORE(slot, val)   ATOMIC_STORE_EXPLICIT((slot), (val), MEM_RELEASE)
+#elif !defined(PLATFORM_NO_THREADS) && (defined(__GNUC__) || defined(__clang__))
+static inline CHASE_LEV_T CL_NS(_slot_load)(const CHASE_LEV_T* slot) {
+  CHASE_LEV_T val;
+  __atomic_load(slot, &val, __ATOMIC_ACQUIRE);
+  return val;
+}
+static inline void CL_NS(_slot_store)(CHASE_LEV_T* slot, CHASE_LEV_T val) {
+  __atomic_store(slot, &val, __ATOMIC_RELEASE);
+}
+#define CL_DATA_LOAD(slot)         CL_NS(_slot_load)(slot)
+#define CL_DATA_STORE(slot, val)   CL_NS(_slot_store)((slot), (val))
+#elif !defined(PLATFORM_NO_THREADS) && defined(__STDC_VERSION__) && \
+      (__STDC_VERSION__ >= 201112L) && !defined(__STDC_NO_ATOMICS__)
 #define CL_DATA_LOAD(slot)         ATOMIC_LOAD_EXPLICIT((slot), MEM_ACQUIRE)
 #define CL_DATA_STORE(slot, val)   ATOMIC_STORE_EXPLICIT((slot), (val), MEM_RELEASE)
 #else
@@ -253,8 +261,11 @@ static inline void CL_DEQUE_PUSH(CL_DEQUE* dq, CHASE_LEV_T element) {
     buf = new_buf;
     ATOMIC_STORE_EXPLICIT(&dq->buffer, buf, MEM_RELEASE);
     /* Advance global epoch so thieves entering after this point
-       will observe a newer epoch than the retired buffer's tag */
+       will observe a newer epoch than the retired buffer's tag, then fence
+       so CL_DEQUE_RECLAIM cannot observe a stale CL_EPOCH_INACTIVE from a
+       thief that already loaded the old buffer pointer. */
     ATOMIC_STORE_EXPLICIT(&dq->epoch, node->retire_epoch + 1, MEM_RELEASE);
+    ATOMIC_FENCE(MEM_SEQ_CST);
 
     /* Reclaim any retired buffers that are no longer referenced */
     CL_DEQUE_RECLAIM(dq);
@@ -305,9 +316,10 @@ static inline bool CL_DEQUE_TAKE(CL_DEQUE* dq, CHASE_LEV_T* result) {
 /* ---- Steal (thief, pops from top) ---- */
 
 static inline bool CL_DEQUE_STEAL(CL_DEQUE* dq, CHASE_LEV_T* result, int thief_id) {
-  /* Epoch enter: announce which epoch we are observing */
-  uint64_t e = ATOMIC_LOAD_EXPLICIT(&dq->epoch, MEM_RELAXED);
-  ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, e, MEM_RELAXED);
+  /* Epoch enter: announce which epoch we are observing, ordered before the
+   * subsequent `dq->buffer` load via the seq_cst fence below. */
+  uint64_t e = ATOMIC_LOAD_EXPLICIT(&dq->epoch, MEM_ACQUIRE);
+  ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, e, MEM_SEQ_CST);
 
   uint64_t t = ATOMIC_LOAD_EXPLICIT(&dq->top, MEM_ACQUIRE);
   ATOMIC_FENCE(MEM_SEQ_CST);
@@ -315,7 +327,7 @@ static inline bool CL_DEQUE_STEAL(CL_DEQUE* dq, CHASE_LEV_T* result, int thief_i
 
   if ((int64_t)(b - t) <= 0) {
     /* Empty — epoch exit */
-    ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELAXED);
+    ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELEASE);
     return false;
   }
 
@@ -327,13 +339,14 @@ static inline bool CL_DEQUE_STEAL(CL_DEQUE* dq, CHASE_LEV_T* result, int thief_i
   uint64_t expected = t;
   if (!ATOMIC_CAS(&dq->top, &expected, t + 1, MEM_SEQ_CST, MEM_RELAXED)) {
     /* Lost race with another thief or the owner — epoch exit */
-    ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELAXED);
+    ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELEASE);
     return false;
   }
 
   *result = elem;
-  /* Epoch exit: sentinel MUST be written after CAS and element read are complete */
-  ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELAXED);
+  /* Epoch exit: release-store synchronizes with CL_DEQUE_RECLAIM's acquire load
+   * so all reads from `buf` happen-before `buf` can be freed. */
+  ATOMIC_STORE_EXPLICIT(&dq->thieves[thief_id].epoch, CL_EPOCH_INACTIVE, MEM_RELEASE);
   return true;
 }
 

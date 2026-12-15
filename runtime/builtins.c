@@ -568,40 +568,138 @@ JaclVal jacl_error_val(JaclVal v) { return v & ~JACL_FLAG_ERROR; }         /* pa
 /* Taint & secret producers/declassifiers/predicates (jacl_impl#124). The optional 2-arg form
  * accepts a provenance / declassification-reason value (error-propagated, otherwise reserved
  * for future audit tracking without changing call sites). */
+/* ---- provenance metadata side-table (#326) ----
+ * Flat fixed-size table mapping (unflagged JaclVal, kind) -> provenance label string.
+ * Keys are WEAK references: GC sweep calls jacl_prov_drop_obj(o) before reusing a heap cell
+ * so dead secrets are still collected and zeroized, while live labels are marked as roots. */
+#define JACL_PROV_CAP 64u
+typedef struct {
+  JaclVal key;    /* unflagged JaclVal */
+  JaclVal label;  /* provenance string */
+  uint8_t kind;   /* 0 = taint, 1 = secret */
+  uint8_t used;
+} JaclProvEntry;
+static JaclProvEntry jacl_prov_tab[JACL_PROV_CAP];
+static uint32_t jacl_prov_cursor;
+
+static inline JaclVal jacl_prov_key(JaclVal v) {
+  return v & ~(JACL_FLAG_TAINTED | JACL_FLAG_SECRET | JACL_FLAG_ERROR);
+}
+
+void jacl_prov_reset(void) {
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    jacl_prov_tab[i].used = 0;
+    jacl_prov_tab[i].key = 0;
+    jacl_prov_tab[i].label = JACL_NIL;
+  }
+  jacl_prov_cursor = 0;
+}
+
+void jacl_prov_mark_roots(void) {
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    if (jacl_prov_tab[i].used) jacl_gc_mark(jacl_prov_tab[i].label);
+  }
+}
+
+void jacl_prov_drop_obj(JaclObj *o) {
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    if (!jacl_prov_tab[i].used) continue;
+    JaclVal k = jacl_prov_tab[i].key;
+    if (jaclrt_is_heap(k) && jaclrt_as_ptr(k) == (void *)o) {
+      jacl_prov_tab[i].used = 0;
+      jacl_prov_tab[i].key = 0;
+      jacl_prov_tab[i].label = JACL_NIL;
+    }
+  }
+}
+
+static void jacl_prov_clear(JaclVal v, uint8_t kind) {
+  JaclVal k = jacl_prov_key(v);
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    if (jacl_prov_tab[i].used && jacl_prov_tab[i].kind == kind && jacl_prov_tab[i].key == k) {
+      jacl_prov_tab[i].used = 0;
+      jacl_prov_tab[i].key = 0;
+      jacl_prov_tab[i].label = JACL_NIL;
+    }
+  }
+}
+
+static void jacl_prov_set(JaclVal v, uint8_t kind, JaclVal label) {
+  if (jaclrt_is_nil(label)) { jacl_prov_clear(v, kind); return; }
+  JaclVal k = jacl_prov_key(v);
+  uint32_t free_idx = JACL_PROV_CAP;
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    if (jacl_prov_tab[i].used && jacl_prov_tab[i].kind == kind && jacl_prov_tab[i].key == k) {
+      jacl_prov_tab[i].label = label;
+      return;
+    }
+    if (!jacl_prov_tab[i].used && free_idx == JACL_PROV_CAP) free_idx = i;
+  }
+  uint32_t slot = free_idx < JACL_PROV_CAP ? free_idx : (jacl_prov_cursor++ % JACL_PROV_CAP);
+  jacl_prov_tab[slot].key = k;
+  jacl_prov_tab[slot].label = label;
+  jacl_prov_tab[slot].kind = kind;
+  jacl_prov_tab[slot].used = 1;
+}
+
+static JaclVal jacl_prov_get(JaclVal v, uint8_t kind) {
+  if (jaclrt_is_error(v)) return v;
+  if (kind == 0 ? !jaclrt_is_tainted(v) : !jaclrt_is_secret(v)) return JACL_NIL;
+  JaclVal k = jacl_prov_key(v);
+  for (uint32_t i = 0; i < JACL_PROV_CAP; i++) {
+    if (jacl_prov_tab[i].used && jacl_prov_tab[i].kind == kind && jacl_prov_tab[i].key == k)
+      return jacl_prov_tab[i].label;
+  }
+  return JACL_NIL;
+}
+
 JaclVal jacl_set_taint_v(JaclVal v) {
   return jaclrt_is_error(v) ? v : (v | JACL_FLAG_TAINTED);
 }
 JaclVal jacl_set_taint_v2(JaclVal v, JaclVal p) {
   if (jaclrt_is_error(v)) return v;
   if (jaclrt_is_error(p)) return p;
+  jacl_prov_set(v, 0, p);
   return v | JACL_FLAG_TAINTED;
 }
 JaclVal jacl_clear_taint_v(JaclVal v) {
-  return jaclrt_is_error(v) ? v : (v & ~JACL_FLAG_TAINTED);
+  if (jaclrt_is_error(v)) return v;
+  jacl_prov_clear(v, 0);
+  return v & ~JACL_FLAG_TAINTED;
 }
 JaclVal jacl_clear_taint_v2(JaclVal v, JaclVal p) {
   if (jaclrt_is_error(v)) return v;
   if (jaclrt_is_error(p)) return p;
+  jacl_prov_clear(v, 0);
   return v & ~JACL_FLAG_TAINTED;
 }
 JaclVal jacl_is_tainted_v(JaclVal v) { return jaclrt_bool(jaclrt_is_tainted(v)); }
+JaclVal jacl_taint_origin_v(JaclVal v) { return jacl_prov_get(v, 0); }
 JaclVal jacl_set_secret_v(JaclVal v) {
-  return jaclrt_is_error(v) ? v : (v | JACL_FLAG_SECRET);
+  if (jaclrt_is_error(v)) return v;
+  jacl_gc_mark_secret(v);
+  return v | JACL_FLAG_SECRET;
 }
 JaclVal jacl_set_secret_v2(JaclVal v, JaclVal p) {
   if (jaclrt_is_error(v)) return v;
   if (jaclrt_is_error(p)) return p;
+  jacl_gc_mark_secret(v);
+  jacl_prov_set(v, 1, p);
   return v | JACL_FLAG_SECRET;
 }
 JaclVal jacl_clear_secret_v(JaclVal v) {
-  return jaclrt_is_error(v) ? v : (v & ~JACL_FLAG_SECRET);
+  if (jaclrt_is_error(v)) return v;
+  jacl_prov_clear(v, 1);
+  return v & ~JACL_FLAG_SECRET;
 }
 JaclVal jacl_clear_secret_v2(JaclVal v, JaclVal p) {
   if (jaclrt_is_error(v)) return v;
   if (jaclrt_is_error(p)) return p;
+  jacl_prov_clear(v, 1);
   return v & ~JACL_FLAG_SECRET;
 }
 JaclVal jacl_is_secret_v(JaclVal v) { return jaclrt_bool(jaclrt_is_secret(v)); }
+JaclVal jacl_secret_origin_v(JaclVal v) { return jacl_prov_get(v, 1); }
 /* Build an error carrying the message `prefix` + decimal(n) — for runtime errors the corpus
  * surfaces with a specific message (e.g. "vec-set: negative index -1"). */
 JaclVal jacl_error_msg_i(const char *prefix, int32_t n) {

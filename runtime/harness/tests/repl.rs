@@ -763,5 +763,73 @@ fn shell_redacts_secret_values_and_tui_password_masks_input() {
     });
 }
 
+#[test]
+fn shell_read_secret_and_live_vault_round_trip() {
+    // jacl_impl#325 + unir#719:
+    // 1. Interactive `read-secret` switches the pane into volatile RAM-only prompt mode (`prompt`
+    //    substream), renders masked bullets without touching `~shell/line` or history, and returns
+    //    a `JACL_FLAG_SECRET` value with provenance `"prompt"`.
+    // 2. Live `$ctx->vault` (`vault-put`, `vault-list`, `vault-get`, `vault-delete`) round-trips
+    //    the secret over the compartment-bound `sec/vault` vat (`Type::Secret(Bytes)`), preserves
+    //    `JACL_FLAG_SECRET` on read-back, redacts as `[secret]` in transcript, and never leaks
+    //    plaintext bytes anywhere in terminal output.
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        // 1. Prompt for a secret and keep it in `$e` (returns `[secret]` to transcript).
+        // Build "Token: " via concat so the script matches the rendered volatile prompt, not the
+        // echoed command line.
+        ("def e [read-secret [concat \"Tok\" \"en: \"]]; $e\r", "$ ", 1),
+        // Type "z9q7x" into the volatile secret prompt once "Token: " renders, then press Enter.
+        ("z9q7x", "Token: ", 1),
+        ("\r", "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}", 1),
+        // 2. Verify prompt provenance and store in live `sec/vault` vat.
+        (
+            "assert [== [secret-origin $e] \"prompt\"]; vault-put \"api/k\" $e\r",
+            "Text([secret])",
+            1,
+        ),
+        // 3. List + fetch back from vault; verify secret flag, `"vault"` provenance, equality,
+        //    and transcript redaction (`Text([secret])`).
+        (
+            "assert [== [index [vault-list \"api/\"] 0] \"api/k\"]; def g [vault-get \"api/k\"]; $g\r",
+            "Text(ok)",
+            1,
+        ),
+        (
+            "assert [== [secret-origin $g] \"vault\"]; assert [== [clear-secret $g] [clear-secret $e]]; vault-delete \"api/k\"\r",
+            "Text([secret])",
+            2,
+        ),
+        // 4. Confirm deletion returns an error on subsequent `vault-get`.
+        (
+            "assert [error? [vault-get \"api/k\"]]; print [concat \"v\" \"ok\"]\r",
+            "Text(ok)",
+            2,
+        ),
+        ("quit\r", "vok", 1),
+    ];
+    shell_sessions(Vec::new(), SCRIPT, |backend, out| {
+        assert!(
+            out.contains("Token: "),
+            "{backend:?}: missing volatile secret prompt label: {out:?}"
+        );
+        assert!(
+            out.contains("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+            "{backend:?}: missing 5 masked bullets from volatile prompt: {out:?}"
+        );
+        assert!(
+            !out.contains("z9q7x"),
+            "{backend:?}: volatile secret leaked into terminal/transcript: {out:?}"
+        );
+        assert!(
+            out.matches("Text([secret])").count() >= 2,
+            "{backend:?}: expected redacted [secret] for both read-secret and vault-get: {out:?}"
+        );
+        assert!(
+            out.contains("vok"),
+            "{backend:?}: live sec/vault round-trip did not complete: {out:?}"
+        );
+    });
+}
+
 
 

@@ -5992,11 +5992,13 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_CLEAR_TAINT,"jacl_clear_taint_v",1},
       {HEAD_CLEAR_TAINT,"jacl_clear_taint_v2",2},
       {HEAD_TAINTED_Q,  "jacl_is_tainted_v",1},
+      {HEAD_TAINT_ORIGIN,"jacl_taint_origin_v",1},
       {HEAD_SET_SECRET, "jacl_set_secret_v",1},
       {HEAD_SET_SECRET, "jacl_set_secret_v2",2},
       {HEAD_CLEAR_SECRET,"jacl_clear_secret_v",1},
       {HEAD_CLEAR_SECRET,"jacl_clear_secret_v2",2},
       {HEAD_SECRET_Q,   "jacl_is_secret_v",1},
+      {HEAD_SECRET_ORIGIN,"jacl_secret_origin_v",1},
     };
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&

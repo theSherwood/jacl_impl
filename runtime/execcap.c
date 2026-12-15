@@ -32,22 +32,31 @@ static int jacl_exec_h(void) {
 }
 int jacl_exec_granted(void) { return jacl_exec_h() >= 0; }
 
+static JaclVal jacl_exec_flag_refusal(JaclVal v) {
+  static const char msg[] = "exec: tainted or secret argument refused";
+  return jaclrt_set_error(jacl_str_new(msg, (uint32_t)(sizeof(msg) - 1))) | jaclrt_data_flags(v);
+}
+
 /* `!cmd args...` — run the command and capture its stdout as a string. `argv` is a JACL vector
  * [name, arg1, ...] of strings (name = argv[0]). Ungranted, or a spawn/permission failure, is a
- * catchable error value. v1 semantics: run to completion, then return the whole stdout. */
+ * catchable error value. Tainted or secret arguments are refused before invoking the host exec
+ * capability (#324). v1 semantics: run to completion, then return the whole stdout. */
 JaclVal jacl_exec_capture(JaclVal argv) {
   if (jaclrt_is_error(argv)) return argv;
-  int h = jacl_exec_h();
-  if (h < 0) return jaclrt_error();
+  if (jacl_is_flagged(argv)) return jacl_exec_flag_refusal(argv);
 
-  /* Marshal argv into NUL-separated bytes: name\0arg1\0arg2\0... */
+  /* Marshal argv into NUL-separated bytes: name\0arg1\0arg2\0...
+   * Inspect every argument for taint/secret flags before probing or calling `exec`. */
   char ab[4096];
   uint32_t alen = 0;
   int32_t n = jaclrt_as_i32(jacl_len(argv));
   for (int32_t i = 0; i < n; i++) {
     JaclVal e = jacl_vec_get_at(argv, jaclrt_i32(i));
     if (jaclrt_is_error(e)) return e;
+    if (jacl_is_flagged(e)) return jacl_exec_flag_refusal(e);
     if (!jaclrt_is_string(e)) e = jacl_to_string(e);   /* an argument is its text, as "$x" is */
+    if (jaclrt_is_error(e)) return e;
+    if (jacl_is_flagged(e)) return jacl_exec_flag_refusal(e);
     if (!jaclrt_is_string(e)) return jaclrt_error();
     uint32_t el = jacl_str_len(e);
     if (alen + el + 1 > sizeof ab) return jaclrt_error();
@@ -55,6 +64,9 @@ JaclVal jacl_exec_capture(JaclVal argv) {
     alen += el;
     ab[alen++] = 0;
   }
+
+  int h = jacl_exec_h();
+  if (h < 0) return jaclrt_error();
 
   long job = __vm_host_call(h, JEXEC_RUN, jacl_exec_pti(ab), (long)alen, 0, 0);
   if (job < 0) return jaclrt_error();

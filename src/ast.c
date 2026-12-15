@@ -205,8 +205,8 @@ typedef enum {
   HEAD_TUI_PASSWORD, HEAD_TUI_BUTTON, HEAD_TUI_KEY, HEAD_TUI_PRESENT,
 
   /* Taint and secret flag producers, predicates, and declassifiers (jacl_impl#124) */
-  HEAD_SET_TAINT, HEAD_CLEAR_TAINT, HEAD_TAINTED_Q,
-  HEAD_SET_SECRET, HEAD_CLEAR_SECRET, HEAD_SECRET_Q,
+  HEAD_SET_TAINT, HEAD_CLEAR_TAINT, HEAD_TAINTED_Q, HEAD_TAINT_ORIGIN,
+  HEAD_SET_SECRET, HEAD_CLEAR_SECRET, HEAD_SECRET_Q, HEAD_SECRET_ORIGIN,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -446,10 +446,12 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
       if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
+      if (memcmp(s, "taint-origin", 12) == 0) return HEAD_TAINT_ORIGIN;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
       if (memcmp(s, "try-read-line", 13) == 0) return HEAD_TRY_READ_LINE;
+      if (memcmp(s, "secret-origin", 13) == 0) return HEAD_SECRET_ORIGIN;
       return HEAD_NONE;
     case 14:
       if (memcmp(s, "service-schema", 14) == 0) return HEAD_SERVICE_SCHEMA;
