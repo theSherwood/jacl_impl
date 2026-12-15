@@ -24,6 +24,14 @@ extern int jacl_temen_stage(const unsigned char *module_bytes, size_t module_len
                           unsigned char **out_ptr, size_t *out_len);
 extern void jacl_temen_stage_free(unsigned char *ptr, size_t len);
 
+static void jacl_stage_macro_release(MacroEntry *entry) {
+  if (entry->staged_bytes) {
+    free(entry->staged_bytes);
+    entry->staged_bytes = NULL;
+    entry->staged_len = 0;
+  }
+}
+
 /* Matches jacl_macro_stage_hook: expand the macro call `call` on TEMEN, returning the AST in
  * *out (arena-allocated). NULL on success, else an error string, with *err_at set when the
  * macro's own error names a node. */
@@ -32,13 +40,19 @@ static const char *jacl_stage_macro_on_temen(MacroEntry *entry, AstNode *call, a
   static char errbuf[256];
   *out = NULL;
 
-  /* 1. codegen the staged-macro module for this body. */
-  IrModule *m = temen_codegen_staged_macro((const char **)entry->param_names,
-                                         entry->param_name_lens, entry->param_count,
-                                         entry->variadic, entry->body, /*in_guest=*/0, errbuf, sizeof errbuf);
-  if (!m) return errbuf[0] ? errbuf : "staged codegen failed";
-  size_t mlen = 0;
-  uint8_t *mbytes = irb_to_encoded(m, &mlen);
+  /* 1. codegen + encode once per macro definition (#271 item 5); reuse on subsequent calls. */
+  if (!entry->staged_bytes) {
+    IrModule *m = temen_codegen_staged_macro((const char **)entry->param_names,
+                                           entry->param_name_lens, entry->param_count,
+                                           entry->variadic, entry->body, /*in_guest=*/0, errbuf, sizeof errbuf);
+    if (!m) return errbuf[0] ? errbuf : "staged codegen failed";
+    size_t mlen = 0;
+    uint8_t *mbytes = irb_to_encoded(m, &mlen);
+    irb_module_free(m);
+    if (!mbytes) return "staged macro encode failed";
+    entry->staged_bytes = mbytes;
+    entry->staged_len = mlen;
+  }
 
   /* 2. encode the argument ASTs to the wire the staged entry reads. */
   SynwCall c;
@@ -46,16 +60,15 @@ static const char *jacl_stage_macro_on_temen(MacroEntry *entry, AstNode *call, a
   size_t wlen = 0;
   unsigned char *wire = synw_encode_args(entry, call, &wlen, &c);
   if (!wire) {
-    free(mbytes);
     synw_call_refusal(&c, errbuf, sizeof errbuf);
     synw_call_end(&c);
     return errbuf;
   }
 
-  /* 3. run on TEMEN. */
+  /* 3. run on TEMEN (stage_ffi caches the linked/instantiated Instance by module bytes). */
   unsigned char *res = NULL; size_t reslen = 0;
-  int rc = jacl_temen_stage(mbytes, mlen, wire, wlen, &res, &reslen);
-  free(wire); free(mbytes);
+  int rc = jacl_temen_stage(entry->staged_bytes, entry->staged_len, wire, wlen, &res, &reslen);
+  free(wire);
   if (rc != 0) {
     synw_call_end(&c);
     snprintf(errbuf, sizeof errbuf, "TEMEN staging failed (rc=%d)", rc);
@@ -74,4 +87,5 @@ static const char *jacl_stage_macro_on_temen(MacroEntry *entry, AstNode *call, a
  * `JACL_STAGE_ON_TEMEN` env var inside the expander, so installing it is always safe. */
 void jacl_install_temen_stage_hook(void) {
   jacl_macro_stage_hook = jacl_stage_macro_on_temen;
+  jacl_macro_stage_release_hook = jacl_stage_macro_release;
 }

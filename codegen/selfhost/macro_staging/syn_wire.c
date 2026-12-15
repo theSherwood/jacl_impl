@@ -261,6 +261,17 @@ static AstNode *r_node(R *r) {
   uint32_t handle = r_u32(r);
   if (r->err) return NULL;
   r_place(r, n, handle);
+  /* #271 item 6 (capture hygiene): stamp macro-introduced nodes (handle == 0) with this
+   * expansion's unique mark, while keeping caller-spliced arguments (handle != 0),
+   * intentional-capture `^name` nodes (is_caret), and uniquely-named gensyms unmarked (or at
+   * their outer expansion mark). */
+  if (r->call && handle == 0) {
+    if (n->is_caret) {
+      n->scope_mark = 0;
+    } else if (!n->is_gensym && n->scope_mark == 0) {
+      n->scope_mark = r->call->expansion;
+    }
+  }
   switch (n->type) {
     case AST_LIT_INT:
       n->data.lit_int.value = (int64_t)r_u64(r);

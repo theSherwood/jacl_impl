@@ -46,14 +46,12 @@ typedef struct {
   uint32_t    offset;          /* byte offset in struct memory (C-ABI) */
   uint32_t    size;            /* field size in bytes (C-ABI) */
   bool        is_mutable;
-  JaclVal     default_val;     /* default value for ctx fields (JACL_NIL if none) */
   uint32_t    buf_len;         /* TYPE_BUF: N (in elements). 0 otherwise. */
 } StructTypeField;
 
 typedef struct {
   const char* name;
   uint32_t    name_len;
-  JaclVal     name_val;        /* inline string (for global_arities lookup) */
   uint32_t    field_count;
   uint32_t    total_size;      /* total size including trailing padding */
   uint32_t    alignment;       /* max alignment of all fields */

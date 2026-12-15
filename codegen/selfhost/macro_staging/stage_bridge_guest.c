@@ -75,6 +75,17 @@ unsigned char synrt_resolve_window_log2(void) {
 static const unsigned char *g_live_symtab;
 static size_t g_live_symtab_len;
 
+static void jacl_stage_macro_guest_release(MacroEntry *entry) {
+  if (entry->staged_handle < 0) return;
+  if (g_live_symtab != NULL) {
+    if (entry->staged_leaf) __vm_jit_uninstall((long)entry->staged_handle);
+  } else {
+    __vm_jit_release((long)entry->staged_handle);
+  }
+  entry->staged_handle = -1;
+  entry->staged_leaf = 0;
+}
+
 /* Matches jacl_macro_stage_hook: expand the macro call `call` in-guest, returning the AST in
  * *out (arena-allocated). NULL on success, else an error string, with *err_at set when the
  * macro's own error names a node. */
@@ -84,18 +95,47 @@ static const char *jacl_stage_macro_on_temen_guest(MacroEntry *entry, AstNode *c
   *out = NULL;
   int live = g_live_symtab != NULL;
 
-  /* 1-2. codegen the staged-macro module (guest ABI: arity-2 entry) and serialize it. */
-  IrModule *m = temen_codegen_staged_macro((const char **)entry->param_names,
-                                         entry->param_name_lens, entry->param_count,
-                                         entry->variadic, entry->body, live ? 2 : 1,
-                                         errbuf, sizeof errbuf);
-  if (!m) return errbuf[0] ? errbuf : "staged codegen failed";
-  /* Declare the parent window so the object clears the Jit memory-match precondition (§3d). */
-  irb_set_memory(m, synrt_resolve_window_log2());
-  int leaf = irb_module_is_leaf(m);
-  size_t mlen = 0;
-  uint8_t *mbytes = irb_to_encoded(m, &mlen);
-  irb_module_free(m);
+  /* 1-2. codegen, serialize, and JIT-compile once per macro definition (#271 item 5). */
+  if (entry->staged_handle < 0) {
+    IrModule *m = temen_codegen_staged_macro((const char **)entry->param_names,
+                                           entry->param_name_lens, entry->param_count,
+                                           entry->variadic, entry->body, live ? 2 : 1,
+                                           errbuf, sizeof errbuf);
+    if (!m) return errbuf[0] ? errbuf : "staged codegen failed";
+    /* Declare the parent window so the object clears the Jit memory-match precondition (§3d). */
+    irb_set_memory(m, synrt_resolve_window_log2());
+    int leaf = irb_module_is_leaf(m);
+    size_t mlen = 0;
+    uint8_t *mbytes = irb_to_encoded(m, &mlen);
+    irb_module_free(m);
+    if (!mbytes) return "staged macro encode failed";
+
+    /* compile+link the object against a symbol table: the shell's, or one built here. */
+    static unsigned char symtab[4096];
+    const unsigned char *st = g_live_symtab;
+    size_t stlen = g_live_symtab_len;
+    if (!live) {
+      stlen = synrt_build_symtab(symtab, sizeof symtab);
+      if (stlen > sizeof symtab) { free(mbytes); return "staged symtab overflow"; }
+      st = symtab;
+    }
+    long code = __vm_jit_compile_linked(mbytes, (long)mlen, (void *)st, (long)stlen);
+    free(mbytes);
+    if (code < 0) {
+      snprintf(errbuf, sizeof errbuf, "jit compile_linked failed (%ld)", code);
+      return errbuf;
+    }
+    if (live) {
+      long slot = __vm_jit_install(code);
+      __vm_jit_release(code);
+      if (slot < 0) return "no slot to install the staged macro in";
+      entry->staged_handle = (int64_t)slot;
+      entry->staged_leaf = (uint8_t)(leaf ? 1 : 0);
+    } else {
+      entry->staged_handle = (int64_t)code;
+      entry->staged_leaf = (uint8_t)(leaf ? 1 : 0);
+    }
+  }
 
   /* 3. build the argument wire. */
   SynwCall c;
@@ -103,50 +143,24 @@ static const char *jacl_stage_macro_on_temen_guest(MacroEntry *entry, AstNode *c
   size_t wlen = 0;
   unsigned char *wire = synw_encode_args(entry, call, &wlen, &c);
   if (!wire) {
-    free(mbytes);
     synw_call_refusal(&c, errbuf, sizeof errbuf);
     synw_call_end(&c);
     return errbuf;
   }
 
-  /* 4. compile+link the object against a symbol table: the shell's, or one built here. The glue's
-   * casts each address in place, which names the function before it in the shell's image
-   * (temen#2308; runtime/harness/src/repl.rs builds the shell's). */
-  static unsigned char symtab[4096];
-  const unsigned char *st = g_live_symtab;
-  size_t stlen = g_live_symtab_len;
-  if (!live) {
-    stlen = synrt_build_symtab(symtab, sizeof symtab);
-    if (stlen > sizeof symtab) { free(wire); free(mbytes); synw_call_end(&c); return "staged symtab overflow"; }
-    st = symtab;
-  }
-  long code = __vm_jit_compile_linked(mbytes, (long)mlen, (void *)st, (long)stlen);
-  free(mbytes);
-  if (code < 0) { free(wire); synw_call_end(&c); snprintf(errbuf, sizeof errbuf, "jit compile_linked failed (%ld)", code); return errbuf; }
-
-  /* 5. feed the arg wire, run the entry, drain the result wire. On the compiler card the entry
-   * runs over the staging data stack (invoke). On the shell's runtime it runs as a line does
-   * (codegen/selfhost/repl/repl_guest.c): installed and called on this fiber, over its data
-   * stack, since the line compiles on a fiber of its own, which an invoke would leave; and a unit
-   * that makes a closure keeps its slot, as a line's does. Its value is the result itself, so only
-   * a missing result wire is an error there. */
+  /* 4. feed the arg wire, invoke the cached compiled entry, drain the result wire. */
   synrt_set_arg_wire(wire, wlen);
   long r = 0;
   if (live) {
-    long slot = __vm_jit_install(code);
-    __vm_jit_release(code);
-    if (slot < 0) { free(wire); synw_call_end(&c); return "no slot to install the staged macro in"; }
-    (void)((long (*)(long))(uintptr_t)slot)(0);
-    if (leaf) __vm_jit_uninstall(slot);
+    (void)((long (*)(long))(uintptr_t)entry->staged_handle)(0);
   } else {
-    r = __vm_jit_invoke2(code, (long)synrt_macro_dstack_base(), 0);
-    __vm_jit_release(code);
+    r = __vm_jit_invoke2((long)entry->staged_handle, (long)synrt_macro_dstack_base(), 0);
   }
   size_t reslen = 0; unsigned char *res = synrt_take_result(&reslen);
   free(wire);
   if (r < 0) { free(res); synw_call_end(&c); snprintf(errbuf, sizeof errbuf, "jit invoke failed (%ld)", r); return errbuf; }
 
-  /* 6. decode the result wire back to an AST (strings copied into `arena`). */
+  /* 5. decode the result wire back to an AST (strings copied into `arena`). */
   const char *err = NULL;
   *out = synw_decode_result(res, reslen, arena, &c, &err, err_at);
   free(res);
@@ -158,6 +172,7 @@ static const char *jacl_stage_macro_on_temen_guest(MacroEntry *entry, AstNode *c
  * `JACL_STAGE_ON_TEMEN` env var inside the expander, so installing it is always safe. */
 void jacl_install_temen_stage_hook(void) {
   jacl_macro_stage_hook = jacl_stage_macro_on_temen_guest;
+  jacl_macro_stage_release_hook = jacl_stage_macro_guest_release;
 }
 
 /* The hook for the shell's REPL (jacl_impl#214), whose image links this bridge and the glue beside
@@ -167,4 +182,5 @@ void jacl_install_temen_stage_hook_live(const unsigned char *symtab, size_t len)
   g_live_symtab = symtab;
   g_live_symtab_len = len;
   jacl_macro_stage_hook = jacl_stage_macro_on_temen_guest;
+  jacl_macro_stage_release_hook = jacl_stage_macro_guest_release;
 }

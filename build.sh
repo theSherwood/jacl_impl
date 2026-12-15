@@ -117,19 +117,11 @@ TESTS=(
     "lib/bignum/test_bigfloat_pbt.c|bigfloat_pbt|"
     "lib/segment_array/test_segment_array.c|segment_array|"
     "lib/segment_array/test_segment_array_var.c|segment_array_var|"
-    # C-internal unit tests that link against the VM-free libjacl.a. The VM-only
-    # tests (bytecode/compiler/vm/embed/e2e, milestones, and the run_ok-driven
-    # feature tests that executed on the legacy VM) were removed with the bytecode
-    # backend in item 6; TEMEN feature coverage lives in runtime/harness/tests/*.rs
-    # and the TEMEN GC's concurrent/MT coverage in runtime/tests/*_mt.c.
-    "test/test_value.c|value|"
+    # C-internal unit tests that link against the pure-arena frontend libjacl.a.
     "test/test_lexer.c|lexer|"
     "test/test_parser.c|parser|"
     "test/test_head_id_stamp.c|head_id_stamp|"
     "test/test_typer.c|typer|"
-    "test/test_rope_string.c|rope_string|"
-    "test/test_utf8_nfd.c|utf8_nfd|"
-    "test/test_string_new.c|string_new|"
 )
 
 # Filter tests if --lib flag is set

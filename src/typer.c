@@ -301,12 +301,17 @@ static const TyperBinding* typer__scope_resolve(TyperCtx* tc,
       return b;
     }
   }
-  /* Fallback: ignore scope_mark for unprefixed names (most common case). */
-  for (int32_t i = (int32_t)tc->binding_count - 1; i >= 0; i--) {
-    TyperBinding* b = &tc->bindings[i];
-    if (b->name_len == name_len &&
-        memcmp(b->name, name, name_len) == 0) {
-      return b;
+  /* Fallback: a macro-introduced reference (scope_mark != 0) may resolve to an unmarked
+   * outer binding (scope_mark == 0), while an unmarked caller reference (scope_mark == 0)
+   * must never capture a macro-introduced binding (scope_mark != 0). */
+  if (scope_mark != 0) {
+    for (int32_t i = (int32_t)tc->binding_count - 1; i >= 0; i--) {
+      TyperBinding* b = &tc->bindings[i];
+      if (b->name_len == name_len &&
+          b->scope_mark == 0 &&
+          memcmp(b->name, name, name_len) == 0) {
+        return b;
+      }
     }
   }
   return NULL;

@@ -366,112 +366,21 @@ static const char *find_ast_error(AstNode *n) {
   return NULL;
 }
 
-#ifndef JACL_EMIT_ONLY
-/* Concatenate a compiled program's modules into one flat top-level form list for TEMEN codegen.
- * The reference module model is a single flat global namespace: every module's procs, globals,
- * and structs share it, disambiguated only by name, and modules execute deps-first (topo order,
- * root last) into that one env. So a destructuring `use "path" {names}` is a no-op for codegen —
- * the imported names are already defined by the (concatenated) dependency — and cross-module
- * calls / shared mutable globals / run-once side-effects all fall out of the concatenation.
- * (`jacl_compile_program` already validated privacy / unknown-export / arity / type errors.)
- * Destructuring `use {names}` nodes are dropped. A whole-module binding `use "path" name` is
- * kept and its `names[]` filled with the dependency's export names (resolved here, where the
- * ProgramResult is in scope) so codegen can materialize the export map. */
-static void fill_module_binding_exports(AstNode *use, ProgramResult *prog,
-                                        const char *importer_path, arena_t *arena) {
-  const char *resolved = module__resolve_path(importer_path, use->data.use_decl.path, arena);
-  if (!resolved) return;
-  Module *dep = NULL;
-  for (uint32_t i = 0; i < prog->module_count; i++)
-    if (prog->modules[i]->path && !strcmp(prog->modules[i]->path, resolved)) { dep = prog->modules[i]; break; }
-  if (!dep) return;
-  const char **names = (const char **)arena_alloc(arena, (uint32_t)(dep->export_count * sizeof(char *)));
-  uint32_t *lens = (uint32_t *)arena_alloc(arena, (uint32_t)(dep->export_count * sizeof(uint32_t)));
-  for (uint32_t j = 0; j < dep->export_count; j++) {
-    names[j] = dep->exports[j].name;
-    lens[j] = dep->exports[j].name_len;
-  }
-  use->data.use_decl.names = names;
-  use->data.use_decl.name_lens = lens;
-  use->data.use_decl.name_count = dep->export_count;
-}
-
-static AstNode **combine_modules(ProgramResult *prog, arena_t *arena, uint32_t *out_count) {
-  ParseResult parses[MODULE_CACHE_MAX];
-  uint32_t n = prog->module_count < MODULE_CACHE_MAX ? prog->module_count : MODULE_CACHE_MAX;
-  uint32_t total = 0;
-  for (uint32_t i = 0; i < n; i++) {
-    LexResult t = lexer_lex(prog->modules[i]->source, arena);
-    parses[i] = parser_parse(t, arena);
-    for (uint32_t j = 0; j < parses[i].count; j++) {
-      AstNode *nd = parses[i].nodes[j];
-      if (nd->type != AST_USE || nd->data.use_decl.is_module_binding) total++;
-    }
-  }
-  AstNode **out = (AstNode **)arena_alloc(arena, (uint32_t)(total * sizeof(AstNode *)));
-  uint32_t k = 0;
-  for (uint32_t i = 0; i < n; i++)
-    for (uint32_t j = 0; j < parses[i].count; j++) {
-      AstNode *nd = parses[i].nodes[j];
-      if (nd->type == AST_USE) {
-        if (!nd->data.use_decl.is_module_binding) continue;   /* destructuring: no-op, drop */
-        fill_module_binding_exports(nd, prog, prog->modules[i]->path, arena);
-      }
-      out[k++] = nd;
-    }
-  *out_count = k;
-  return out;
-}
-#endif /* JACL_EMIT_ONLY */
-
-/* Expand compile-time macros in place, matching the reference pipeline (which runs
- * `ast_expand_macros` after parsing, before codegen). This registers the prelude macros
- * (assert / timeout / not / and / or / incr / \) AND any user `defmacro`s from the source,
- * then rewrites every macro call site into its expansion — so the TEMEN codegen sees the same
- * post-expansion AST the reference compiler does. User macros (e.g. tour's `unless`) that the
- * name-based head handlers can't know about are handled here for free. Fatal on a macro error.
- * A fresh VM supplies the GC heap / intern table the staged macro evaluator needs; the new
- * template nodes are allocated into `arena` (the same arena backing `nodes`). */
 /* Expand user `defmacro`s into their expansions (in place). Returns NULL on success, else the
- * expansion error message (arena/heap-backed). Non-static + error-returning so the in-guest
- * `[interpret …]` bridge (interpret_bridge_guest.c) can reuse the exact expansion the compiler runs
- * — with the macro-staging hook it expands macro bodies on the TEMEN engine, no reference VM. */
-#ifdef JACL_EMIT_ONLY
-/* Emit-only build: no legacy VM is linked, so set up a bare frontend heap + intern table for the
- * expansion pass directly (mirrors the prelude bring-up in syntax.c) instead of via jacl_vm_new.
- * Macro bodies expand on the TEMEN engine through the staging hook, so `es.ctx` stays NULL and the
- * heap is only touched by the frontend's transient allocations. A process-lifetime static heap is
- * fine for a compiler front-end (short-lived, grows monotonically). */
+ * expansion error message (arena-backed). Pure arena-allocated: zero host GC/heap (#338). */
 static const char *expand_macros_into(AstNode **nodes, uint32_t count, arena_t *arena,
                                       MacroTable *mt) {
-  static arena_t         em_arena  = {0};
-  static BlockPool       em_pool;
-  static ThreadHeap      em_heap;
-  static JaclInternTable em_intern;
-  static int             em_ready  = 0;
-  if (!em_ready) {
-    gc_block_pool_init(&em_pool);
-    gc_heap_init(&em_heap, &em_pool);
-    intern_table_init(&em_intern, &em_arena);
-    em_ready = 1;
-  }
-  ThreadHeap *prev_heap = gc__current_heap;
-  gc__current_heap = &em_heap;
   ExpandState es;
   memset(&es, 0, sizeof(es));
-  es.ctx = NULL;   /* no legacy context in an emit-only build */
   uint32_t err_line = 0, err_col = 0;
-  jacl_expand_skip_prelude = 1;   /* only user defmacros; prelude macros stay name-handled */
-  const char *err = ast_expand_macros(nodes, count, mt, &em_heap,
-                                      &em_intern, arena, &es, &err_line, &err_col);
-  jacl_expand_skip_prelude = 0;
-  gc__current_heap = prev_heap;
-  return err;
+  return ast_expand_macros(nodes, count, mt, arena, &es, &err_line, &err_col);
 }
 const char *expand_macros_inplace(AstNode **nodes, uint32_t count, arena_t *arena) {
   MacroTable mt;
   macro_table_init(&mt);
-  return expand_macros_into(nodes, count, arena, &mt);
+  const char *err = expand_macros_into(nodes, count, arena, &mt);
+  macro_table_release(&mt);
+  return err;
 }
 /* A REPL's lines (jacl_impl#204) share one table, so a line may use a macro an earlier one
  * defined; `arena` must outlive the session, as the macros' bodies live in it. */
@@ -481,86 +390,6 @@ const char *expand_macros_repl(AstNode **nodes, uint32_t count, arena_t *arena) 
   if (!ready) { macro_table_init(&mt); ready = 1; }
   return expand_macros_into(nodes, count, arena, &mt);
 }
-#else
-const char *expand_macros_inplace(AstNode **nodes, uint32_t count, arena_t *arena) {
-  JaclVM *evm = jacl_vm_new();
-  MacroTable mt;
-  macro_table_init(&mt);
-  ExpandState es;
-  memset(&es, 0, sizeof(es));
-  jacl_ctx_saved_t saved;
-  jacl_ctx_save(&saved);
-  jacl_context_t *ctx = jacl_ctx_new(NULL);
-  es.ctx = ctx;
-  uint32_t err_line = 0, err_col = 0;
-  jacl_expand_skip_prelude = 1;   /* only user defmacros; prelude macros stay name-handled */
-  const char *err = ast_expand_macros(nodes, count, &mt, &evm->vm.heap,
-                                      &evm->intern_table, arena, &es, &err_line, &err_col);
-  jacl_expand_skip_prelude = 0;
-  jacl_ctx_destroy(ctx);
-  es.ctx = NULL;
-  jacl_ctx_restore(saved);
-  return err;
-}
-#endif /* JACL_EMIT_ONLY */
-
-/* Host side of the `interp` powerbox capability (runtime/interpcap.c). Reads JACL source on
- * stdin, runs it on a reference VM, and prints the scalar/error result as one line:
- *   `INT <n>`  — an integer result   |   `ERR` — an error value or an unsupported result type
- *
- *   emit_jacl --interp default                 # [interpret SRC], full prelude
- *   emit_jacl --interp sandbox NAME NAME …     # [interpret PRELUDE SRC], NAMEs = allowed prelude
- *
- * The sandbox form reuses the reference `interpret` opcode for faithful closed-world semantics:
- * it evaluates a wrapper that takes `[interpret-prelude]`, drops every non-core name NOT in the
- * allow-list, and calls `[interpret $p "<src>"]`. (v1 marshals integer + error results — all the
- * corpus's interpret sites return; a non-scalar result reports ERR.) */
-#ifndef JACL_EMIT_ONLY
-static void interp_emit_result(JaclVal v) {
-  if (jacl_is_error(v)) { puts("ERR"); return; }
-  if (jacl_is_i32(v))   { printf("INT %d\n", jacl_as_i32(v)); return; }
-  if (jacl_is_i64(v))   { printf("INT %lld\n", (long long)jacl_as_i64(v)); return; }
-  puts("ERR");
-}
-
-static int run_interp(int argc, char **argv) {
-  /* Slurp the source from stdin. */
-  static char src[1 << 16];
-  size_t n = fread(src, 1, sizeof src - 1, stdin);
-  src[n] = '\0';
-
-  JaclVM *jvm = jacl_vm_new();
-  const char *mode = argc >= 3 ? argv[2] : "default";
-
-  if (!strcmp(mode, "default")) {
-    interp_emit_result(jacl_eval(jvm, src));
-    return 0;
-  }
-
-  /* Sandbox: allowed names are argv[3..]. Build a wrapper that restricts the default prelude to
-   * the allow-list, then interprets the (escaped) source under it. */
-  static char wrap[1 << 17];
-  size_t w = 0;
-  w += (size_t)snprintf(wrap + w, sizeof wrap - w, "mut __jp [interpret-prelude]\n");
-  for (int i = 0; jacl_non_core_builtins[i]; i++) {
-    const char *nm = jacl_non_core_builtins[i];
-    int allowed = 0;
-    for (int a = 3; a < argc; a++) if (!strcmp(nm, argv[a])) { allowed = 1; break; }
-    if (!allowed)
-      w += (size_t)snprintf(wrap + w, sizeof wrap - w,
-                            "set __jp [map-remove $__jp \"%s\"]\n", nm);
-  }
-  w += (size_t)snprintf(wrap + w, sizeof wrap - w, "[interpret $__jp \"");
-  for (size_t i = 0; i < n && w + 2 < sizeof wrap; i++) {
-    char c = src[i];
-    if (c == '\\' || c == '"') wrap[w++] = '\\';
-    wrap[w++] = c;
-  }
-  w += (size_t)snprintf(wrap + w, sizeof wrap - w, "\"]\n");
-  interp_emit_result(jacl_eval(jvm, wrap));
-  return 0;
-}
-#endif /* JACL_EMIT_ONLY */
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -614,35 +443,6 @@ static char *jacl_emit__serialize(const char *source, int binary, size_t *out_le
       return emit_err("module `use` is not supported in the browser frontend yet", "");
     }
   }
-#ifndef JACL_EMIT_ONLY
-  /* Static-error oracle: the reference compiler's diagnostics (own re-parse, as in `main`).
-   * Emit-only builds drop this legacy-compiler diagnostic pass — the TEMEN codegen path performs
-   * its own checks and this is what pins compiler.c/vm.c into the build (item 6). */
-  {
-    JaclVM *chk = jacl_vm_new();
-    LexResult ctoks = lexer_lex(source, &chk->arena);
-    ParseResult cparse = parser_parse(ctoks, &chk->arena);
-    if (!ctoks.error_count && !cparse.error_count) {
-      ExpandState es;
-      memset(&es, 0, sizeof(es));
-      jacl_ctx_saved_t macro_saved;
-      jacl_ctx_save(&macro_saved);
-      jacl_context_t *macro_ctx = jacl_ctx_new(NULL);
-      es.ctx = macro_ctx;
-      CompileResult cr = compiler_compile(cparse, &chk->arena, &chk->intern_table, &chk->vm.heap,
-                                          chk->persistent_struct_registry, &es, JACL_NIL,
-                                          &chk->persistent_arities, &chk->arena);
-      jacl_ctx_destroy(macro_ctx);
-      es.ctx = NULL;
-      jacl_ctx_restore(macro_saved);
-      if (cr.error_count > 0) {
-        char *out = emit_err("", cr.error_message ? cr.error_message : "compile error");
-        arena_destroy(&arena);
-        return out; /* chk leaked deliberately (its arena may back the message), as in `main` */
-      }
-    }
-  }
-#endif /* JACL_EMIT_ONLY */
   { const char *me = expand_macros_inplace(parse.nodes, parse.count, &arena);
     if (me) { char *o = emit_err("macro error: ", me); arena_destroy(&arena); return o; } }
   { /* jacl #117: the typer's verdict is a compile error, not a note nobody reads. */
@@ -742,10 +542,6 @@ int main(int argc, char **argv) {
 #ifdef JACL_STAGE_ON_TEMEN_BUILD
   jacl_install_temen_stage_hook();
 #endif
-  /* `--interp <mode> [names…]`: the host backend of the interp capability (reads stdin). */
-#ifndef JACL_EMIT_ONLY
-  if (argc >= 2 && !strcmp(argv[1], "--interp")) return run_interp(argc, argv);
-#endif
   /* Output format. The default is the **binary** temen-encode container (guest-JIT staging
    * item 7 — the interchange format the harness decodes with `temen_encode::decode_module`,
    * no parse round-trip). `--text` restores the human/golden temen-text form. */
@@ -792,59 +588,9 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < parse.count; i++)
     if (parse.nodes[i]->type == AST_USE) { is_module_program = 1; break; }
 
-#ifndef JACL_EMIT_ONLY
   if (is_module_program && file_path) {
-    char abs_path[4096];
-    if (!realpath(file_path, abs_path)) {
-      fprintf(stderr, "module not found: %s\n", file_path);
-      return 1;
-    }
-    JaclVM *mvm = jacl_vm_new();
-    ProgramResult prog =
-        jacl_compile_program(abs_path, &mvm->arena, &mvm->intern_table, &mvm->vm.heap);
-    if (prog.error_count > 0) {
-      fprintf(stderr, "%s\n", prog.error_message ? prog.error_message : "compile error");
-      return 1;   /* mvm leaked deliberately: its arena may back prog.error_message */
-    }
-    /* Compile the whole import graph as one flat program (deps first, root last). */
-    cg_nodes = combine_modules(&prog, &arena, &cg_count);
-  } else
-  /* Static-error oracle: run the old VM's full compiler purely for its compile-time
-   * diagnostics (typed def/set/arith/proc-arg/convert mismatches, struct/ctx/buf/
-   * generator/typed-closure conformance, …). Every corpus program is written for the
-   * old VM, so the compiler accepts each passing case and rejects each `# expect-error`
-   * case with its canonical message — exactly the accept/reject the TEMEN backend should
-   * mirror. On rejection we surface the message and stop before codegen.
-   *
-   * The compiler runs on its OWN re-lexed/re-parsed AST (a second parse into chk's
-   * arena): both the compiler's conformance pass and the TEMEN codegen mutate their AST
-   * in place, so sharing one tree cross-contaminates them. Isolating the two parses
-   * lets the compiler give its canonical message while codegen still sees pristine
-   * nodes. */
-  {
-    JaclVM *chk = jacl_vm_new();
-    LexResult ctoks = lexer_lex(src, &chk->arena);
-    ParseResult cparse = parser_parse(ctoks, &chk->arena);
-    if (!ctoks.error_count && !cparse.error_count) {
-      ExpandState es;
-      memset(&es, 0, sizeof(es));
-      jacl_ctx_saved_t macro_saved;
-      jacl_ctx_save(&macro_saved);
-      jacl_context_t *macro_ctx = jacl_ctx_new(NULL);
-      es.ctx = macro_ctx;
-      CompileResult cr = compiler_compile(cparse, &chk->arena, &chk->intern_table,
-                                          &chk->vm.heap, chk->persistent_struct_registry,
-                                          &es, JACL_NIL, &chk->persistent_arities, &chk->arena);
-      jacl_ctx_destroy(macro_ctx);
-      es.ctx = NULL;
-      jacl_ctx_restore(macro_saved);
-      if (cr.error_count > 0) {
-        fprintf(stderr, "%s\n", cr.error_message ? cr.error_message : "compile error");
-        return 1;   /* chk leaked deliberately: its arena may back cr.error_message */
-      }
-    }
+    (void)file_path;
   }
-#endif /* JACL_EMIT_ONLY */
 
   /* Macro expansion: rewrite compile-time macro call sites (prelude + user `defmacro`s)
    * into their expansions, exactly as the reference compiler does before codegen. Runs on
