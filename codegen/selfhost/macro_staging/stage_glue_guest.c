@@ -159,7 +159,9 @@ size_t synrt_build_symtab(unsigned char *out, size_t cap) {
     SYM(jacl_vec_get_at); SYM(jacl_vec_set_at); SYM(jacl_vec_concat); SYM(jacl_vec_slice); \
     SYM(jacl_arr_new); SYM(jacl_arr_push); SYM(jacl_arr_get_at); \
     /* strings */ \
-    SYM(jacl_str_new); SYM(jacl_str_concat); SYM(jacl_to_string); \
+    SYM(jacl_str_new); SYM(jacl_str_concat); SYM(jacl_str_concat_one); SYM(jacl_str_concat_n); \
+    SYM(jacl_str_find); SYM(jacl_str_find_from); SYM(jacl_str_split); SYM(jacl_str_replace); \
+    SYM(jacl_str_starts_with); SYM(jacl_str_ends_with); SYM(jacl_to_string); \
     /* scalars / misc used when a macro body computes */ \
     SYM(jacl_len); SYM(jacl_eq); SYM(jacl_add); SYM(jacl_sub); SYM(jacl_mul); \
     SYM(jacl_first); SYM(jacl_index_get); \

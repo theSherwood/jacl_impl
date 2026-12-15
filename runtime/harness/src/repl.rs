@@ -124,8 +124,9 @@ fn symtab_source(names: &[String]) -> String {
     s
 }
 
-/// The shell's runtime, translated as a link unit: jaclrt, the compiler, and the REPL.
-pub fn translate_shell_runtime() -> temen_llvm::Translated {
+/// The shell's runtime, translated as a link unit: jaclrt, the compiler, and the REPL, with
+/// optional link-time application export names added to the REPL symbol table (#291).
+pub fn translate_shell_runtime_with_exports(extra_exports: &[&str]) -> temen_llvm::Translated {
     let tag = format!("{}_{:?}", std::process::id(), std::thread::current().id());
     let tag: String = tag
         .chars()
@@ -192,6 +193,9 @@ pub fn translate_shell_runtime() -> temen_llvm::Translated {
 
     let mut names = runtime_functions(&rt);
     names.extend(BRIDGE.iter().map(|n| n.to_string()));
+    names.extend(extra_exports.iter().map(|n| n.to_string()));
+    names.sort();
+    names.dedup();
     std::fs::write(out("symtab.c"), symtab_source(&names)).expect("write the symbol table");
     clang(
         &out("symtab.c").to_string_lossy(),
@@ -221,8 +225,53 @@ pub fn translate_shell_runtime() -> temen_llvm::Translated {
     t
 }
 
+/// The shell's runtime, translated as a link unit: jaclrt, the compiler, and the REPL.
+pub fn translate_shell_runtime() -> temen_llvm::Translated {
+    translate_shell_runtime_with_exports(&[])
+}
+
 /// The JACL program at `path` linked with the shell's runtime: a child image a vat spawns
 /// (`child`), or a root program; and its window's size, log2.
 pub fn shell_image(path: &Path, child: bool) -> Result<(temen_ir::Module, u8), String> {
     crate::link_image(crate::emit_program(path)?, translate_shell_runtime(), child)
+}
+
+/// Like [`shell_image`], linking extra `units` (e.g., application C/Nim units) and exposing
+/// `extra_exports` to `repl-eval` lines (#291).
+pub fn shell_image_with_app(
+    path: &Path,
+    extra_units: Vec<temen_ir::LinkUnit>,
+    extra_exports: &[&str],
+    child: bool,
+) -> Result<(temen_ir::Module, u8), String> {
+    let program = crate::emit_program(path)?;
+    let rt = translate_shell_runtime_with_exports(extra_exports);
+    let mut units = vec![temen_ir::LinkUnit {
+        module: rt.module,
+        exports: rt.exports,
+        ..Default::default()
+    }];
+    units.extend(extra_units);
+    units.push(temen_ir::LinkUnit {
+        module: program,
+        exports: vec![("__jacl_entry".to_string(), 0)],
+        ..Default::default()
+    });
+    let linked = crate::link(&units).map_err(|e| format!("link: {e:?}"))?;
+    let entry = linked
+        .resolve_export("__jacl_entry")
+        .ok_or("no entry after link")?;
+    let mut image = if child {
+        temen_ir::synth_manifest_child_start(linked, entry, true)
+    } else {
+        temen_ir::synth_manifest_start(linked, entry, true)
+    }
+    .map_err(|e| format!("entry: {e}"))?;
+    let _ = crate::prune_linked_image(&mut image, &[])?;
+    let log2 = image
+        .memory
+        .as_ref()
+        .map(|m| m.size_log2)
+        .ok_or("no memory after link")?;
+    Ok((image, log2))
 }

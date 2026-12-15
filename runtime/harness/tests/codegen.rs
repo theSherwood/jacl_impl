@@ -1796,6 +1796,17 @@ fn concat_joins_a_non_string_as_its_string_form() {
     assert_eq!(String::from_utf8_lossy(&stdout), "[0] connected\na1truenilb\nxy\n");
 }
 
+const STRING_OPS_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/string_ops.jacl");
+
+#[test]
+fn string_search_split_replace_and_variadic_concat() {
+    // #261 + #336: find (grapheme offsets), split, replace, starts-with?, ends-with?, and
+    // variadic concat (0..N args, single-alloc chunks) across interpreter and JIT.
+    let (ret, stdout) = run_jacl_file(STRING_OPS_JACL);
+    assert!(!is_jacl_error(ret), "string_ops.jacl failed (0x{:016x})", ret as u64);
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+}
+
 const EARLY_RETURN_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/early_return.jacl");
 
 #[test]
@@ -3048,7 +3059,7 @@ const PANE_SCRIPT: &[(&str, &str, usize)] = &[
     // Ctrl-Z, once the view has changed in the foreground.
     ("\x1a", "dangling: none", 1),
     ("add f1 use c\r", "job 1 stopped", 1),
-    ("fg\r", "added f1", 2),
+    ("fg\r", "job 1 has output waiting", 1),
     ("quit\r", "dangling: f1 c", 1),
 ];
 
@@ -3091,8 +3102,9 @@ fn a_jacl_program_runs_in_a_terminal_pane() {
         );
         // The view, live: the definition added in the foreground shows at once.
         assert!(at("dangling: f0 b") < at("dangling: none"), "{backend:?}");
-        // In the background the job's output waits for `fg`: no frame the terminal drew before
-        // the one that shows the job continued shows it. Compared by frame, not by place in the
+        // In the background the job's output waits for `fg`: the job actively produces output
+        // while stopped (signaled by "job 1 has output waiting") and no frame before the one
+        // that shows the job continued shows it (#278). Compared by frame, not by place in the
         // stream: a frame that shows both draws the job's block, above, first.
         let frame = |s: &str| {
             frames
@@ -3100,7 +3112,8 @@ fn a_jacl_program_runs_in_a_terminal_pane() {
                 .position(|f| f.contains(s))
                 .unwrap_or_else(|| panic!("{backend:?}: no frame shows {s:?}: {out:?}"))
         };
-        assert!(frame("job 1 stopped") < frame("job 1 continued"), "{backend:?}");
+        assert!(frame("job 1 stopped") < frame("job 1 has output waiting"), "{backend:?}");
+        assert!(frame("job 1 has output waiting") < frame("job 1 continued"), "{backend:?}");
         assert!(
             frame("job 1 continued") <= frame("dangling: f1 c"),
             "{backend:?}: shown while stopped: {frames:?}"

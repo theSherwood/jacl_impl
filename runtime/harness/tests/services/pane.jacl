@@ -135,7 +135,10 @@ proc forward {s, b, r, fg} {
   def t [map-get $s "t"]
   mut x [read $r 4096]
   while [!= $x $nil] {
-    while [not [deref $fg]] { sleep 0.005 }
+    if [not [deref $fg]] {
+      say $s "job 1" 0 "job 1 has output waiting\n"
+      while [not [deref $fg]] { sleep 0.005 }
+    }
     lock $s
     ok [transcript-write $t $b [buf-string $x]]
     ok [transcript-flush $t]

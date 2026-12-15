@@ -119,12 +119,6 @@ proc word-char? {c} {
   }
 }
 
-## Whether string S starts with prefix P.
-proc starts-with? {s, p} {
-  def pl [length $p]
-  if [< [length $s] $pl] { $false } else { [== [slice $s 0 $pl] $p] }
-}
-
 ## Flattens newlines in S to spaces for clean single-line block headers.
 proc flat-header {s} {
   mut out ""

@@ -14,16 +14,16 @@ int run(int n) {
   make_garbage(n);               /* n non-interned heap strings, dropped */
 
   long before = jacl_live_count();   /* survivor + n */
+  if (before != n + 1) return -1;
   jacl_gc_collect();
   long after = jacl_live_count();    /* survivor only (interned ⇒ rooted by the table) */
-
-  int ok = (before == n + 1) && (after == 1);
+  if (after != 1) return -2;
 
   /* re-interning the same key must NOT allocate — it was kept alive in the table */
   jacl_str_intern("the-survivor-key-string", 23);
-  ok = ok && (jacl_live_count() == 1);
+  if (jacl_live_count() != 1) return -3;
 
-  return ok ? 707 : -1;
+  return 707;
 }
 
 __attribute__((noinline)) static void intern_survivor(void) {

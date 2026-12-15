@@ -785,6 +785,9 @@ typedef enum {
   HEAD_SET_TAINT, HEAD_CLEAR_TAINT, HEAD_TAINTED_Q, HEAD_TAINT_ORIGIN,
   HEAD_SET_SECRET, HEAD_CLEAR_SECRET, HEAD_SECRET_Q, HEAD_SECRET_ORIGIN,
 
+  /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
+  HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 

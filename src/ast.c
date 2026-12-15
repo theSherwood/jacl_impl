@@ -208,6 +208,9 @@ typedef enum {
   HEAD_SET_TAINT, HEAD_CLEAR_TAINT, HEAD_TAINTED_Q, HEAD_TAINT_ORIGIN,
   HEAD_SET_SECRET, HEAD_CLEAR_SECRET, HEAD_SECRET_Q, HEAD_SECRET_ORIGIN,
 
+  /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
+  HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -274,6 +277,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "home", 4) == 0) return HEAD_HOME;
       if (memcmp(s, "caps", 4) == 0) return HEAD_CAPS;
       if (memcmp(s, "bins", 4) == 0) return HEAD_BINS;
+      if (memcmp(s, "find", 4) == 0) return HEAD_STR_FIND;
       return HEAD_NONE;
     case 5:
       if (memcmp(s, "while", 5) == 0) return HEAD_WHILE;
@@ -286,6 +290,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "print", 5) == 0) return HEAD_PRINT;
       if (memcmp(s, "slice", 5) == 0) return HEAD_SLICE;
       if (memcmp(s, "index", 5) == 0) return HEAD_INDEX;
+      if (memcmp(s, "split", 5) == 0) return HEAD_SPLIT;
       if (memcmp(s, "error", 5) == 0) return HEAD_ERROR;
       if (memcmp(s, "atom?", 5) == 0) return HEAD_ATOM_Q;
       if (memcmp(s, "done?", 5) == 0) return HEAD_DONE_Q;
@@ -342,6 +347,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "map-set", 7) == 0) return HEAD_MAP_SET;
       if (memcmp(s, "future?", 7) == 0) return HEAD_FUTURE_Q;
       if (memcmp(s, "collect", 7) == 0) return HEAD_COLLECT;
+      if (memcmp(s, "replace", 7) == 0) return HEAD_REPLACE;
       if (memcmp(s, "tui-new", 7) == 0) return HEAD_TUI_NEW;
       if (memcmp(s, "tui-put", 7) == 0) return HEAD_TUI_PUT;
       if (memcmp(s, "tui-key", 7) == 0) return HEAD_TUI_KEY;
@@ -414,6 +420,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mux-finish", 10) == 0) return HEAD_MUX_FINISH;
       if (memcmp(s, "tui-button", 10) == 0) return HEAD_TUI_BUTTON;
       if (memcmp(s, "set-secret", 10) == 0) return HEAD_SET_SECRET;
+      if (memcmp(s, "ends-with?", 10) == 0) return HEAD_ENDS_WITH;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -443,6 +450,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "handler-open", 12) == 0) return HEAD_HANDLER_OPEN;
       if (memcmp(s, "service-send", 12) == 0) return HEAD_SERVICE_SEND;
       if (memcmp(s, "region-close", 12) == 0) return HEAD_REGION_CLOSE;
+      if (memcmp(s, "starts-with?", 12) == 0) return HEAD_STARTS_WITH;
       if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
       if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;

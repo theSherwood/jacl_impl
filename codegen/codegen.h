@@ -46,6 +46,8 @@ typedef struct TemenReplEnv {
   /* Optional O(1) FNV-1a open-addressing index over `globals` (1-based indices, 0 = empty;
    * NULL/0 falls back to linear scan so existing brace initializers stay valid). */
   const uint32_t *global_ht; uint32_t global_ht_mask;
+  /* Prior `extern` declarations persisted across REPL lines (#291). */
+  struct AstNode **externs; uint32_t nexterns;
 } TemenReplEnv;
 
 /* Compile one REPL line to a unit the shell installs (temen §22 `install`) and calls on its own
