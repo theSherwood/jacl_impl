@@ -95,6 +95,9 @@ static inline bool jaclrt_is_heap(JaclVal v) {
   return (JACL_HEAP_TAG_MASK >> jaclrt_type_index(v)) & 1u;
 }
 static inline bool jaclrt_is_error(JaclVal v) { return (v & JACL_FLAG_ERROR) != 0; }
+static inline bool jaclrt_is_tainted(JaclVal v) { return (v & JACL_FLAG_TAINTED) != 0; }
+static inline bool jaclrt_is_secret(JaclVal v) { return (v & JACL_FLAG_SECRET) != 0; }
+static inline uint64_t jaclrt_data_flags(JaclVal v) { return v & (JACL_FLAG_TAINTED | JACL_FLAG_SECRET); }
 static inline JaclVal jaclrt_set_error(JaclVal v) { return v | JACL_FLAG_ERROR; }
 static inline JaclVal jaclrt_error(void) { return JACL_NIL | JACL_FLAG_ERROR; }
 
@@ -380,6 +383,16 @@ uint32_t jacl_map_entries(JaclVal m, JaclVal *ks, JaclVal *vs, uint32_t cap);
 JaclVal jacl_is_error_v(JaclVal v);                /* error? -> bool */
 JaclVal jacl_error_new(JaclVal v);                 /* [error V]: set the error flag */
 JaclVal jacl_error_val(JaclVal v);                 /* payload with the error flag cleared */
+JaclVal jacl_set_taint_v(JaclVal v);               /* [set-taint V]: mark value tainted */
+JaclVal jacl_set_taint_v2(JaclVal v, JaclVal p);   /* [set-taint V PROVENANCE] */
+JaclVal jacl_clear_taint_v(JaclVal v);             /* [clear-taint V]: clear taint flag */
+JaclVal jacl_clear_taint_v2(JaclVal v, JaclVal p); /* [clear-taint V REASON] */
+JaclVal jacl_is_tainted_v(JaclVal v);              /* [tainted? V] -> bool */
+JaclVal jacl_set_secret_v(JaclVal v);              /* [set-secret V]: mark value secret */
+JaclVal jacl_set_secret_v2(JaclVal v, JaclVal p);  /* [set-secret V PROVENANCE] */
+JaclVal jacl_clear_secret_v(JaclVal v);            /* [clear-secret V]: clear secret flag */
+JaclVal jacl_clear_secret_v2(JaclVal v, JaclVal p);/* [clear-secret V REASON] */
+JaclVal jacl_is_secret_v(JaclVal v);               /* [secret? V] -> bool */
 JaclVal jacl_struct_new(JaclVal typename_, JaclVal nfields);
 JaclVal jacl_struct_init_field(JaclVal s, JaclVal idx, JaclVal name, JaclVal value);
 JaclVal jacl_struct_get(JaclVal s, JaclVal name);
@@ -450,6 +463,7 @@ JaclVal jacl_tui_list(JaclVal t, JaclVal id, JaclVal rect, JaclVal items, JaclVa
 JaclVal jacl_tui_table(JaclVal t, JaclVal id, JaclVal rect, JaclVal headers, JaclVal widths,
                        JaclVal rows, JaclVal state);
 JaclVal jacl_tui_input(JaclVal t, JaclVal id, JaclVal rect, JaclVal buf, JaclVal state);
+JaclVal jacl_tui_password(JaclVal t, JaclVal id, JaclVal rect, JaclVal buf, JaclVal state);
 JaclVal jacl_tui_button(JaclVal t, JaclVal id, JaclVal rect, JaclVal label);
 JaclVal jacl_tui_key(JaclVal t);
 JaclVal jacl_tui_present(JaclVal t, JaclVal region);

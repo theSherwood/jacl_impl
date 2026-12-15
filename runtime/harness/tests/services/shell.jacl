@@ -328,10 +328,57 @@ proc say {t, line, n, text} {
 proc show-ov {t, line, n, v, ov, ov-fg} {
   def b [transcript-block $t $line $n $nil]
   ok $b
-  ## A value the values schema cannot carry (a closure) is shown as its text.
-  if [error? [transcript-push $t $b $v]] { ok [transcript-push $t $b [to-string $v]] }
+  ## Secret values never cross into the persisted transcript (#124, unir#681).
+  if [secret? $v] {
+    ok [transcript-push $t $b "[secret]"]
+  } else {
+    ## A value the values schema cannot carry (a closure) is shown as its text.
+    if [error? [transcript-push $t $b $v]] { ok [transcript-push $t $b [to-string $v]] }
+  }
   ok [transcript-end $t $b]
   if [> [length $ov] 0] { ok [transcript-overlay $t $b $ov $ov-fg 0 $STY-DIM] }
+}
+
+## Volatile RAM-only secret prompt over pane P (`unir#682`, `jacl_impl#124`): switches the pane's
+## `prompt` substream to masked bullet mode without touching `~shell/line` or history, reads keys
+## from IN until Enter (or Ctrl-C / Escape to cancel), exits prompt mode, and returns the secret
+## tagged with `JACL_FLAG_SECRET` (or nil if cancelled).
+proc read-secret-on {p, in, label} {
+  assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" 0]]] $nil]
+  mut buf ""
+  mut done $false
+  mut cancelled $false
+  while [not $done] {
+    def evs [deref $in]
+    if [> [length $evs] 0] {
+      def e [index $evs 0]
+      reset $in [vec-slice $evs 1 [length $evs]]
+      if [map-has $e "keys"] {
+        def k [map-get $e "keys"]
+        if [== $k "Enter"] {
+          set done $true
+        } elif [== $k "Escape"] {
+          set cancelled $true
+          set done $true
+        } elif [== $k "Backspace"] {
+          if [> [length $buf] 0] {
+            set buf [slice $buf 0 [- [length $buf] 1]]
+            assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
+          }
+        } elif [map-has $k "Char"] {
+          def ch [char-of [map-get $k "Char"]]
+          if [> [length $ch] 0] {
+            set buf [concat $buf $ch]
+            assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
+          }
+        }
+      }
+    } else {
+      sleep 0.005
+    }
+  }
+  assert [== [service-send $p [map "prompt" [map "active" $false "label" "" "count" 0]]] $nil]
+  if $cancelled { $nil } else { [set-secret $buf] }
 }
 
 ## What the subscription EVENTS hears, a block of the transcript T for each burst, typed under
@@ -357,7 +404,7 @@ proc hear {t, events, synced} {
 
 ## Starts SRC as job N, LINE its command: a task whose output goes to the job's place in the
 ## transcript T and whose input is the pane's events while the shell waits for it, reaching the
-## shell's sessions SV (`store`, `mount`) through its context.
+## shell's sessions SV (`store`, `mount`, `vault`, `pane`) through its context.
 proc start {t, sv, line, src, n, quiet} {
   def hdr [flat-header $line]
   def s [transcript-job $t $hdr $n]
@@ -365,8 +412,10 @@ proc start {t, sv, line, src, n, quiet} {
   def in [atom [vec]]
   def store [map-get $sv "store"]
   def mount [map-get $sv "mount"]
+  def vault [map-get $sv "vault"]
+  def pane [map-get $sv "pane"]
   def t0 [now-ns]
-  def f [with-ctx {out $s; in $in; store $store; mount $mount} { spawn { repl-eval $src } }]
+  def f [with-ctx {out $s; in $in; store $store; mount $mount; vault $vault; pane $pane} { spawn { repl-eval $src } }]
   map "f" $f "s" $s "in" $in "line" $hdr "stopped" $false "quiet" $quiet "t0" $t0
 }
 
@@ -472,10 +521,13 @@ proc main {} {
   def heard [service "events" "n"]
   def synced [if [error? $heard] { $heard } else { [service-schema $heard "events"] }]
   def events [if [error? $synced] { $nil } else { $heard }]
-  def sv [map "store" $s "mount" $mount]
+  ## Optional encrypted secret vault (`sec/vault`, unir#683): -1 when not granted.
+  def vsvc [service "sec/vault"]
+  def vault [if [error? $vsvc] { -1 } else { $vsvc }]
+  def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p]
   def bin-names [list-bins]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
-  assert [not [error? [repl-eval "ctx i32 store -1; ctx i32 mount -1"]]]
+  assert [not [error? [repl-eval "ctx i32 store -1; ctx i32 mount -1; ctx i32 vault -1; ctx i32 pane -1"]]]
   ## The commands and then the profile, evaluated here, before the first prompt: what they define
   ## every line sees, and what fails in one shows as a block.
   for [vec "~shell/commands" "profile"] doc {

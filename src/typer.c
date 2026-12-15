@@ -4512,6 +4512,8 @@ static void typer__infer_cmd_named(TyperCtx* tc, AstNode* node, AstNode* head) {
     { HEAD_ATOM_Q,      TYPE_BOOL   },
     { HEAD_FUTURE_Q,    TYPE_BOOL   },
     { HEAD_ERROR_Q,     TYPE_BOOL   },
+    { HEAD_TAINTED_Q,   TYPE_BOOL   },
+    { HEAD_SECRET_Q,    TYPE_BOOL   },
     { HEAD_BOX_Q,       TYPE_BOOL   },
     { HEAD_MAP_HAS,     TYPE_BOOL   },
     { HEAD_AMP_AMP,     TYPE_BOOL   },

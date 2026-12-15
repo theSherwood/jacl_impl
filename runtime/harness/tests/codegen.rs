@@ -3215,3 +3215,16 @@ fn map_ops_guard_against_non_map_values() {
     let (_, out) = run_jacl_file(path);
     assert_eq!(String::from_utf8_lossy(&out), want);
 }
+
+#[test]
+fn secret_taint_flags_end_to_end() {
+    // #124: taint/secret producers, scrubbers, predicates, propagation, V3 coercion refusal,
+    // `[secret]` output redaction, and `write-file`/`append-file` refusal.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/secret_taint_flags.jacl");
+    let src = std::fs::read_to_string(path).expect("read secret_taint_flags.jacl");
+    let want: String =
+        src.lines().filter_map(|l| l.strip_prefix("# expect: ")).map(|l| format!("{l}\n")).collect();
+    let (_, out) = run_jacl_file(path);
+    assert_eq!(String::from_utf8_lossy(&out), want);
+}
+

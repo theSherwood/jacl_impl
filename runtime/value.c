@@ -44,6 +44,7 @@ typedef struct {
   uint8_t *buf;        /* NULL while sizing */
   uint64_t len;        /* the frame's length so far: where the next segment goes */
   JaclVal err;         /* why the value cannot cross, once it cannot */
+  int allow_secret;    /* 1 only for typed unir services; 0 (fail-closed) for pipes/transcripts */
 } JvEnc;
 
 static JaclVal jv_err(const char *what, JaclVal v) {
@@ -92,11 +93,25 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
     e->err = jv_err("value: nested too deeply to cross", JACL_NIL);
     return;
   }
-  if (jacl_is_flagged(v)) {
+  if (jaclrt_is_tainted(v)) {
     e->err = jv_err("value: a tainted or secret value cannot cross", JACL_NIL);
     return;
   }
   uint64_t u = at + 8;   /* the union, where a payload goes (depth + 1) */
+  if (jaclrt_is_secret(v)) {
+    if (!e->allow_secret) {
+      e->err = jv_err("value: a tainted or secret value cannot cross", JACL_NIL);
+      return;
+    }
+    /* Typed unir service boundary: wrap in `Secret([inner])` so unir's `Dynamic::Secret`
+     * bridge only accepts it when the target schema field is `Type::Secret(T)`. */
+    jv_put_le(e, at, jv_Value_Secret, 1);
+    int prev = e->allow_secret;
+    e->allow_secret = 0;
+    jv_put(e, jacl_clear_secret_v(v), jv_segment(e, u, JV_HEAD, 1), depth + 2);
+    e->allow_secret = prev;
+    return;
+  }
   if (jaclrt_is_error(v)) {
     /* Its payload as a one-element list<Value>. */
     jv_put_le(e, at, jv_Value_Error, 1);
@@ -189,31 +204,44 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
 }
 
 /* The size of `v`'s encoding, or 0 with `*err` set if it cannot cross. */
-static uint64_t jv_size(JaclVal v, JaclVal *err) {
-  JvEnc e = {0, JV_HEAD, JACL_NIL};
+static uint64_t jv_size_ex(JaclVal v, int allow_secret, JaclVal *err) {
+  JvEnc e = {0, JV_HEAD, JACL_NIL, allow_secret};
   jv_put(&e, v, 0, 0);
   *err = e.err;
   return jaclrt_is_nil(e.err) ? e.len : 0;
 }
 
-/* Encodes `v` into `buf`, which holds `jv_size(v)` zeroed bytes. */
-static void jv_write(JaclVal v, uint8_t *buf) {
-  JvEnc e = {buf, JV_HEAD, JACL_NIL};
+/* Encodes `v` into `buf`, which holds `jv_size_ex(v, allow_secret, ...)` zeroed bytes. */
+static void jv_write_ex(JaclVal v, int allow_secret, uint8_t *buf) {
+  JvEnc e = {buf, JV_HEAD, JACL_NIL, allow_secret};
   jv_put(&e, v, 0, 0);
 }
 
-/* Encodes `v` into `buf` of `cap` bytes: its length, or 0 with `*err` set (it cannot cross,
- * or it takes more than `cap`). */
-static uint64_t jv_encode_into(JaclVal v, uint8_t *buf, uint64_t cap, JaclVal *err) {
-  uint64_t n = jv_size(v, err);
+static uint64_t jv_size(JaclVal v, JaclVal *err) { return jv_size_ex(v, 0, err); }
+static void jv_write(JaclVal v, uint8_t *buf) { jv_write_ex(v, 0, buf); }
+
+static uint64_t jv_encode_into_ex(JaclVal v, int allow_secret, uint8_t *buf, uint64_t cap, JaclVal *err) {
+  uint64_t n = jv_size_ex(v, allow_secret, err);
   if (!n) return 0;
   if (n > cap) {
     *err = jacl_error_msg_i("value: too large for its frame, bytes: ", (int32_t)(n > 0x7FFFFFFF ? 0x7FFFFFFF : n));
     return 0;
   }
   memset(buf, 0, n);
-  jv_write(v, buf);
+  jv_write_ex(v, allow_secret, buf);
   return n;
+}
+
+/* Encodes `v` into `buf` of `cap` bytes (fail-closed for secret values: pipes, channels,
+ * transcripts, embedded caps). */
+static uint64_t jv_encode_into(JaclVal v, uint8_t *buf, uint64_t cap, JaclVal *err) {
+  return jv_encode_into_ex(v, 0, buf, cap, err);
+}
+
+/* Encodes `v` for a typed unir service call/send, permitting `JACL_FLAG_SECRET` values to
+ * travel as `jv_Value_Secret` (accepted by unir only for `Type::Secret(T)` schema fields). */
+static uint64_t jv_encode_into_service(JaclVal v, uint8_t *buf, uint64_t cap, JaclVal *err) {
+  return jv_encode_into_ex(v, 1, buf, cap, err);
 }
 
 /* ---- decoding (verified frames only) ---- */
@@ -290,6 +318,10 @@ static JaclVal jv_get(const uint8_t *f, uint64_t at) {
       keep[2] = jacl_int_result((int64_t)tid);
       keep[0] = jacl_map_set(keep[0], keep[1], keep[2]);
       JACL_KEEP_RETURN(keep, keep[0]);
+    }
+    case jv_Value_Secret: {
+      if (jv_le(u + 4, 4) != 1) return jv_err("value: a secret must carry one payload", JACL_NIL);
+      return jacl_set_secret_v(jv_get(f, jv_le(u, 4)));
     }
   }
   return jv_err("value: unknown variant", JACL_NIL);   /* unreachable once verified */

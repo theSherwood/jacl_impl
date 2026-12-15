@@ -144,6 +144,7 @@ JaclVal jacl_read_file(JaclVal path) {
 JaclVal jacl_write_file(JaclVal content, JaclVal path) {
   if (jaclrt_is_error(content)) return content;
   if (jaclrt_is_error(path)) return path;
+  if (jaclrt_is_secret(content)) return jaclrt_error();
   if (!jaclrt_is_string(path) || !jaclrt_is_string(content)) return jaclrt_error();
   if (jacl_fs_granted()) return jacl_fscap_write_file(content, path);
   if (!jacl_vfs_parent_ok(path)) return jaclrt_error();
@@ -157,6 +158,7 @@ JaclVal jacl_write_file(JaclVal content, JaclVal path) {
 JaclVal jacl_append_file(JaclVal content, JaclVal path) {
   if (jaclrt_is_error(content)) return content;
   if (jaclrt_is_error(path)) return path;
+  if (jaclrt_is_secret(content)) return jaclrt_error();
   if (!jaclrt_is_string(path) || !jaclrt_is_string(content)) return jaclrt_error();
   if (jacl_fs_granted()) return jacl_fscap_append_file(content, path);
   for (;;) {
@@ -266,6 +268,10 @@ JaclVal jacl_print(JaclVal v) {
    * repr, flag cleared) — matches the old VM's error display. Checked before the tag
    * dispatch since the flag is orthogonal to the value's type index. */
   if (jaclrt_is_error(v)) {
+    if (jaclrt_is_secret(v)) {
+      jacl_out("<error: [secret]>\n", 18);
+      return jaclrt_nil();
+    }
     JaclVal payload = jacl_error_val(v);
     JaclVal s = jacl_to_string(payload);
     char sb[1024];
@@ -275,6 +281,10 @@ JaclVal jacl_print(JaclVal v) {
     jacl_out("<error: ", 8);
     jacl_out(sb, (long)len);
     jacl_out(">\n", 2);
+    return jaclrt_nil();
+  }
+  if (jaclrt_is_secret(v)) {
+    jacl_out("[secret]\n", 9);
     return jaclrt_nil();
   }
   uint32_t t = jacl_tag_of(v);

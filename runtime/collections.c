@@ -48,14 +48,14 @@ __attribute__((noinline)) JaclVal jacl_vec_empty(void) {
 __attribute__((noinline)) JaclVal jacl_vec_push(JaclVal vec, JaclVal elem) {
   JACL_ROOTS_2(vec, elem);
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
-  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_push_back(r, elem));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_push_back(r, elem)) | jaclrt_data_flags(vec);
   JACL_ROOTS_END();
   return res;
 }
 __attribute__((noinline)) JaclVal jacl_vec_get(JaclVal vec, uint32_t idx) {
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
   jvec_get_result g = jvec_get(r, idx);
-  return g.found ? g.value : JACL_NIL;
+  return g.found ? (g.value | jaclrt_data_flags(vec)) : JACL_NIL;
 }
 __attribute__((noinline)) uint32_t jacl_vec_count(JaclVal vec) {
   return jvec_count((jvec_root*)jaclrt_as_ptr(vec));
@@ -87,7 +87,7 @@ static uint32_t jmap_key_hash(JaclVal k) {
   /* A bigint is a pointer, and hashing the pointer would put two equal numbers in different
    * buckets — the exact failure #107 was. It hashes its limbs instead. */
   if (jaclrt_type_index(k) == 0x09) return jacl_big_hash(k);
-  uint64_t x = k;                                  /* scalar: mix the bits (splitmix64-ish) */
+  uint64_t x = k & (JACL_TYPE_MASK | JACL_PAYLOAD_MASK); /* scalar: ignore flag bits, matching jacl_val_equal */
   x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
   return (uint32_t)x;
 }
@@ -114,7 +114,7 @@ __attribute__((noinline)) JaclVal jacl_map_set(JaclVal m, JaclVal key, JaclVal v
   if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JACL_ROOTS_3(m, key, val);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
-  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val)) | jaclrt_data_flags(m);
   JACL_ROOTS_END();
   return res;
 }
@@ -128,7 +128,7 @@ __attribute__((noinline)) JaclVal jacl_map_get(JaclVal m, JaclVal key) {
   if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
   if (!jmap_has(r, key)) return JACL_NIL;
-  return jmap_get(r, key);
+  return jmap_get(r, key) | jaclrt_data_flags(m);
 }
 __attribute__((noinline)) JaclVal jacl_map_remove(JaclVal m, JaclVal key) {
   if (jaclrt_is_error(m)) return m;
@@ -136,7 +136,7 @@ __attribute__((noinline)) JaclVal jacl_map_remove(JaclVal m, JaclVal key) {
   if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
   JACL_ROOTS_2(m, key);
   jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
-  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_unset(r, key));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_unset(r, key)) | jaclrt_data_flags(m);
   JACL_ROOTS_END();
   return res;
 }
@@ -144,10 +144,11 @@ __attribute__((noinline)) JaclVal jacl_map_remove(JaclVal m, JaclVal key) {
 __attribute__((noinline)) JaclVal jacl_vec_set(JaclVal vec, uint32_t idx, JaclVal elem) {
   jvec_root *r = (jvec_root*)jaclrt_as_ptr(vec);
   uint32_t n = jvec_count(r);
+  uint64_t flags = jaclrt_data_flags(vec);
   if (idx < n) {                                   /* in-bounds persistent update */
     JACL_ROOTS_2(vec, elem);
     jvec_root *out = jvec_set(r, idx, elem);
-    JaclVal res = out ? jaclrt_from_ptr(JACL_TAG_VECTOR, out) : jaclrt_error();
+    JaclVal res = out ? (jaclrt_from_ptr(JACL_TAG_VECTOR, out) | flags) : jaclrt_error();
     JACL_ROOTS_END();
     return res;
   }
@@ -160,7 +161,7 @@ __attribute__((noinline)) JaclVal jacl_vec_set(JaclVal vec, uint32_t idx, JaclVa
   for (uint32_t i = n; i < idx; i++) { v = jacl_vec_push(v, JACL_NIL); rf.slots[0] = (int64_t)v; }
   v = jacl_vec_push(v, elem);
   jacl_root_leave(&rf.hdr);
-  return v;
+  return v | flags;
 }
 /* Persistent concatenation of two vectors (dynamic or typed). Anything else is an error, not a
  * root cell to read: `[vec-concat …]` and a spread `..$xs` hand this whatever the program has. */
@@ -169,9 +170,10 @@ __attribute__((noinline)) JaclVal jacl_vec_concat(JaclVal a, JaclVal b) {
   if (jaclrt_is_error(b)) return b;
   uint32_t ta = jaclrt_type_index(a), tb = jaclrt_type_index(b);
   if ((ta != 0x06 && ta != 0x1B) || (tb != 0x06 && tb != 0x1B)) return jaclrt_error();
+  uint64_t flags = jaclrt_data_flags(a) | jaclrt_data_flags(b);
   JACL_ROOTS_2(a, b);
   jvec_root *ra = (jvec_root*)jaclrt_as_ptr(a), *rb = (jvec_root*)jaclrt_as_ptr(b);
-  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_concat(ra, rb));
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_VECTOR, jvec_concat(ra, rb)) | flags;
   JACL_ROOTS_END();
   return res;
 }
@@ -234,7 +236,7 @@ __attribute__((noinline)) JaclVal jacl_arr_get(JaclVal a, uint32_t i) {
   JaclVal *h = arr_hdr(a);
   if (!h) return jaclrt_error();                                  /* not an array */
   if (i >= (uint32_t)jaclrt_as_i32(h[0])) return JACL_NIL;        /* lenient OOB -> nil */
-  return ((JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2])))[i];
+  return ((JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2])))[i] | jaclrt_data_flags(a);
 }
 __attribute__((noinline)) JaclVal jacl_arr_push(JaclVal a, JaclVal v) {
   JaclVal *h = arr_hdr(a);
@@ -261,9 +263,10 @@ __attribute__((noinline)) JaclVal jacl_arr_push(JaclVal a, JaclVal v) {
  * is copied recursively so a `[Buf N [Buf M T]]` is deep by-value. Non-array elements are
  * shared by value (they are immutable JaclVals). A non-array input is returned unchanged. */
 __attribute__((noinline)) JaclVal jacl_arr_copy(JaclVal a) {
-  if (jaclrt_type_index(a) == 0x1E) return jacl_fbuf_copy(a);   /* flat buffer: independent copy */
+  if (jaclrt_type_index(a) == 0x1E) return jacl_fbuf_copy(a) | jaclrt_data_flags(a);   /* flat buffer: independent copy */
   JaclVal *h = arr_hdr(a);
   if (!h) return a;
+  uint64_t flags = jaclrt_data_flags(a);
   uint32_t n = (uint32_t)jaclrt_as_i32(h[0]);
   struct { JaclRootFrame hdr; volatile int64_t slots[2]; } rf;
   rf.slots[0] = (int64_t)a; rf.slots[1] = 0;
@@ -277,7 +280,7 @@ __attribute__((noinline)) JaclVal jacl_arr_copy(JaclVal a) {
     rf.slots[1] = (int64_t)out;
   }
   jacl_root_leave(&rf.hdr);
-  return out;
+  return out | flags;
 }
 __attribute__((noinline)) JaclVal jacl_arr_pop(JaclVal a) {
   JaclVal *h = arr_hdr(a);
@@ -285,7 +288,7 @@ __attribute__((noinline)) JaclVal jacl_arr_pop(JaclVal a) {
   int32_t n = jaclrt_as_i32(h[0]);
   if (n <= 0) return JACL_NIL;                     /* lenient: pop empty -> nil */
   JaclVal *d = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(h[2]));
-  JaclVal v = d[n - 1];
+  JaclVal v = d[n - 1] | jaclrt_data_flags(a);
   d[n - 1] = JACL_NIL;
   h[0] = jaclrt_i32(n - 1);
   return v;

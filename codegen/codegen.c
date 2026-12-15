@@ -5983,9 +5983,20 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_TUI_LIST,   "jacl_tui_list",   5},
       {HEAD_TUI_TABLE,  "jacl_tui_table",  7},
       {HEAD_TUI_INPUT,  "jacl_tui_input",  5},
+      {HEAD_TUI_PASSWORD,"jacl_tui_password",5},
       {HEAD_TUI_BUTTON, "jacl_tui_button", 4},
       {HEAD_TUI_KEY,    "jacl_tui_key",    1},
       {HEAD_TUI_PRESENT,"jacl_tui_present",2},
+      {HEAD_SET_TAINT,  "jacl_set_taint_v",1},
+      {HEAD_SET_TAINT,  "jacl_set_taint_v2",2},
+      {HEAD_CLEAR_TAINT,"jacl_clear_taint_v",1},
+      {HEAD_CLEAR_TAINT,"jacl_clear_taint_v2",2},
+      {HEAD_TAINTED_Q,  "jacl_is_tainted_v",1},
+      {HEAD_SET_SECRET, "jacl_set_secret_v",1},
+      {HEAD_SET_SECRET, "jacl_set_secret_v2",2},
+      {HEAD_CLEAR_SECRET,"jacl_clear_secret_v",1},
+      {HEAD_CLEAR_SECRET,"jacl_clear_secret_v2",2},
+      {HEAD_SECRET_Q,   "jacl_is_secret_v",1},
     };
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&

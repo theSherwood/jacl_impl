@@ -525,6 +525,30 @@ JaclVal jacl_tui_input(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal bufv, JaclVa
   return jaclrt_bool(rc == 1);
 }
 
+/* [tui-password T ID RECT BUF STATE]: masked password input (#124, unir#315); edits UTF-8
+ * bytes in flat u8 buffer BUF in place while rendering every character as a bullet, updating
+ * STATE->len; returns true if text changed. */
+JaclVal jacl_tui_password(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal bufv, JaclVal statev) {
+  unir_tui *t = tui_of(tv);
+  if (!t) return end_err("tui-password", "not an open tui");
+  uint32_t wid = 0, len32 = 0, cap = 0;
+  unir_rect r;
+  if (!tui_widget_id(idv, &wid)) return end_err("tui-password", "invalid widget id");
+  if (!tui_read_rect(rv, &r)) return end_err("tui-password", "expected Rect struct");
+  if (jaclrt_type_index(bufv) != 0x1E || fb_ndims(bufv) != 1 || fb_esize(fb_code(bufv)) != 1)
+    return end_err("tui-password", "expected a flat byte buffer ([Buf N u8])");
+  uint8_t *p = end_bytes(bufv, &cap);
+  if (!p) return end_err("tui-password", "expected a flat byte buffer");
+  if (!tui_struct_u32(statev, "len", &len32) || len32 > cap)
+    return end_err("tui-password", "state must be a struct with field 'len' within buffer");
+  uint64_t len = len32;
+  int64_t rc = unir_tui_password(t, wid, &r, p, cap, &len);
+  if (rc < 0) return end_err("tui-password", "password input failed");
+  JaclVal *slot = tui_struct_slot(statev, "len");
+  if (slot) *slot = jacl_int_result((int64_t)len);
+  return jaclrt_bool(rc == 1);
+}
+
 /* [tui-button T ID RECT LABEL]: draws a button; returns true if pressed. */
 JaclVal jacl_tui_button(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal labelv) {
   unir_tui *t = tui_of(tv);
