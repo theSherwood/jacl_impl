@@ -827,16 +827,21 @@ JaclVal jacl_deep_copy(JaclVal v) {
   if (t == 0x1A) return jacl_arr_copy(v);
   if (t == 0x12) {
     uint64_t flags = jaclrt_data_flags(v);
-    JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(v));
-    JaclVal ns = jacl_struct_new(p[0], p[1]);
+    JACL_KEEP(keep, 3);
+    keep[0] = v;
+    JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
+    keep[1] = jacl_struct_new(p[0], p[1]);
+    p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
     int32_t n = jaclrt_as_i32(p[1]);
     for (int32_t k = 0; k < n; k++) {
-      JaclVal fv = jacl_deep_copy(p[3 + 2 * k]);       /* alloc first, then store */
-      JaclVal *np = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(ns));
+      p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
+      keep[2] = jacl_deep_copy(p[3 + 2 * k]);           /* alloc first, then store */
+      p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
+      JaclVal *np = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[1]));
       np[2 + 2 * k] = p[2 + 2 * k];                     /* field name (shared string) */
-      np[3 + 2 * k] = fv;
+      np[3 + 2 * k] = keep[2];
     }
-    return ns | flags;
+    JACL_KEEP_RETURN(keep, keep[1] | flags);
   }
   return v;
 }
@@ -972,35 +977,39 @@ static void jacl_atom_set_watchers(JaclVal a, JaclVal w) {
  * appended so firing order follows registration order). */
 JaclVal jacl_watch(JaclVal a, JaclVal key, JaclVal cb) {
   if (jaclrt_type_index(a) != 0x0C) return jaclrt_error();
-  JaclVal w = jacl_atom_watchers(a);
-  if (jaclrt_is_nil(w)) w = jacl_vec_empty();
-  uint32_t n = jacl_vec_count(w);
+  JACL_KEEP(keep, 4);
+  keep[0] = a; keep[1] = key; keep[2] = cb;
+  keep[3] = jacl_atom_watchers(keep[0]);
+  if (jaclrt_is_nil(keep[3])) keep[3] = jacl_vec_empty();
+  uint32_t n = jacl_vec_count(keep[3]);
   for (uint32_t i = 0; i + 1 < n; i += 2) {
-    if (jacl_val_equal(jacl_vec_get(w, i), key)) {          /* replace in place */
-      jacl_atom_set_watchers(a, jacl_vec_set(w, i + 1, cb));
-      return jaclrt_nil();
+    if (jacl_val_equal(jacl_vec_get(keep[3], i), keep[1])) { /* replace in place */
+      jacl_atom_set_watchers(keep[0], jacl_vec_set(keep[3], i + 1, keep[2]));
+      JACL_KEEP_RETURN(keep, jaclrt_nil());
     }
   }
-  w = jacl_vec_push(w, key);
-  w = jacl_vec_push(w, cb);
-  jacl_atom_set_watchers(a, w);
-  return jaclrt_nil();
+  keep[3] = jacl_vec_push(keep[3], keep[1]);
+  keep[3] = jacl_vec_push(keep[3], keep[2]);
+  jacl_atom_set_watchers(keep[0], keep[3]);
+  JACL_KEEP_RETURN(keep, jaclrt_nil());
 }
 /* `unwatch $atom KEY` — drop KEY's watcher; subsequent commits no longer fire it. */
 JaclVal jacl_unwatch(JaclVal a, JaclVal key) {
   if (jaclrt_type_index(a) != 0x0C) return jaclrt_error();
-  JaclVal w = jacl_atom_watchers(a);
-  if (jaclrt_is_nil(w)) return jaclrt_nil();
-  uint32_t n = jacl_vec_count(w);
-  JaclVal nw = jacl_vec_empty();
+  JACL_KEEP(keep, 4);
+  keep[0] = a; keep[1] = key;
+  keep[2] = jacl_atom_watchers(keep[0]);
+  if (jaclrt_is_nil(keep[2])) JACL_KEEP_RETURN(keep, jaclrt_nil());
+  uint32_t n = jacl_vec_count(keep[2]);
+  keep[3] = jacl_vec_empty();
   for (uint32_t i = 0; i + 1 < n; i += 2) {
-    if (!jacl_val_equal(jacl_vec_get(w, i), key)) {
-      nw = jacl_vec_push(nw, jacl_vec_get(w, i));
-      nw = jacl_vec_push(nw, jacl_vec_get(w, i + 1));
+    if (!jacl_val_equal(jacl_vec_get(keep[2], i), keep[1])) {
+      keep[3] = jacl_vec_push(keep[3], jacl_vec_get(keep[2], i));
+      keep[3] = jacl_vec_push(keep[3], jacl_vec_get(keep[2], i + 1));
     }
   }
-  jacl_atom_set_watchers(a, nw);
-  return jaclrt_nil();
+  jacl_atom_set_watchers(keep[0], keep[3]);
+  JACL_KEEP_RETURN(keep, jaclrt_nil());
 }
 /* `[future? V]` — a spawn/parallel/race future is a job carried under the STREAM tag. */
 JaclVal jacl_is_future_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x15); }
@@ -1190,18 +1199,21 @@ JaclVal jacl_lines(JaclVal s) {
   if (!jaclrt_is_string(s)) return jaclrt_error();
   char inl[8];
   uint32_t len = jacl_str_len(s);
-  JaclVal out = jacl_vec_empty();
+  JACL_KEEP(keep, 3);
+  keep[0] = s;
+  keep[1] = jacl_vec_empty();
   uint32_t start = 0;
   for (uint32_t i = 0; i <= len; i++) {
-    const char *buf = str_bytes_at(s, inl);
+    const char *buf = str_bytes_at(keep[0], inl);
     if (i == len || buf[i] == '\n') {
       uint32_t end = i;
       if (end > start && buf[end - 1] == '\r') end--;   /* strip a trailing CR (CRLF) */
-      out = jacl_vec_push(out, jacl_str_new(buf + start, end - start));
+      keep[2] = jacl_str_new(buf + start, end - start);
+      keep[1] = jacl_vec_push(keep[1], keep[2]);
       start = i + 1;
     }
   }
-  return out;
+  JACL_KEEP_RETURN(keep, keep[1]);
 }
 
 /* A failed `[assert PRED]`'s value: PRED's own error if it is one, else an error carrying MSG
@@ -1230,9 +1242,10 @@ JaclVal jacl_range_vec(JaclVal a, JaclVal b) {
   if (jaclrt_is_error(b)) return b;
   if (!jaclrt_is_i32(a) || !jaclrt_is_i32(b)) return jaclrt_error();
   int32_t lo = jaclrt_as_i32(a), hi = jaclrt_as_i32(b);
-  JaclVal out = jacl_vec_empty();
-  for (int32_t i = lo; i < hi; i++) out = jacl_vec_push(out, jaclrt_i32(i));
-  return jacl_tvec_mark(out);   /* range produces a typed [Vec i64] */
+  JACL_KEEP(keep, 1);
+  keep[0] = jacl_vec_empty();
+  for (int32_t i = lo; i < hi; i++) keep[0] = jacl_vec_push(keep[0], jaclrt_i32(i));
+  JACL_KEEP_RETURN(keep, jacl_tvec_mark(keep[0]));   /* range produces a typed [Vec i64] */
 }
 /* [assert-type V T] — dynamic type assertion: V when it matches the named type,
  * an error otherwise. (The old compiler proves many of these statically; the
@@ -1329,21 +1342,25 @@ JaclVal jacl_destructure_rest(JaclVal v, JaclVal start, JaclVal names) {
   uint32_t t = jaclrt_type_index(v);
   int32_t nn = jaclrt_as_i32(jacl_len(names));
   if (t == 0x07) {
-    JaclVal out = v;
-    for (int32_t i = 0; i < nn; i++) out = jacl_map_remove(out, jacl_vec_get_at(names, jaclrt_i32(i)));
-    return out;
+    JACL_KEEP(keep, 2);
+    keep[0] = v; keep[1] = names;
+    for (int32_t i = 0; i < nn; i++) keep[0] = jacl_map_remove(keep[0], jacl_vec_get_at(keep[1], jaclrt_i32(i)));
+    JACL_KEEP_RETURN(keep, keep[0]);
   }
   if (t == 0x12) {
-    JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(v));
+    JACL_KEEP(keep, 3);
+    keep[0] = v; keep[1] = names;
+    keep[2] = jacl_map_empty();
+    JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
     int32_t nf = jaclrt_as_i32(p[1]);
-    JaclVal out = jacl_map_empty();
     for (int32_t f = 0; f < nf; f++) {
+      p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(keep[0]));
       int named = 0;
       for (int32_t i = 0; i < nn && !named; i++)
-        named = jacl_str_eq(jacl_vec_get_at(names, jaclrt_i32(i)), p[2 + 2 * f]);
-      if (!named) out = jacl_map_set(out, p[2 + 2 * f], p[3 + 2 * f]);
+        named = jacl_str_eq(jacl_vec_get_at(keep[1], jaclrt_i32(i)), p[2 + 2 * f]);
+      if (!named) keep[2] = jacl_map_set(keep[2], p[2 + 2 * f], p[3 + 2 * f]);
     }
-    return out;
+    JACL_KEEP_RETURN(keep, keep[2]);
   }
   return jacl_vec_slice(v, start, jaclrt_i32(0x3fffffff));
 }
@@ -1377,9 +1394,12 @@ JaclVal jacl_vec_slice(JaclVal v, JaclVal start, JaclVal end) {
   int32_t s = jaclrt_as_i32(start), e = jaclrt_as_i32(end);
   if (s < 0) s = 0;
   if (e > n) e = n;
-  JaclVal out = jacl_vec_empty();
-  for (int32_t i = s; i < e; i++) out = jacl_vec_push(out, jacl_vec_get(v, (uint32_t)i));
-  return out | jaclrt_data_flags(v);
+  uint64_t flags = jaclrt_data_flags(v);
+  JACL_KEEP(keep, 2);
+  keep[0] = v;
+  keep[1] = jacl_vec_empty();
+  for (int32_t i = s; i < e; i++) keep[1] = jacl_vec_push(keep[1], jacl_vec_get(keep[0], (uint32_t)i));
+  JACL_KEEP_RETURN(keep, keep[1] | flags);
 }
 /* `[index X i]` — a string yields its i-th byte as a 1-char string; a vector/arr
  * yields element i. `[slice X a b]` — a string yields the substring, a vector the
@@ -1414,10 +1434,12 @@ JaclVal jacl_addr_of(JaclVal base, JaclVal idx) {
   if (jaclrt_is_error(idx)) return idx;
   if (jaclrt_type_index(base) == 0x1E) return jacl_fbuf_addr(base, idx);  /* flat buffer: real addr */
   if (jaclrt_type_index(base) == 0x1F) return jacl_fptr_offset(base, idx); /* &($p->i): stride the fptr */
-  JaclVal p = jacl_vec_empty();
-  p = jacl_vec_push(p, base);
-  p = jacl_vec_push(p, jaclrt_is_i32(idx) ? idx : jaclrt_i32(0));
-  return jaclrt_from_ptr(JACL_TAG_FATPTR, jaclrt_as_ptr(p));
+  JACL_KEEP(keep, 2);
+  keep[0] = base;
+  keep[1] = jacl_vec_empty();
+  keep[1] = jacl_vec_push(keep[1], keep[0]);
+  keep[1] = jacl_vec_push(keep[1], jaclrt_is_i32(idx) ? idx : jaclrt_i32(0));
+  JACL_KEEP_RETURN(keep, jaclrt_from_ptr(JACL_TAG_FATPTR, jaclrt_as_ptr(keep[1])));
 }
 /* Read a fat pointer's { base, offset } (accepts both the tagged 0x1D form and, for
  * back-compat, a bare 2-slot 0x06 vector). Returns 0 on a non-pointer input. */
@@ -1450,10 +1472,12 @@ JaclVal jacl_ptr_offset(JaclVal p, JaclVal n) {
   if (jaclrt_type_index(p) == 0x1A) { base = p; off = jaclrt_i32(0); }   /* decayed buffer */
   else if (!jacl_fatptr_parts(p, &base, &off)) return jaclrt_error();
   JaclVal noff = jaclrt_i32(jaclrt_as_i32(off) + jaclrt_as_i32(n));
-  JaclVal np = jacl_vec_empty();
-  np = jacl_vec_push(np, base);
-  np = jacl_vec_push(np, noff);
-  return jaclrt_from_ptr(JACL_TAG_FATPTR, jaclrt_as_ptr(np));
+  JACL_KEEP(keep, 2);
+  keep[0] = base;
+  keep[1] = jacl_vec_empty();
+  keep[1] = jacl_vec_push(keep[1], keep[0]);
+  keep[1] = jacl_vec_push(keep[1], noff);
+  JACL_KEEP_RETURN(keep, jaclrt_from_ptr(JACL_TAG_FATPTR, jaclrt_as_ptr(keep[1])));
 }
 /* ---- typed pointers (ptr-cast / ptr-null) ----
  * A `[Ptr T]` produced by ptr-cast/ptr-null wraps a raw u64 address as an opaque handle
@@ -1463,10 +1487,12 @@ JaclVal jacl_ptr_offset(JaclVal p, JaclVal n) {
  * print can recover both the address and the pointee type name recorded at the cast site. */
 JaclVal jacl_ptr_cast(JaclVal addr, JaclVal name) {
   if (jaclrt_is_error(addr)) return addr;
-  JaclVal p = jacl_vec_empty();
-  p = jacl_vec_push(p, addr);
-  p = jacl_vec_push(p, name);
-  return jaclrt_from_ptr(JACL_TAG_PTR, jaclrt_as_ptr(p));
+  JACL_KEEP(keep, 3);
+  keep[0] = addr; keep[1] = name;
+  keep[2] = jacl_vec_empty();
+  keep[2] = jacl_vec_push(keep[2], keep[0]);
+  keep[2] = jacl_vec_push(keep[2], keep[1]);
+  JACL_KEEP_RETURN(keep, jaclrt_from_ptr(JACL_TAG_PTR, jaclrt_as_ptr(keep[2])));
 }
 JaclVal jacl_ptr_addr(JaclVal p) {
   if (jaclrt_is_error(p)) return p;
@@ -1583,42 +1609,44 @@ JaclVal jacl_vec_reduce(JaclVal c, JaclVal opid) {
   if (!jaclrt_is_i32(opid)) return jaclrt_error();
   int32_t op = jaclrt_as_i32(opid);
   uint32_t t = jaclrt_type_index(c);
-  JaclVal acc = 0; int have = 0;
+  JACL_KEEP(keep, 3);
+  keep[0] = c;
+  int have = 0;
   if (t == 0x15) {                                       /* generator/stream: drain + fold */
     while (1) {
-      JaclVal e = jacl_gen_next(c);
-      JaclVal d = jacl_gen_done(c);
+      keep[2] = jacl_gen_next(keep[0]);
+      JaclVal d = jacl_gen_done(keep[0]);
       if (jaclrt_is_bool(d) && jaclrt_as_bool(d)) break; /* done: e is the return, not a value */
-      if (!have) { acc = e; have = 1; continue; }
+      if (!have) { keep[1] = keep[2]; have = 1; continue; }
       switch (op) {
-        case 0: acc = jacl_add(acc, e); break;
-        case 1: acc = jacl_sub(acc, e); break;
-        case 2: acc = jacl_mul(acc, e); break;
-        case 3: acc = jacl_div(acc, e); break;
-        case 4: acc = jacl_mod(acc, e); break;
-        default: return jaclrt_error();
+        case 0: keep[1] = jacl_add(keep[1], keep[2]); break;
+        case 1: keep[1] = jacl_sub(keep[1], keep[2]); break;
+        case 2: keep[1] = jacl_mul(keep[1], keep[2]); break;
+        case 3: keep[1] = jacl_div(keep[1], keep[2]); break;
+        case 4: keep[1] = jacl_mod(keep[1], keep[2]); break;
+        default: JACL_KEEP_RETURN(keep, jaclrt_error());
       }
-      if (jaclrt_is_error(acc)) return acc;
+      if (jaclrt_is_error(keep[1])) JACL_KEEP_RETURN(keep, keep[1]);
     }
-    return have ? acc : (op == 0 ? jaclrt_i32(0) : jaclrt_error());
+    JACL_KEEP_RETURN(keep, have ? keep[1] : (op == 0 ? jaclrt_i32(0) : jaclrt_error()));
   }
-  if (t != 0x06 && t != 0x1A) return jaclrt_error();     /* else vectors / arrays only */
-  uint32_t n = t == 0x1A ? jacl_arr_count(c) : jacl_vec_count(c);
-  if (n == 0) return op == 0 ? jaclrt_i32(0) : jaclrt_error();
-  acc = jacl_iter_val_at(c, jaclrt_i32(0));
+  if (t != 0x06 && t != 0x1A) JACL_KEEP_RETURN(keep, jaclrt_error()); /* else vectors / arrays only */
+  uint32_t n = t == 0x1A ? jacl_arr_count(keep[0]) : jacl_vec_count(keep[0]);
+  if (n == 0) JACL_KEEP_RETURN(keep, op == 0 ? jaclrt_i32(0) : jaclrt_error());
+  keep[1] = jacl_iter_val_at(keep[0], jaclrt_i32(0));
   for (uint32_t i = 1; i < n; i++) {
-    JaclVal e = jacl_iter_val_at(c, jaclrt_i32((int32_t)i));
+    keep[2] = jacl_iter_val_at(keep[0], jaclrt_i32((int32_t)i));
     switch (op) {
-      case 0: acc = jacl_add(acc, e); break;
-      case 1: acc = jacl_sub(acc, e); break;
-      case 2: acc = jacl_mul(acc, e); break;
-      case 3: acc = jacl_div(acc, e); break;
-      case 4: acc = jacl_mod(acc, e); break;
-      default: return jaclrt_error();
+      case 0: keep[1] = jacl_add(keep[1], keep[2]); break;
+      case 1: keep[1] = jacl_sub(keep[1], keep[2]); break;
+      case 2: keep[1] = jacl_mul(keep[1], keep[2]); break;
+      case 3: keep[1] = jacl_div(keep[1], keep[2]); break;
+      case 4: keep[1] = jacl_mod(keep[1], keep[2]); break;
+      default: JACL_KEEP_RETURN(keep, jaclrt_error());
     }
-    if (jaclrt_is_error(acc)) return acc;
+    if (jaclrt_is_error(keep[1])) JACL_KEEP_RETURN(keep, keep[1]);
   }
-  return acc;
+  JACL_KEEP_RETURN(keep, keep[1]);
 }
 /* for-over-collection accessors: the i-th VALUE and KEY of any iterable. A vector/arr
  * yields (index -> element) with the index itself as the key; a map yields its i-th
@@ -1654,27 +1682,34 @@ JaclVal jacl_range_inclusive(JaclVal a, JaclVal b) {
   if (jaclrt_is_error(b)) return b;
   if (!jaclrt_is_i32(a) || !jaclrt_is_i32(b)) return jaclrt_error();
   int32_t lo = jaclrt_as_i32(a), hi = jaclrt_as_i32(b);
-  JaclVal out = jacl_vec_empty();
-  for (int32_t i = lo; i <= hi; i++) out = jacl_vec_push(out, jaclrt_i32(i));
-  return jacl_tvec_mark(out);   /* range-inclusive produces a typed [Vec i64] */
+  JACL_KEEP(keep, 1);
+  keep[0] = jacl_vec_empty();
+  for (int32_t i = lo; i <= hi; i++) keep[0] = jacl_vec_push(keep[0], jaclrt_i32(i));
+  JACL_KEEP_RETURN(keep, jacl_tvec_mark(keep[0]));   /* range-inclusive produces a typed [Vec i64] */
 }
 JaclVal jacl_map_keys_v(JaclVal m) {
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
+  uint64_t flags = jaclrt_data_flags(m);
   JaclVal ks[JACL_EQ_MAP_CAP], vs[JACL_EQ_MAP_CAP];
-  uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
-  JaclVal out = jacl_vec_empty();
-  for (uint32_t i = 0; i < n; i++) out = jacl_vec_push(out, ks[i]);
-  return out | jaclrt_data_flags(m);
+  JACL_KEEP(keep, 2);
+  keep[0] = m;
+  uint32_t n = jacl_map_entries(keep[0], ks, vs, JACL_EQ_MAP_CAP);
+  keep[1] = jacl_vec_empty();
+  for (uint32_t i = 0; i < n; i++) keep[1] = jacl_vec_push(keep[1], ks[i]);
+  JACL_KEEP_RETURN(keep, keep[1] | flags);
 }
 JaclVal jacl_map_vals_v(JaclVal m) {
   if (jaclrt_is_error(m)) return m;
   if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
+  uint64_t flags = jaclrt_data_flags(m);
   JaclVal ks[JACL_EQ_MAP_CAP], vs[JACL_EQ_MAP_CAP];
-  uint32_t n = jacl_map_entries(m, ks, vs, JACL_EQ_MAP_CAP);
-  JaclVal out = jacl_vec_empty();
-  for (uint32_t i = 0; i < n; i++) out = jacl_vec_push(out, vs[i]);
-  return out | jaclrt_data_flags(m);
+  JACL_KEEP(keep, 2);
+  keep[0] = m;
+  uint32_t n = jacl_map_entries(keep[0], ks, vs, JACL_EQ_MAP_CAP);
+  keep[1] = jacl_vec_empty();
+  for (uint32_t i = 0; i < n; i++) keep[1] = jacl_vec_push(keep[1], vs[i]);
+  JACL_KEEP_RETURN(keep, keep[1] | flags);
 }
 /* Recursive text form (constructor syntax for collections, matching the old VM's
  * print: `[vec 1 2 3]`, `[map "a" 1]` — strings QUOTED inside collections, raw at
