@@ -6,7 +6,7 @@
  * run with no timeout: a wait inside them parks the calling fiber (TEMEN §3.6 5a), and
  * worker_loop's repoll_blocked resumes it. End operations take no vat, so fibers may park in
  * different ends at once; chan.c's busy flag keeps each end to one operation. */
-#include "unir/unir.h"
+#include "unir.h"
 
 /* Bytes per ring slot (frame header included): frames carry up to 1016 bytes. */
 #define JACL_UNIR_SLOT 1024u

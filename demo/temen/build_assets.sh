@@ -74,7 +74,7 @@ fi
 # path against a stale runtime after a runtime change (a call to a new runtime function then fails at
 # run time as an unbound import).
 if [ ! -f "$ROOT/runtime/build/jaclrt.temen" ] || \
-   [ -n "$(find "$ROOT/runtime" -maxdepth 1 \( -name '*.c' -o -name '*.h' \) -newer "$ROOT/runtime/build/jaclrt.temen")" ]; then
+   [ -n "$(find "$ROOT/runtime" -maxdepth 2 \( -name '*.c' -o -name '*.h' \) -newer "$ROOT/runtime/build/jaclrt.temen")" ]; then
   echo "Baking runtime IR (runtime/build.sh)…"
   bash "$ROOT/runtime/build.sh"
 fi

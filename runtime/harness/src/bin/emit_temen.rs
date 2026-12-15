@@ -79,7 +79,7 @@ fn main() {
     };
 
     eprintln!("emit_temen: translating runtime + catalog…");
-    let rt = jacl_runtime_harness::translate_runtime();
+    let rt = jacl_runtime_harness::runtime_for_program(&program, false);
     let cat = jacl_runtime_harness::translate_catalog();
 
     // Read before linking: the linker resolves the data-image funcrefs and clears the list.

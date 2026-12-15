@@ -125,7 +125,7 @@ fn a_session_redefines_a_proc_past_the_dispatch_table() {
     );
 }
 
-const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/shell.jacl");
+const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/shell.jacl");
 const PROGRAMS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pipelines");
 
 /// The scripted terminal for `shell.jacl`: each step's keys, typed once the terminal has been sent

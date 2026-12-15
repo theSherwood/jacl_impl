@@ -244,30 +244,136 @@ pub fn child_image(path: &std::path::Path) -> Result<(temen_ir::Module, u8), Str
     link_image(emit_program(path)?, translate_runtime(), true)
 }
 
-/// The JACL program at `path`, compiled by the frontend and codegen's emit driver (built with gcc,
-/// as `jacl_temen`'s is), unlinked.
+/// Directory for persistent content-keyed runtime/driver/CodeDir caches (`jacl_impl#249`, `#334`).
+/// Honors `JACL_CACHE_DIR` when set; otherwise uses `<harness>/target/jacl-cache`.
+pub fn harness_cache_dir() -> PathBuf {
+    let dir = std::env::var_os("JACL_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/target/jacl-cache"))
+        });
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Process-wide [`temen_run::JitCodeCache`] backed by an on-disk `CodeDir` so validated
+/// Cranelift machine code replays across invocations with zero recompilation (`#334`).
+pub fn open_disk_code_cache() -> temen_run::JitCodeCache {
+    static CACHE: std::sync::OnceLock<temen_run::JitCodeCache> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let dir = harness_cache_dir().join("codedir");
+            temen_run::JitCodeCache::kept_in(&dir).unwrap_or_else(|_| temen_run::JitCodeCache::new())
+        })
+        .clone()
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn collect_source_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+        if p.is_file()
+            && (name.ends_with(".c")
+                || name.ends_with(".h")
+                || name == "UNIR_REV"
+                || name.ends_with(".temeno"))
+        {
+            out.push(p);
+        }
+    }
+}
+
+/// Fast deterministic fingerprint over file paths, sizes, and mtimes so cached build artifacts
+/// invalidate immediately whenever any input source changes (`#249`).
+pub(crate) fn fingerprint_inputs(tag: &str, dirs: &[&std::path::Path], extra_files: &[&std::path::Path]) -> String {
+    let mut files = Vec::new();
+    for d in dirs {
+        collect_source_files(d, &mut files);
+    }
+    for f in extra_files {
+        if f.is_file() {
+            files.push((*f).to_path_buf());
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a_update(&mut h, tag.as_bytes());
+    for p in files {
+        fnv1a_update(&mut h, p.to_string_lossy().as_bytes());
+        if let Ok(meta) = std::fs::metadata(&p) {
+            fnv1a_update(&mut h, &meta.len().to_le_bytes());
+            if let Ok(mt) = meta.modified() {
+                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    fnv1a_update(&mut h, &dur.as_secs().to_le_bytes());
+                    fnv1a_update(&mut h, &dur.subsec_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    format!("{h:016x}")
+}
+
+fn frontend_driver_fingerprint(tag: &str, extra: &[&std::path::Path]) -> String {
+    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    let src = root.join("src");
+    let cg = root.join("codegen");
+    let staging = root.join("codegen/selfhost/macro_staging");
+    let emit = root.join("codegen/tests/emit_jacl.c");
+    let mut extras = vec![emit.as_path()];
+    extras.extend_from_slice(extra);
+    fingerprint_inputs(tag, &[&src, &cg, &staging], &extras)
+}
+
+/// The JACL program at `path`, compiled by the frontend and codegen's emit driver (cached by input
+/// fingerprint so repeated calls do not re-invoke `gcc`, `#249`), unlinked.
 pub fn emit_program(path: &std::path::Path) -> Result<temen_ir::Module, String> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    // One driver per thread: tests run in parallel in one process.
-    let tag = format!("{}_{:?}", std::process::id(), std::thread::current().id());
-    let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-    let driver = std::env::temp_dir().join(format!("jacl_child_emit_{tag}"));
-    let status = Command::new("gcc")
-        .args(["-O0", "-w", "-D_DEFAULT_SOURCE"])
-        .arg(format!("{root}/codegen/tests/emit_jacl.c"))
-        .arg(format!("{root}/codegen/codegen.c"))
-        .arg(format!("{root}/codegen/irbuilder.c"))
-        .arg("-o")
-        .arg(&driver)
-        .args(["-lm", "-lpthread"])
-        .status()
-        .map_err(|e| format!("gcc: {e}"))?;
-    if !status.success() {
-        return Err("gcc failed to build the codegen driver".into());
+    let cache = harness_cache_dir();
+    let fp = frontend_driver_fingerprint("emit_plain_v1", &[]);
+    let driver = cache.join(format!("jacl_emit_plain_{fp}"));
+    if !driver.exists() {
+        let tmp = cache.join(format!(
+            "jacl_emit_plain_{fp}.{}.{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let tmp = PathBuf::from(
+            tmp.to_string_lossy()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || "/._-".contains(c) { c } else { '_' })
+                .collect::<String>(),
+        );
+        let status = Command::new("gcc")
+            .args(["-O0", "-w", "-D_DEFAULT_SOURCE"])
+            .arg(format!("{root}/codegen/tests/emit_jacl.c"))
+            .arg(format!("{root}/codegen/codegen.c"))
+            .arg(format!("{root}/codegen/irbuilder.c"))
+            .arg("-o")
+            .arg(&tmp)
+            .args(["-lm", "-lpthread"])
+            .status()
+            .map_err(|e| format!("gcc: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("gcc failed to build the codegen driver".into());
+        }
+        let _ = std::fs::rename(&tmp, &driver);
     }
-    let out = Command::new(&driver).arg("--file").arg(path).output();
-    let _ = std::fs::remove_file(&driver);
-    let out = out.map_err(|e| format!("emit driver: {e}"))?;
+    let out = Command::new(&driver)
+        .arg("--file")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("emit driver: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "{}: {}",
@@ -278,27 +384,53 @@ pub fn emit_program(path: &std::path::Path) -> Result<temen_ir::Module, String> 
     decode_emitted(&out.stdout).map_err(|e| format!("decode emitted IR: {e}"))
 }
 
+fn any_rs_newer_than(dir: &std::path::Path, target: std::time::SystemTime) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return true };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if any_rs_newer_than(&p, target) {
+                return true;
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            if p.metadata().and_then(|m| m.modified()).map_or(true, |mt| mt > target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The frontend and codegen's emit driver built with the macro-staging bridge, so a `defmacro`'s body
-/// runs on TEMEN (run it with `JACL_STAGE_ON_TEMEN=1`). It links this crate's staticlib from
-/// `profile_dir` (`target/<profile>`), which building a test or a bin does not produce, so cargo is
-/// asked for it first (a no-op when it is current: checking only that the file exists once linked
-/// a stale one whose decoder rejected the wire the C encoder emitted). The driver is built beside
-/// the staticlib, so a run replaces the last one's rather than leaving 23 MB in the temp directory
-/// each time (#198), under a name of its own and renamed into place, since several processes may
-/// build it at once.
+/// runs on TEMEN (run it with `JACL_STAGE_ON_TEMEN=1`). Cached by input fingerprint beside the
+/// staticlib so warm invocations skip both `cargo build --lib` and `gcc` (`#249`, `#334`).
 pub fn staged_driver(profile_dir: &std::path::Path) -> Result<PathBuf, String> {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-    let mut cargo = Command::new(env!("CARGO"));
-    cargo.args(["build", "--lib"]).current_dir(env!("CARGO_MANIFEST_DIR"));
-    if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
-        cargo.arg("--release");
-    }
-    let st = cargo.status().map_err(|e| format!("cargo build --lib: {e}"))?;
     let staticlib = profile_dir.join("libjacl_runtime_harness.a");
-    if !st.success() || !staticlib.exists() {
-        return Err(format!("could not build {} for the staged driver", staticlib.display()));
+    let need_staticlib = match staticlib.metadata().and_then(|m| m.modified()) {
+        Ok(mt) => any_rs_newer_than(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            mt,
+        ),
+        Err(_) => true,
+    };
+    if need_staticlib {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["build", "--lib"]).current_dir(env!("CARGO_MANIFEST_DIR"));
+        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+            cargo.arg("--release");
+        }
+        let st = cargo.status().map_err(|e| format!("cargo build --lib: {e}"))?;
+        if !st.success() || !staticlib.exists() {
+            return Err(format!("could not build {} for the staged driver", staticlib.display()));
+        }
     }
     let out = profile_dir.join("jacl_emit_staged");
+    let fp_file = profile_dir.join("jacl_emit_staged.fp");
+    let fp = frontend_driver_fingerprint("emit_staged_v1", &[&staticlib]);
+    if out.exists() && std::fs::read_to_string(&fp_file).ok().as_deref() == Some(fp.as_str()) {
+        return Ok(out);
+    }
     let tmp = profile_dir.join(format!("jacl_emit_staged.{}", std::process::id()));
     let status = Command::new("gcc")
         .args(["-DJACL_STAGE_ON_TEMEN_BUILD", "-std=gnu11", "-O1", "-w", "-D_GNU_SOURCE"])
@@ -319,9 +451,11 @@ pub fn staged_driver(profile_dir: &std::path::Path) -> Result<PathBuf, String> {
         .status()
         .map_err(|e| format!("gcc: {e}"))?;
     if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
         return Err("gcc failed to build the TEMEN-staged codegen driver".into());
     }
     std::fs::rename(&tmp, &out).map_err(|e| format!("move the staged driver into place: {e}"))?;
+    let _ = std::fs::write(&fp_file, &fp);
     Ok(out)
 }
 
@@ -440,7 +574,7 @@ pub fn runtime_for_program(program: &temen_ir::Module, child: bool) -> temen_llv
 /// runtime once, link many programs against it), which also links in unir's C ABI. The runtime's
 /// capability imports (`write`, …) stay in the linked module's manifest, and the host binds them
 /// at `instantiate_with_imports` time.
-fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Translated {
+pub(crate) fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Translated {
     temen_llvm::Translated {
         module: t.module.clone(),
         entry_sp: t.entry_sp,
@@ -449,32 +583,68 @@ fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Translated {
     }
 }
 
+pub(crate) fn load_or_build_unit_cache(
+    key: &str,
+    build: impl FnOnce() -> temen_llvm::Translated,
+) -> temen_llvm::Translated {
+    let dir = harness_cache_dir();
+    let path = dir.join(format!("{key}.temeno"));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(module) = temen_encode::decode_unit(&bytes) {
+            let exports = module.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+            return temen_llvm::Translated {
+                module,
+                entry_sp: 0,
+                exports,
+                data_symbols: Vec::new(),
+            };
+        }
+    }
+    let t = build();
+    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    let encoded = temen_encode::encode_unit(&t.module);
+    if std::fs::write(&tmp, encoded).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    t
+}
+
 pub fn translate_runtime() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
-    clone_translated(CACHE.get_or_init(|| translate_runtime_with(&[])))
+    clone_translated(CACHE.get_or_init(|| {
+        let rt_dir = std::path::Path::new(RUNTIME_DIR);
+        let unir_dir = rt_dir.join("unir");
+        let fp = fingerprint_inputs("jaclrt_unir_v1", &[rt_dir, &unir_dir], &[]);
+        load_or_build_unit_cache(&format!("jaclrt_unir_{fp}"), || translate_runtime_with(&[]))
+    }))
 }
 
 /// Translate the pure-core JACL runtime (`runtime/jaclrt.c` **without** `-DJACL_UNIR`) as a link
-/// unit (`jacl_impl#250`). Used for programs that do not use Unir edges/services/pipelines so
-/// `unir_cabi.temeno` is not pulled into the linked image.
+/// unit (`jacl_impl#250`, `#241`). Used for programs that do not use Unir edges/services/pipelines
+/// so `unir_cabi.temeno` is not pulled into the linked image.
 pub fn translate_runtime_core() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
     clone_translated(CACHE.get_or_init(|| {
-        let tag = format!("core_{}_{:?}", std::process::id(), std::thread::current().id());
-        let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        let ll = std::env::temp_dir().join(format!("jaclrt_{tag}.ll"));
-        let status = Command::new("clang")
-            .args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
-            .args(["--target=x86_64-unknown-linux-gnu"])
-            .arg("-I").arg(RUNTIME_DIR)
-            .arg(format!("{RUNTIME_DIR}/jaclrt.c"))
-            .arg("-o").arg(&ll)
-            .status()
-            .expect("spawn clang (is clang installed?)");
-        assert!(status.success(), "clang failed to compile core jaclrt.c");
-        let t = translate_unit(&ll);
-        let _ = std::fs::remove_file(&ll);
-        t
+        let rt_dir = std::path::Path::new(RUNTIME_DIR);
+        let fp = fingerprint_inputs("jaclrt_core_v1", &[rt_dir], &[]);
+        load_or_build_unit_cache(&format!("jaclrt_core_{fp}"), || {
+            let tag = format!("core_{}_{:?}", std::process::id(), std::thread::current().id());
+            let tag: String =
+                tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let ll = std::env::temp_dir().join(format!("jaclrt_{tag}.ll"));
+            let status = Command::new("clang")
+                .args(["-O2", "-S", "-emit-llvm", "-fno-vectorize", "-fno-slp-vectorize", "-DNDEBUG"])
+                .args(["--target=x86_64-unknown-linux-gnu"])
+                .arg("-I").arg(RUNTIME_DIR)
+                .arg(format!("{RUNTIME_DIR}/jaclrt.c"))
+                .arg("-o").arg(&ll)
+                .status()
+                .expect("spawn clang (is clang installed?)");
+            assert!(status.success(), "clang failed to compile core jaclrt.c");
+            let t = translate_unit(&ll);
+            let _ = std::fs::remove_file(&ll);
+            t
+        })
     }))
 }
 
@@ -522,8 +692,12 @@ pub fn translate_runtime_staging() -> temen_llvm::Translated {
 pub fn translate_catalog() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
     clone_translated(CACHE.get_or_init(|| {
-        let bc = compile_driver(&format!("{}/extern_catalog.c", env!("CARGO_MANIFEST_DIR")));
-        temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate extern catalog")
+        let cat_src = PathBuf::from(format!("{}/extern_catalog.c", env!("CARGO_MANIFEST_DIR")));
+        let fp = fingerprint_inputs("extern_catalog_v1", &[], &[&cat_src]);
+        load_or_build_unit_cache(&format!("extern_catalog_{fp}"), || {
+            let bc = compile_driver(&cat_src.to_string_lossy());
+            temen_llvm::translate_bc_path(&bc).expect("temen-llvm: translate extern catalog")
+        })
     }))
 }
 

@@ -307,3 +307,113 @@ fn unir_textos_shell_runs_clean_on_temen() {
     assert_eq!(ret & 0xFFFFFFFF, 0, "expected 0, got 0x{:016x}", ret as u64);
     assert_eq!(out.trim(), "unir-textos-shell ok");
 }
+
+#[test]
+fn core_runtime_has_zero_unir_symbols() {
+    let core = jacl_runtime_harness::translate_runtime_core();
+    let bad_exports: Vec<_> = core
+        .exports
+        .iter()
+        .filter(|(n, _)| n.starts_with("unir_"))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(
+        bad_exports.is_empty(),
+        "pure core runtime must not export unir_* symbols: {bad_exports:?}"
+    );
+    let bad_imports: Vec<_> = core
+        .module
+        .imports
+        .iter()
+        .filter(|i| i.name.starts_with("unir_"))
+        .map(|i| i.name.as_str())
+        .collect();
+    assert!(
+        bad_imports.is_empty(),
+        "pure core runtime must not import unir_* symbols: {bad_imports:?}"
+    );
+    let linked = jacl_runtime_harness::link(&[temen_ir::LinkUnit {
+        module: core.module,
+        exports: core.exports,
+        ..Default::default()
+    }])
+    .expect("link pure core runtime");
+    assert!(
+        !linked.exports.iter().any(|e| e.name.starts_with("unir_")),
+        "linked core jaclrt.temen must not carry unir_* exports"
+    );
+}
+
+#[test]
+fn pic_libjaclrt_runs_programs_and_shares_code() {
+    let dir = std::env::temp_dir().join(format!("jacl_pic_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p1 = dir.join("p1.jacl");
+    let p2 = dir.join("p2.jacl");
+    std::fs::write(&p1, "print [+ 20 22]\n").expect("write p1");
+    std::fs::write(&p2, "def xs [vec 1 2 3 4]\nprint [count $xs]\n").expect("write p2");
+
+    let m1 = emit_program(&p1).expect("emit p1");
+    let m2 = emit_program(&p2).expect("emit p2");
+
+    for engine in [PicEngine::Cranelift, PicEngine::Bytecode] {
+        let mut cache = PicLibraryCache::new();
+        let o1 = cache
+            .run_jacl_program(engine, "p1", m1.clone(), Vec::new(), Vec::new())
+            .expect("pic run p1");
+        assert_eq!(
+            String::from_utf8_lossy(&o1.stdout),
+            "42\n",
+            "{engine:?} p1 exit={:?}",
+            o1.exit
+        );
+        assert_eq!(cache.compile_count(), 1, "{engine:?}: libjaclrt_core compiled once");
+
+        let o2 = cache
+            .run_jacl_program(engine, "p2", m2.clone(), Vec::new(), Vec::new())
+            .expect("pic run p2");
+        assert_eq!(
+            String::from_utf8_lossy(&o2.stdout),
+            "4\n",
+            "{engine:?} p2 exit={:?}",
+            o2.exit
+        );
+        assert_eq!(
+            cache.compile_count(),
+            1,
+            "{engine:?}: second program must reuse cached libjaclrt_core without recompiling it"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_non_shell_repl_eval_works() {
+    let dir = std::env::temp_dir().join(format!("jacl_standalone_repl_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let prog = dir.join("nisaba_like.jacl");
+    std::fs::write(
+        &prog,
+        "repl-eval \"def answer 10\"\n\
+         print [repl-eval \"+ \\x24answer 32\"]\n",
+    )
+    .expect("write standalone repl program");
+
+    let (image, _log2) =
+        jacl_runtime_harness::repl::repl_image(&prog, false).expect("build standalone repl image");
+    let inst = temen_run::instantiate(image).expect("instantiate standalone repl");
+    let cfg = temen_run::RunConfig {
+        jit_code: Some(jacl_runtime_harness::open_disk_code_cache()),
+        ..Default::default()
+    };
+    let out = inst
+        .run(temen_run::Backend::Bytecode, &cfg)
+        .expect("run standalone repl");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "42\n",
+        "standalone non-shell repl-eval failed: {:?}",
+        out.outcome
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

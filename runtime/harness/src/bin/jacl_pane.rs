@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 
 use jacl_runtime_harness::{bell, pane, repl};
 
-const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/shell.jacl");
+const SHELL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/shell.jacl");
 
 fn die(msg: &str) -> ! {
     eprintln!("jacl-pane: {msg}");
