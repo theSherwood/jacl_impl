@@ -297,6 +297,7 @@ JaclVal jacl_arr_get_at(JaclVal a, JaclVal idx) {
   if (jaclrt_is_error(a)) return a;
   if (jaclrt_type_index(a) == 0x1E) return jacl_fbuf_get(a, idx);   /* flat scalar buffer */
   if (jaclrt_type_index(a) == 0x1F) return jacl_fptr_get(a, idx);   /* flat pointer: $p->i */
+  if (jaclrt_type_index(a) == 0x16) return jacl_slice_get(a, idx);  /* [Slice T] */
   if (!jaclrt_is_i32(idx)) return jaclrt_error();
   if (jaclrt_as_i32(idx) < 0) return JACL_NIL;     /* lenient: negative index -> nil */
   return jacl_arr_get(a, (uint32_t)jaclrt_as_i32(idx));
@@ -305,6 +306,7 @@ JaclVal jacl_arr_set_at(JaclVal a, JaclVal idx, JaclVal v) {
   if (jaclrt_is_error(a)) return a;
   if (jaclrt_type_index(a) == 0x1E) return jacl_fbuf_set(a, idx, v);   /* flat scalar buffer */
   if (jaclrt_type_index(a) == 0x1F) return jacl_fptr_set(a, idx, v);   /* flat pointer: set $p->i */
+  if (jaclrt_type_index(a) == 0x16) return jacl_slice_set(a, idx, v);  /* [Slice T] */
   /* A fat pointer target (`set $p->N V`) writes base[offset+N] in place. */
   if (jaclrt_type_index(a) == 0x1D && jaclrt_is_i32(idx)) {
     JaclVal base, off;
@@ -347,6 +349,7 @@ JaclVal jacl_arr_set_at_zero(JaclVal a, JaclVal idx, JaclVal v) {
 JaclVal jacl_index_get(JaclVal coll, JaclVal idx) {
   if (jaclrt_type_index(coll) == 0x1E) return jacl_fbuf_get(coll, idx);   /* flat scalar buffer */
   if (jaclrt_type_index(coll) == 0x1F) return jacl_fptr_get(coll, idx);   /* flat pointer: $p->N */
+  if (jaclrt_type_index(coll) == 0x16) return jacl_slice_get(coll, idx);  /* [Slice T] */
   /* A fat pointer (`$p->N`) reads base[offset+N] — a deref, not a slot read. */
   if (jaclrt_type_index(coll) == 0x1D && jaclrt_is_i32(idx)) {
     JaclVal base, off;

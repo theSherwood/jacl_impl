@@ -425,6 +425,8 @@ int jacl_val_equal(JaclVal a, JaclVal b) {
     }
     return 1;
   }
+  if (t == 0x13) return jacl_fstruct_equal(a, b);        /* FLAT STRUCT (LP64 LE memcmp) */
+  if (t == 0x16) return jacl_slice_equal(a, b);          /* SLICE */
   if (t == 0x07) {                                       /* MAP */
     uint32_t n = jacl_map_count(a);
     if (n != jacl_map_count(b)) return 0;
@@ -530,7 +532,10 @@ JaclVal jacl_typeof(JaclVal v) {
     case 0x04: case 0x05: case 0x14: return jacl_str_new("string", 6);
     case 0x06: return jacl_str_new("vec", 3);
     case 0x07: return jacl_str_new("map", 3);
+    case 0x13: return jacl_fstruct_typeof(v);
     case 0x15: return jacl_str_new("stream", 6);
+    case 0x16: return jacl_str_new("slice", 5);
+    case 0x17: return jacl_str_new("fnptr", 5);
     default:   return jacl_str_new("value", 5);
   }
 }
@@ -542,6 +547,7 @@ JaclVal jacl_len(JaclVal v) {
   if (t == 0x07) return jaclrt_i32((int32_t)jacl_map_count(v));   /* MAP    */
   if (t == 0x1A) return jaclrt_i32((int32_t)jacl_arr_count(v));   /* ARR    */
   if (t == 0x1E) return jacl_fbuf_len(v);                         /* flat scalar buffer */
+  if (t == 0x16) return jacl_slice_len_v(v);                      /* [Slice T] */
   return jaclrt_error();
 }
 /* `[byte-length S]` — the string's length in bytes (#194), what a byte offset into it counts. */
@@ -795,6 +801,7 @@ static JaclVal *struct_field_slot(JaclVal s, JaclVal name) {
 JaclVal jacl_struct_get(JaclVal s, JaclVal name) {
   if (jaclrt_is_error(s)) return s;
   if (jaclrt_is_error(name)) return name;
+  if (jaclrt_type_index(s) == 0x13) return jacl_fstruct_get(s, name);
   JaclVal *slot = struct_field_slot(s, name);
   return slot ? (*slot | jaclrt_data_flags(s)) : jaclrt_error();
 }
@@ -806,6 +813,7 @@ JaclVal jacl_struct_put(JaclVal s, JaclVal name, JaclVal v) {   /* in-place fiel
    * its field in place. The struct is shared (stored by reference in the buffer), so the
    * write is visible through the buffer without a write-back. */
   if (jaclrt_type_index(s) == 0x1D) s = jacl_ptr_deref(s);
+  if (jaclrt_type_index(s) == 0x13) return jacl_fstruct_put(s, name, v);
   JaclVal *slot = struct_field_slot(s, name);
   if (!slot) return jaclrt_error();
   *slot = v;
@@ -817,14 +825,16 @@ JaclVal jacl_struct_put(JaclVal s, JaclVal name, JaclVal v) {   /* in-place fiel
  * way; everything else (scalars, strings, vectors, maps — immutable JaclVals) is shared.
  * The non-moving mark-sweep heap keeps raw payload pointers valid across the nested allocs,
  * and every in-flight JaclVal lives in a scanned stack slot, so a mid-copy GC is safe. */
-/* The only two tags `jacl_deep_copy` does work for: everything else it returns as is. */
+/* The mutable aggregate tags `jacl_deep_copy` copies: everything else it returns as is. */
 static inline int jacl_needs_deep_copy(JaclVal v) {
   uint32_t t = jaclrt_type_index(v);
-  return t == 0x1A || t == 0x12;      /* ARR / STRUCT */
+  return t == 0x1A || t == 0x12 || t == 0x13 || t == 0x1E;      /* ARR / STRUCT / FSTRUCT / FLATBUF */
 }
 JaclVal jacl_deep_copy(JaclVal v) {
   uint32_t t = jaclrt_type_index(v);
   if (t == 0x1A) return jacl_arr_copy(v);
+  if (t == 0x13) return jacl_fstruct_copy(v);
+  if (t == 0x1E) return jacl_fbuf_copy(v);
   if (t == 0x12) {
     uint64_t flags = jaclrt_data_flags(v);
     JACL_KEEP(keep, 3);
@@ -1312,6 +1322,7 @@ JaclVal jacl_dot_dyn_set(JaclVal v, JaclVal k, JaclVal nv) {
   if (jaclrt_is_i32(k)) return jacl_arr_set_at(v, k, nv);
   uint32_t t = jaclrt_type_index(v);
   if (t == 0x12) return jacl_struct_put(v, k, nv);
+  if (t == 0x13) return jacl_fstruct_put(v, k, nv);
   return jaclrt_error();
 }
 /* Destructuring accessor: a named `{a, b}` pattern binds by FIELD on a struct/map but
@@ -1320,7 +1331,7 @@ JaclVal jacl_dot_dyn_set(JaclVal v, JaclVal k, JaclVal nv) {
 JaclVal jacl_field_or_index(JaclVal v, JaclVal name, JaclVal idx) {
   if (jaclrt_is_error(v)) return v;
   uint32_t t = jaclrt_type_index(v);
-  if (t == 0x06 || t == 0x1A) return jacl_index_get(v, idx);   /* vector / array */
+  if (t == 0x06 || t == 0x1A || t == 0x1E || t == 0x16) return jacl_index_get(v, idx);   /* vector / array / buf / slice */
   return jacl_field_get(v, name);                              /* struct / map */
 }
 /* Named-field access across record-like values: struct field or map entry (string key). */
@@ -1330,6 +1341,7 @@ JaclVal jacl_field_get(JaclVal v, JaclVal name) {
   if (jaclrt_type_index(v) == 0x1D) v = jacl_ptr_deref(v);  /* `$p->field` through a fat ptr */
   uint32_t t = jaclrt_type_index(v);
   if (t == 0x12) return jacl_struct_get(v, name);
+  if (t == 0x13) return jacl_fstruct_get(v, name);
   if (t == 0x07) return jacl_map_get(v, name);
   return jaclrt_error();
 }
@@ -1362,6 +1374,7 @@ JaclVal jacl_destructure_rest(JaclVal v, JaclVal start, JaclVal names) {
     }
     JACL_KEEP_RETURN(keep, keep[2]);
   }
+  if (t == 0x13) return jacl_fstruct_destructure_rest(v, names, nn);
   return jacl_vec_slice(v, start, jaclrt_i32(0x3fffffff));
 }
 JaclVal jacl_vec_set_at(JaclVal v, JaclVal idx, JaclVal elem) {
@@ -1434,6 +1447,12 @@ JaclVal jacl_addr_of(JaclVal base, JaclVal idx) {
   if (jaclrt_is_error(idx)) return idx;
   if (jaclrt_type_index(base) == 0x1E) return jacl_fbuf_addr(base, idx);  /* flat buffer: real addr */
   if (jaclrt_type_index(base) == 0x1F) return jacl_fptr_offset(base, idx); /* &($p->i): stride the fptr */
+  if (jaclrt_type_index(base) == 0x13) {
+    JACL_ROOTS_1(base);
+    JaclVal res = jacl_ptr_cast(jacl_u64_box(jacl_fstruct_data_ptr(base)), jacl_fstruct_typeof(base));
+    JACL_ROOTS_END();
+    return res;
+  }
   JACL_KEEP(keep, 2);
   keep[0] = base;
   keep[1] = jacl_vec_empty();
@@ -1909,6 +1928,9 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
     repr_put(rb, "]", 1);
     return;
   }
+  if (t == 0x13) { jacl_fstruct_repr(rb, v); return; }    /* FLAT STRUCT */
+  if (t == 0x16) { jacl_slice_repr(rb, v); return; }      /* SLICE */
+  if (t == 0x17) { repr_put(rb, "<fnptr>", 7); return; }  /* FNPTR */
   if (t == 0x0B) {                                       /* BOX: <box: CONTENTS> */
     repr_put(rb, "<box: ", 6);
     repr_val(rb, jacl_box_get(v), 1, 1);
@@ -1926,7 +1948,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
 JaclVal jacl_to_string(JaclVal v) {
   if (jaclrt_is_string(v)) return v;
   uint32_t t = jaclrt_type_index(v);
-  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x12 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
+  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x12 && t != 0x13 && t != 0x16 && t != 0x17 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
   char buf[2048];
   JaclRepr rb = {buf, 0, sizeof buf, jaclrt_data_flags(v)};
   repr_val(&rb, v, 1, 0);

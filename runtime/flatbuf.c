@@ -272,12 +272,21 @@ JaclVal jacl_fptr_raw(JaclVal p) {
    * range cannot silently read as negative if that ever stops being true. */
   if (jaclrt_type_index(p) == 0x1F) return jacl_u64_box((long)jacl_int_val(fb_hdr(p)[0]));
   if (jaclrt_type_index(p) == 0x1E) return jacl_u64_box(jacl_fb_pti(fb_data(p)));
+  if (jaclrt_type_index(p) == 0x13) return jacl_u64_box(jacl_fstruct_data_ptr(p));
+  if (jaclrt_type_index(p) == 0x16) return jacl_u64_box(jacl_slice_ptr_raw(p));
   return p;
 }
-/* The bare i64 address a buffer / flat pointer decays to at a C-ABI extern boundary — the
+/* The bare i64 address a buffer / flat pointer / flat struct / slice decays to at a C-ABI extern boundary — the
  * unboxed form of jacl_fptr_raw (no heap cell), passed straight as a machine pointer arg. */
 long jacl_raw_ptr(JaclVal p) {
-  if (jaclrt_type_index(p) == 0x1F) return (long)jacl_int_val(fb_hdr(p)[0]);
-  if (jaclrt_type_index(p) == 0x1E) return jacl_fb_pti(fb_data(p));
+  uint32_t t = jaclrt_type_index(p);
+  if (t == 0x1F) return (long)jacl_int_val(fb_hdr(p)[0]);
+  if (t == 0x1E) return jacl_fb_pti(fb_data(p));
+  if (t == 0x13) return (long)jacl_fstruct_data_ptr(p);
+  if (t == 0x16) return (long)jacl_slice_ptr_raw(p);
+  if (t == 0x1C) {
+    JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(p));
+    return (long)jacl_int_val(jacl_vec_get(vec, 0));
+  }
   return 0;
 }

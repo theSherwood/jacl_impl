@@ -315,6 +315,15 @@ fn call_import_linked_against_runtime() {
 /// bit-for-bit at the `Module` level (import/type interning, opcode bytes, LEB128, section
 /// order). Covers all 12 instruction kinds and every terminator across the corpus.
 #[test]
+fn float_cast_and_bulk_memory() {
+    let m = parse_self_contained("float_mem");
+    let addr = temen_ir::module_null_guard() as i64 + 64;
+    let x = 4.0f64.to_bits() as i64;
+    let want = (-(4.0f64 * 2.5 + 1.5)).to_bits() as i64;
+    check(&m, 0, &[Value::I64(addr), Value::I64(x)], want);
+}
+
+#[test]
 fn encoded_binary_matches_text_module() {
     for module in [
         "add2",
@@ -325,6 +334,7 @@ fn encoded_binary_matches_text_module() {
         "call_jacl_add",
         "closure",
         "gc",
+        "float_mem",
     ] {
         let from_text = temen_text::parse_module(&emit(module))
             .unwrap_or_else(|e| panic!("parse text {module}: {e:?}"));

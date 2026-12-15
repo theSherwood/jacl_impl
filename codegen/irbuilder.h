@@ -54,6 +54,40 @@ typedef enum {
 /* Width conversions (ConvOp), in temen-ir order. */
 typedef enum { IRB_EXTEND_I32S, IRB_EXTEND_I32U, IRB_WRAP_I64 } IrConvOp;
 
+/* Float binary ops (FBinOp), in temen-ir order. */
+typedef enum {
+  IRB_FADD, IRB_FSUB, IRB_FMUL, IRB_FDIV, IRB_FMIN, IRB_FMAX, IRB_FCOPYSIGN
+} IrFloatBinOp;
+
+/* Float unary ops (FUnOp), in temen-ir order. */
+typedef enum {
+  IRB_FABS, IRB_FNEG, IRB_FSQRT, IRB_FCEIL, IRB_FFLOOR, IRB_FTRUNC, IRB_FNEAREST
+} IrFloatUnOp;
+
+/* Float comparisons (FCmpOp), in temen-ir order. */
+typedef enum {
+  IRB_FEQ, IRB_FNE, IRB_FLT, IRB_FLE, IRB_FGT, IRB_FGE
+} IrFloatCmpOp;
+
+/* Float width-change and bit-reinterpret casts (CastOp), in temen-ir order. */
+typedef enum {
+  IRB_DEMOTE, IRB_PROMOTE,
+  IRB_REINTERP_I32_F32, IRB_REINTERP_F32_I32,
+  IRB_REINTERP_I64_F64, IRB_REINTERP_F64_I64
+} IrCastOp;
+
+/* Saturating float->int conversions (FToI), in temen-ir order. */
+typedef enum {
+  IRB_FTOI_F32_I32S, IRB_FTOI_F32_I32U, IRB_FTOI_F32_I64S, IRB_FTOI_F32_I64U,
+  IRB_FTOI_F64_I32S, IRB_FTOI_F64_I32U, IRB_FTOI_F64_I64S, IRB_FTOI_F64_I64U
+} IrFToIOp;
+
+/* Int->float conversions (IToF), in temen-ir order. */
+typedef enum {
+  IRB_ITOF_I32_F32S, IRB_ITOF_I32_F32U, IRB_ITOF_I64_F32S, IRB_ITOF_I64_F32U,
+  IRB_ITOF_I32_F64S, IRB_ITOF_I32_F64U, IRB_ITOF_I64_F64S, IRB_ITOF_I64_F64U
+} IrIToFOp;
+
 typedef struct IrModule IrModule;
 typedef struct IrFunc   IrFunc;
 
@@ -98,13 +132,23 @@ IrBlock   irb_block(IrFunc *f, const IrType *params, int nparams);
 
 IrVal irb_const_i32(IrFunc *f, IrBlock b, int32_t c);
 IrVal irb_const_i64(IrFunc *f, IrBlock b, int64_t c);
+IrVal irb_const_f32(IrFunc *f, IrBlock b, uint32_t bits);
+IrVal irb_const_f64(IrFunc *f, IrBlock b, uint64_t bits);
 IrVal irb_intbin(IrFunc *f, IrBlock b, IrType ty, IrBinOp op, IrVal a, IrVal x);
 IrVal irb_intcmp(IrFunc *f, IrBlock b, IrType ty, IrCmpOp op, IrVal a, IrVal x);
+IrVal irb_floatbin(IrFunc *f, IrBlock b, IrType ty, IrFloatBinOp op, IrVal a, IrVal x);
+IrVal irb_floatun(IrFunc *f, IrBlock b, IrType ty, IrFloatUnOp op, IrVal a);
+IrVal irb_floatcmp(IrFunc *f, IrBlock b, IrType ty, IrFloatCmpOp op, IrVal a, IrVal x);
+IrVal irb_cast(IrFunc *f, IrBlock b, IrCastOp op, IrVal a);
+IrVal irb_ftoi_sat(IrFunc *f, IrBlock b, IrFToIOp op, IrVal a);
+IrVal irb_itof(IrFunc *f, IrBlock b, IrIToFOp op, IrVal a);
 IrVal irb_load(IrFunc *f, IrBlock b, IrLoadOp op, IrVal addr, uint64_t offset, uint8_t align);
 
-/* No-result instruction (no `vN =` binding). */
+/* No-result instructions (no `vN =` binding). */
 void  irb_store(IrFunc *f, IrBlock b, IrStoreOp op, IrVal addr, IrVal value,
                 uint64_t offset, uint8_t align);
+void  irb_mem_copy(IrFunc *f, IrBlock b, IrVal dst, IrVal src, IrVal len);
+void  irb_mem_fill(IrFunc *f, IrBlock b, IrVal dst, IrVal val, IrVal len);
 
 /* Direct call to a function in this module. Returns the result value id when the
  * callee has exactly one result, else 0. A callee with more than one result aborts —
