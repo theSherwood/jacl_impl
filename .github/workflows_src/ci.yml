@@ -11,19 +11,22 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  packages: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: Build & test
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/jacl-ci:latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc libffi-dev pkg-config
 
       - name: Build and run tests
         # build.sh compiles every test then runs it, exiting non-zero on
@@ -58,6 +61,7 @@ jobs:
   harness:
     name: Runtime harness · shard ${{ matrix.part }}/4
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/jacl-ci:latest
     strategy:
       fail-fast: false
       matrix:
@@ -68,6 +72,13 @@ jobs:
         with:
           submodules: recursive   # vendor/temen — temen-llvm, temen-interp, temen-jit
 
+      - name: Ensure rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -LsSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -79,25 +90,8 @@ jobs:
             vendor/temen
             vendor/temen/crates/temen-llvm
 
-      - name: Install clang/LLVM 18 and mold (temen-llvm translates the runtime bitcode)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18-dev libclang-18-dev mold
-          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
-
-      - name: Cache cargo-nextest archive
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/temen-ci/nextest
-          key: nextest-${{ runner.os }}-${{ hashFiles('vendor/temen/scripts/ci/install-nextest.sh') }}
-
-      - name: Install cargo-nextest
-        run: bash vendor/temen/scripts/ci/install-nextest.sh
-
-      # This job exists because of jacl #141. Sharded 4-way via cargo-nextest (#319) so the
-      # ~14 min serial harness finishes in ~3-4 min across free public runners. Core runtime
-      # ABI/GC/MT tests remain differential; bulk codegen tests default to JIT-only (JACL_DIFF_ALL=1
-      # opts back into full differential execution).
+      # This job exists because of jacl #141. Sharded 4-way via cargo-nextest (#319) inside
+      # ghcr.io/thesherwood/jacl-ci (#320) so clang-18/llvm-18/mold/nextest are pre-baked.
       - name: Harness tests (shard ${{ matrix.part }}/4)
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -106,11 +100,19 @@ jobs:
   app:
     name: An application links a JACL program (nimony and temen-link)
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/jacl-ci:latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive   # vendor/temen, and the nimony and nativenif provision-nimony.sh builds
+
+      - name: Ensure rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -LsSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -122,12 +124,6 @@ jobs:
             runtime/harness
             vendor/temen
             vendor/temen/crates/temen-llvm
-
-      - name: Install clang/LLVM 18 (the runtime's and the application's C)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18-dev libclang-18-dev
-          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
 
       # The nimony toolchain, cached as vendor/temen's own CI caches it: keyed on the nimony and
       # nativenif commits vendor/temen pins and on the script that builds them, exact key or rebuild.
@@ -153,16 +149,29 @@ jobs:
   playground-run-gate:
     name: Playground run path
     runs-on: ubuntu-latest
+    container: ghcr.io/thesherwood/jacl-ci:latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive   # vendor/temen — the cdylib and temen-llvm
 
+      - name: Ensure rustup
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl -LsSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Setup Rust (wasm32 for the temen-browser cdylib)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       # temen-llvm is its OWN workspace (its own Cargo.lock and target/), so leaving it out
       # meant the LLVM-bindings crate — the slowest thing in the job by far — was never cached
@@ -176,12 +185,6 @@ jobs:
             vendor/temen/browser
             vendor/temen/crates/temen-llvm
             runtime/harness
-
-      - name: Install clang/LLVM 18 (temen-llvm bakes the .temen assets)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-18 llvm-18-dev libclang-18-dev
-          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
 
       # This job exists because of jacl #134: the playground's gates only ran in pages.yml,
       # which is push-to-main only, so a PR could not see them. PR #92 broke the run-path gate,
