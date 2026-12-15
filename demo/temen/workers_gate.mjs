@@ -87,7 +87,7 @@ await page.waitForFunction(() => !document.getElementById('run-btn').disabled, n
 
 const run = async () => {
   await page.click('#run-btn');
-  await page.waitForFunction(() => /^(Done|Error)/.test(document.getElementById('status').textContent), null, { timeout: 120000 });
+  await page.waitForFunction(() => /^(Done|Error|Crashed|TEMEN)/.test(document.getElementById('status').textContent), null, { timeout: 120000 });
   return page.evaluate(() => ({ status: document.getElementById('status').textContent, output: document.getElementById('output').textContent }));
 };
 const setSource = (src) =>

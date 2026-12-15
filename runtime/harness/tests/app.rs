@@ -58,6 +58,7 @@ fn an_application_links_a_jacl_program_beside_its_nim_and_c() {
         .provide("stderr", temen_run::HostCap::stdout())
         .provide("exit", temen_run::HostCap::exit())
         .provide("vm_map", temen_run::HostCap::memory(0))
+        .provide("vm_unmap", temen_run::HostCap::memory(1))
         .provide("vm_page_size", temen_run::HostCap::memory(3))
         .provide("write", temen_run::HostCap::stdout())
         .provide("read", temen_run::HostCap::stdin())

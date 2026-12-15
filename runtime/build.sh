@@ -36,6 +36,10 @@ fi
 ( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- --core "$OUT/jaclrt.temen" )
 echo "core runtime:     $OUT/jaclrt.temen (pure language core, no unir)"
 
+# 1a-st. Single-threaded pure core (zero atomics/futexes/fibers — whole-program wasm-tier emit, #96).
+( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- --single-threaded "$OUT/jaclrt_st.temen" )
+echo "st core runtime:  $OUT/jaclrt_st.temen (single-threaded wasm-tier core)"
+
 # 1b. Unir-layered runtime (runtime/unir/ + unir_cabi.temeno, #241).
 ( cd "$DIR/harness" && cargo run --quiet --bin link_runtime -- --unir "$OUT/jaclrt_unir.temen" )
 echo "unir runtime:     $OUT/jaclrt_unir.temen (with unir $(cat "$DIR/unir/UNIR_REV"))"

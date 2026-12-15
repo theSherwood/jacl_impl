@@ -105,19 +105,33 @@ static JaclChan *chan_claim(JaclVal v, uint32_t end, const char *op, JaclVal *er
                                   : "read: not a channel's read end");
     return 0;
   }
+#ifdef JACL_SINGLE_THREADED
+  if (c->busy != 0) { *err = chan_err("channel busy"); return 0; }
+  c->busy = 1;
+  if (c->closed) {
+    c->busy = 0;
+    *err = chan_err(op);
+    return 0;
+  }
+#else
   if (__vm_atomic_cas32(&c->busy, 0, 1) != 0) { *err = chan_err("channel busy"); return 0; }
   if (c->closed) {
     __vm_atomic_store32(&c->busy, 0);
     *err = chan_err(op);
     return 0;
   }
+#endif
   return c;
 }
 
 /* Ends a claim, waking a fiber waiting to claim the end (pipe_unir.c's stage_claim). */
 static void chan_release(JaclChan *c) {
+#ifdef JACL_SINGLE_THREADED
+  c->busy = 0;
+#else
   __vm_atomic_store32(&c->busy, 0);
   (void)__vm_notify(&c->busy, 1);
+#endif
 }
 
 /* Writes every byte on a claimed write end, in frames of at most `max`. */
@@ -258,7 +272,12 @@ JaclVal jacl_collect(JaclVal src) {
 JaclVal jacl_chan_close(JaclVal ch) {
   JaclChan *c = chan_of(ch);
   if (!c) return chan_err("close: not a channel end");
+#ifdef JACL_SINGLE_THREADED
+  if (c->busy != 0) return chan_err("channel busy");
+  c->busy = 1;
+#else
   if (__vm_atomic_cas32(&c->busy, 0, 1) != 0) return chan_err("channel busy");
+#endif
   if (!c->closed) {
     c->closed = 1;
     if (c->pipe) pipe_close(c);

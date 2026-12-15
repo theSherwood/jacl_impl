@@ -64,8 +64,9 @@ interface TemenBrowserExports {
     stdinLen: number | bigint,
   ): bigint;
   // Link only: the linked module's `temen-encode` bytes land in the stdout stash (0, or -STATUS).
-  temen_link_encode_lib(
-    handle: number,
+  temen_link_encode_libs(
+    handlesPtr: number | bigint,
+    handlesLen: number | bigint,
     progPtr: number | bigint,
     progLen: number | bigint,
     entryPtr: number | bigint,
@@ -309,14 +310,22 @@ export class TemenJaclRunner {
     } catch (e) {
       return { error: String(e instanceof Error ? e.message : e) };
     }
+    const handles = new Uint8Array(new Int32Array([lib]).buffer);
+    const handlesPtr = this.load(handles);
+    const progPtr = this.load(prog);
     const entry = new TextEncoder().encode(JACL_ENTRY);
-    const rc = ex.temen_link_encode_lib(
-      lib,
-      this.load(prog),
+    const entryPtr = this.load(entry);
+    const rc = ex.temen_link_encode_libs(
+      this.usize(handlesPtr),
+      this.usize(1),
+      this.usize(progPtr),
       this.usize(prog.length),
-      this.load(entry),
+      this.usize(entryPtr),
       this.usize(entry.length),
     );
+    ex.temen_dealloc(this.usize(handlesPtr), this.usize(handles.length));
+    ex.temen_dealloc(this.usize(progPtr), this.usize(prog.length));
+    ex.temen_dealloc(this.usize(entryPtr), this.usize(entry.length));
     if (rc !== 0) return { error: statusMessage(ex.temen_status()) };
     const n = Number(ex.temen_stdout_len());
     return new Uint8Array(ex.memory.buffer, Number(ex.temen_stdout_ptr()), n).slice();

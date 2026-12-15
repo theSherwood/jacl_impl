@@ -31,6 +31,158 @@
 #include "jaclrt.h"
 #include <string.h>
 
+extern JaclVal jacl_ctx_cur;
+
+#define JACL_ARGS_BLOB     ((const unsigned char *)(uintptr_t)(16384 + 128))
+#define JACL_ARGS_BLOB_END ((const unsigned char *)(uintptr_t)(16384 + 16384))
+
+/* Parses an arguments blob of the §3e shape — `{argc: u32, envc: u32}`, then argc strings and envc
+ * `KEY=VALUE` strings, each NUL-terminated — within `len` bytes: `*argv` gets the strings as a
+ * vector and `*env` the entries as a map, for each that is not NULL. */
+void jacl_args_blob(const unsigned char *b, uint64_t len, JaclVal *argv, JaclVal *env) {
+  if (argv) *argv = jacl_vec_empty();
+  if (env) *env = jacl_map_empty();
+  if (len < 8) return;
+  uint32_t argc = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+  uint32_t envc = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+  const unsigned char *s = b + 8, *end = b + len;
+  for (uint64_t i = 0; i < (uint64_t)argc + envc && s < end; i++) {
+    const unsigned char *str = s;
+    while (s < end && *s) s++;
+    if (s >= end) break;              /* unterminated */
+    uint32_t n = (uint32_t)(s - str);
+    s++;
+    if (i < argc) {
+      if (argv) *argv = jacl_vec_push(*argv, jacl_str_new((const char *)str, n));
+      continue;
+    }
+    uint32_t k = 0;
+    while (k < n && str[k] != '=') k++;
+    if (!env || k == n) continue;     /* not KEY=VALUE */
+    *env = jacl_map_set(*env, jacl_str_new((const char *)str, k),
+                        jacl_str_new((const char *)str + k + 1, n - k - 1));
+  }
+}
+
+JaclVal jacl_root_env(void) {
+  JACL_KEEP(keep, 1);
+  jacl_args_blob(JACL_ARGS_BLOB, (uint64_t)(JACL_ARGS_BLOB_END - JACL_ARGS_BLOB), 0, &keep[0]);
+  JACL_KEEP_RETURN(keep, keep[0]);
+}
+
+/* Inline program prologue/epilogue for non-concurrent programs (zero root fiber / cont.suspend,
+ * jacl_impl#96). Mirrors jacl_sched_run_main's pipeline stage finish and uncaught error reporting.
+ * Note: do NOT seed jacl_env_cur here — jacl_env() lazily checks jacl_stage() so pipeline stages
+ * receive their spawner's with-env map rather than the root host environment. */
+void jacl_main_begin(void) {
+}
+
+JaclVal jacl_main_finish(JaclVal result) {
+  { extern JaclVal jacl_stage_finish(JaclVal); result = jacl_stage_finish(result); }
+  if (jaclrt_is_error(result)) { extern JaclVal jacl_print(JaclVal); (void)jacl_print(result); }
+  return result;
+}
+
+#ifdef JACL_SINGLE_THREADED
+/* Single-threaded / browser wasm-tier scheduler (jacl_impl#96): zero atomics, zero futexes,
+ * zero fibers, zero worker threads. Runs the program body directly on the main stack so
+ * `temen_wasm_jit::analyze` admits the whole module (`mixed_ok == true`). */
+
+static int32_t jacl_st_cancel_word;
+#define JACL_BATCH_MAX 64
+long jacl_batch_arg[JACL_BATCH_MAX];
+long jacl_batch_result[JACL_BATCH_MAX];
+long jacl_batch_n;
+
+void jacl_sched_mark_roots(void) {
+  { extern JaclVal jacl_ctx_cur; jacl_gc_mark(jacl_ctx_cur); }
+  { extern JaclVal jacl_stage_ends[3]; for (int i = 0; i < 3; i++) jacl_gc_mark(jacl_stage_ends[i]); }
+  jacl_pipe_mark_roots();
+  { extern JaclVal jacl_env_cur; jacl_gc_mark(jacl_env_cur); }
+  { extern JaclVal jacl_module_globals; jacl_gc_mark(jacl_module_globals); }
+  { extern JaclVal jacl_vfs; jacl_gc_mark(jacl_vfs); }
+  { extern JaclVal jacl_proc_sigs; jacl_gc_mark(jacl_proc_sigs); }
+  jacl_trace_mark_roots();
+}
+
+JaclVal jacl_sched_run_main(JaclVal fnref) {
+  long (*entry)(long) = (long (*)(long))(uintptr_t)(uint64_t)fnref;
+  JaclVal result = (JaclVal)entry(0);
+  { extern JaclVal jacl_stage_finish(JaclVal); result = jacl_stage_finish(result); }
+  if (jaclrt_is_error(result)) { extern JaclVal jacl_print(JaclVal); (void)jacl_print(result); }
+  return result;
+}
+
+JaclVal jacl_spawn(JaclVal closure) {
+  JACL_KEEP(keep, 2);
+  keep[0] = closure;
+  long (*fn)(long) = (long (*)(long))(uintptr_t)(uint64_t)jacl_closure_fn(closure);
+  JaclVal res = (JaclVal)fn((long)closure);
+  keep[1] = res;
+  JaclObj *j = (JaclObj *)jacl_alloc(JOBJ_NODE, (uint32_t)(2 * sizeof(int64_t)));
+  int64_t *p = (int64_t *)jacl_obj_payload(j);
+  p[0] = 1;
+  p[1] = (int64_t)res;
+  JACL_KEEP_RETURN(keep, jaclrt_from_ptr(JACL_TAG_STREAM, j));
+}
+
+JaclVal jacl_await(JaclVal future) {
+  JaclObj *j = (JaclObj *)jaclrt_as_ptr(future);
+  int64_t *p = (int64_t *)jacl_obj_payload(j);
+  return (JaclVal)p[1];
+}
+
+int32_t *jacl_cancel_word(void) { return &jacl_st_cancel_word; }
+int  jacl_ctl_pending(void) { return 0; }
+void jacl_ctl_point(void) {}
+int  jacl_task_is_ending(void) { return 0; }
+void jacl_loop_point(void) {}
+void jacl_repl_call_enter(void) {}
+void jacl_repl_call_leave(void) {}
+void jacl_task_set_budgets(int64_t fuel, int64_t mem, int64_t *prev_fuel, int64_t *prev_mem) {
+  (void)fuel; (void)mem;
+  if (prev_fuel) *prev_fuel = -1;
+  if (prev_mem) *prev_mem = -1;
+}
+void jacl_task_set_repl_unit(int32_t unit, void (*on_cancel)(int32_t)) { (void)unit; (void)on_cancel; }
+int  jacl_task_charge_mem(uint32_t bytes) { (void)bytes; return 1; }
+void jacl_sched_try_oom_abort(void) {}
+void jacl_task_end(JaclVal v) { (void)v; }
+JaclVal jacl_cancel(JaclVal fut)  { (void)fut; return JACL_FALSE; }
+JaclVal jacl_suspend(JaclVal fut) { (void)fut; return JACL_FALSE; }
+JaclVal jacl_resume(JaclVal fut)  { (void)fut; return JACL_FALSE; }
+JaclVal jacl_done(JaclVal fut)    { (void)fut; return JACL_TRUE; }
+
+JaclVal jacl_parallel(JaclVal closures) {
+  JACL_KEEP(keep, 3);
+  keep[0] = closures;
+  keep[1] = jacl_vec_empty();
+  uint32_t n = jacl_vec_count(closures);
+  for (uint32_t i = 0; i < n; i++) {
+    JaclVal c = jacl_vec_get(keep[0], i);
+    keep[2] = c;
+    long (*fn)(long) = (long (*)(long))(uintptr_t)(uint64_t)jacl_closure_fn(c);
+    JaclVal r = (JaclVal)fn((long)c);
+    keep[1] = jacl_vec_push(keep[1], r);
+  }
+  JACL_KEEP_RETURN(keep, keep[1]);
+}
+
+JaclVal jacl_race(JaclVal closures) {
+  uint32_t n = jacl_vec_count(closures);
+  if (n == 0) return JACL_NIL;
+  JaclVal c = jacl_vec_get(closures, 0);
+  long (*fn)(long) = (long (*)(long))(uintptr_t)(uint64_t)jacl_closure_fn(c);
+  return (JaclVal)fn((long)c);
+}
+
+void jacl_sched_run_batch(JaclTaskFn *fn, long *arg, long *result, long n, int nworkers) {
+  (void)nworkers;
+  for (long i = 0; i < n; i++) result[i] = fn[i](arg[i]);
+}
+
+#else /* Multi-worker / fiber scheduler */
+
 int  __vm_thread_spawn(long (*fn)(long), void *stack, long arg);
 /* temen#2667: *status 0, or -EBADF for a spent handle. The status is stored unconditionally. */
 long __vm_thread_join(int h, long *status);
@@ -54,11 +206,6 @@ int  __vm_wait32(void *p, int expected, long timeout_ns);
 int  __vm_notify(void *p, int count);
 long __vm_vcpu_tls_get(void);
 void __vm_vcpu_tls_set(long v);
-
-/* The ambient dynamic-scope $ctx (a persistent map). Each task snapshots it at spawn and
- * runs with its own copy, so a parent's later `set $ctx->…` doesn't reach an in-flight task
- * and a task's mutations don't leak back — resume_job installs/captures it per slice. */
-extern JaclVal jacl_ctx_cur;
 
 #define JACL_SCHED_MAX_WORKERS 16
 #define JACL_SCHED_STACK       (1u << 16)
@@ -616,47 +763,7 @@ static long worker_thread(long arg) { __vm_vcpu_tls_set(arg); jacl_gc_worker_reg
  * bytes, but it is only synthesized for a unit with a `main`, and the runtime is a library. A host
  * that seeds nothing leaves the region zero (argc = envc = 0): no entry. Only reached from
  * jacl_sched_run_main, so the off-TEMEN unit tests (rt_native_shim.c), which never run the
- * scheduler, never touch the address. */
-#define JACL_ARGS_BLOB     ((const unsigned char *)(uintptr_t)(16384 + 128))
-#define JACL_ARGS_BLOB_END ((const unsigned char *)(uintptr_t)(16384 + 16384))
-
-/* Parses an arguments blob of the §3e shape — `{argc: u32, envc: u32}`, then argc strings and envc
- * `KEY=VALUE` strings, each NUL-terminated — within `len` bytes: `*argv` gets the strings as a
- * vector and `*env` the entries as a map, for each that is not NULL. The root's blob is the host's;
- * a stage's is its spawn payload, which pipe_unir.c writes in the same shape (docs/CTX_ENV.md). A
- * malformed tail names nothing. The caller keeps `*argv` and `*env` where the collector sees them. */
-void jacl_args_blob(const unsigned char *b, uint64_t len, JaclVal *argv, JaclVal *env) {
-  if (argv) *argv = jacl_vec_empty();
-  if (env) *env = jacl_map_empty();
-  if (len < 8) return;
-  uint32_t argc = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
-  uint32_t envc = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
-  const unsigned char *s = b + 8, *end = b + len;
-  for (uint64_t i = 0; i < (uint64_t)argc + envc && s < end; i++) {
-    const unsigned char *str = s;
-    while (s < end && *s) s++;
-    if (s >= end) break;              /* unterminated */
-    uint32_t n = (uint32_t)(s - str);
-    s++;
-    if (i < argc) {
-      if (argv) *argv = jacl_vec_push(*argv, jacl_str_new((const char *)str, n));
-      continue;
-    }
-    uint32_t k = 0;
-    while (k < n && str[k] != '=') k++;
-    if (!env || k == n) continue;     /* not KEY=VALUE */
-    *env = jacl_map_set(*env, jacl_str_new((const char *)str, k),
-                        jacl_str_new((const char *)str + k + 1, n - k - 1));
-  }
-}
-
-/* The root vat's environment: the host's blob (its endowment from the host). Called only from
- * JACL code on TEMEN, like jacl_sched_run_main's read of the same bytes. */
-JaclVal jacl_root_env(void) {
-  JACL_KEEP(keep, 1);
-  jacl_args_blob(JACL_ARGS_BLOB, (uint64_t)(JACL_ARGS_BLOB_END - JACL_ARGS_BLOB), 0, &keep[0]);
-  JACL_KEEP_RETURN(keep, keep[0]);
-}
+ * scheduler, never touch the address. (Defined above #ifdef JACL_SINGLE_THREADED.) */
 
 /* `JACL_WORKERS=N` from the environment, or `dflt` when the entry is absent or not a number. */
 static long jacl_env_workers(long dflt) {
@@ -1148,3 +1255,5 @@ void jacl_sched_run_batch(JaclTaskFn *fn, long *arg, long *result, long n, int n
   for (long i = 0; i < n; i++) result[i] = jacl_batch_result[i];
   jacl_batch_n = 0;
 }
+
+#endif /* JACL_SINGLE_THREADED */

@@ -79,7 +79,13 @@ fn main() {
     };
 
     eprintln!("emit_temen: translating runtime + catalog…");
-    let rt = jacl_runtime_harness::runtime_for_program(&program, false);
+    let rt = if jacl_runtime_harness::program_uses_unir(&program) {
+        jacl_runtime_harness::translate_runtime()
+    } else if jacl_runtime_harness::program_uses_concurrency(&program) {
+        jacl_runtime_harness::translate_runtime_core()
+    } else {
+        jacl_runtime_harness::translate_runtime_single_threaded()
+    };
     let cat = jacl_runtime_harness::translate_catalog();
 
     // Read before linking: the linker resolves the data-image funcrefs and clears the list.

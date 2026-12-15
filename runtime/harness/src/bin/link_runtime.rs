@@ -9,13 +9,16 @@
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let unir = args.iter().any(|a| a == "--unir");
-    args.retain(|a| a != "--unir" && a != "--core");
+    let st = args.iter().any(|a| a == "--single-threaded");
+    args.retain(|a| a != "--unir" && a != "--core" && a != "--single-threaded");
     let [out] = args.as_slice() else {
-        eprintln!("usage: link_runtime [--core | --unir] <out.temen>");
+        eprintln!("usage: link_runtime [--core | --single-threaded | --unir] <out.temen>");
         std::process::exit(2);
     };
     let rt = if unir {
         jacl_runtime_harness::translate_runtime()
+    } else if st {
+        jacl_runtime_harness::translate_runtime_single_threaded()
     } else {
         jacl_runtime_harness::translate_runtime_core()
     };
