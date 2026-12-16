@@ -14,6 +14,9 @@ int  __vm_notify(void *p, int n) { (void)p; (void)n; return 0; }
 int  __vm_wait32(void *p, int e, long t) { (void)p; (void)e; (void)t; return 1; }
 long __vm_fiber_suspend(long v) { (void)v; return 0; }
 long __vm_map(long off, long len, int prot) { (void)off; (void)len; (void)prot; return -1; }
+long __vm_unmap(long off, long len) { (void)off; (void)len; return -1; }
+long __vm_protect(long off, long len, int prot) { (void)off; (void)len; (void)prot; return -1; }
+long __vm_map_any(long len, long align, int prot) { (void)len; (void)align; (void)prot; return -1; }
 /* Inert stubs — caps/fibers/threads the codec never invokes (pulled in by the unity). */
 int  __vm_cap_resolve(const char *name, long len) { (void)name; (void)len; return -1; }
 int  __vm_cap_list(void *buf, long cap) { (void)buf; (void)cap; return 0; }

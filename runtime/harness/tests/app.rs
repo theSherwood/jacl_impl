@@ -59,10 +59,12 @@ fn an_application_links_a_jacl_program_beside_its_nim_and_c() {
         .provide("exit", temen_run::HostCap::exit())
         .provide("vm_map", temen_run::HostCap::memory(0))
         .provide("vm_unmap", temen_run::HostCap::memory(1))
+        .provide("vm_protect", temen_run::HostCap::memory(2))
         .provide("vm_page_size", temen_run::HostCap::memory(3))
         .provide("write", temen_run::HostCap::stdout())
         .provide("read", temen_run::HostCap::stdin())
-        .provide("vm_region_create", temen_run::HostCap::memory(4));
+        .provide("vm_region_create", temen_run::HostCap::memory(4))
+        .provide("vm_map_any", temen_run::HostCap::memory(5));
     let inst = temen_run::instantiate_with_imports(app, imports).expect("instantiate app.temen");
     for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
         let run = inst

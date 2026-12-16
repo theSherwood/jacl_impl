@@ -11,8 +11,9 @@
  *   - Multi-vCPU fiber-aware stop-the-world quiesce (suspending task fibers to bare OS threads
  *     before calling `temen_gc_collect()`, `#142`). Compiled out completely under
  *     `-DJACL_SINGLE_THREADED` (`#96`) so browser / wasm-tier builds have zero atomics/futexes.
- *   - Lazy non-GC dynamic VA helpers (`jacl_dyn_va_for` / `jacl_dyn_map_slot`) for task/generator/
- *     vCPU stacks and Unir pools, placed cleanly below `libtemen_gc`'s arena base.
+ *   - Dynamic VA helpers (`jacl_dyn_alloc` / `jacl_dyn_reserve` / `jacl_dyn_commit` /
+ *     `jacl_dyn_free`) backed by TEMEN's `AddressSpace::map_any` (`__vm_map_any` /
+ *     `__vm_protect` / `__vm_unmap`), eliminating hardcoded VA bands (`jacl_impl#347`).
  */
 #include "jaclrt.h"
 #include <stdint.h>
@@ -24,15 +25,12 @@
  * runs in CI jobs that do not check out vendor/temen. Provide a simple calloc-backed
  * allocator and no-op GC/root hooks so codec round-trip tests need zero submodules. */
 #define JACL_MAX_WORKERS        64
-#define JACL_DYN_TASK_OFF       (0ul << 20)
-#define JACL_DYN_GEN_OFF        (4ul << 20)
-#define JACL_DYN_VCPU_OFF       (6ul << 20)
-#define JACL_DYN_UNIR_POOL_OFF  (8ul << 20)
-#define JACL_DYN_UNIR_MAP_OFF   (24ul << 20)
 static int32_t jacl_dyn_enabled;
 static int32_t jacl_gc_in_task[JACL_MAX_WORKERS];
-static uint64_t jacl_dyn_va_for(uint64_t off) { (void)off; return 0; }
-static void *jacl_dyn_map_slot(uint64_t off, uint32_t len) { (void)off; (void)len; return 0; }
+static void *jacl_dyn_alloc(uint64_t len, uint64_t align) { (void)len; (void)align; return 0; }
+static void *jacl_dyn_reserve(uint64_t len, uint64_t align) { (void)len; (void)align; return 0; }
+static int   jacl_dyn_commit(void *addr, uint64_t len) { (void)addr; (void)len; return 0; }
+static void  jacl_dyn_free(void *addr, uint64_t len) { (void)addr; (void)len; }
 void jacl_root_enter(JaclRootFrame *f) { (void)f; }
 void jacl_root_leave(JaclRootFrame *f) { (void)f; }
 JaclRootFrame *jacl_root_swap(JaclRootFrame *n) { (void)n; return 0; }
@@ -79,7 +77,8 @@ void *jacl_alloc(uint32_t obj_type, uint32_t payload) {
 
 #ifdef JACL_LINK_LIBTEMEN_GC
 #include "../vendor/temen/crates/temen-llvm/gc/temen_gc.h"
-extern long __vm_map(long off, long len, int prot);
+extern long __vm_map_any(long len, long align, int prot);
+extern long __vm_unmap(long off, long len);
 #ifndef JACL_SINGLE_THREADED
 extern int  __vm_wait32(void *p, int expected, long timeout_ns);
 extern int  __vm_notify(void *p, int count);
@@ -89,6 +88,8 @@ extern long __vm_vcpu_tls_get(void);
 #define TEMEN_GC_NO_HEAP_BASE_SYM 1
 #include "../vendor/temen/crates/temen-llvm/gc/libtemen_gc.c"
 #endif
+
+extern long __vm_protect(long off, long len, int prot);
 
 #ifndef JACL_SINGLE_THREADED
 long __vm_atomic_add(void *p, long v);
@@ -103,49 +104,34 @@ void __vm_vcpu_tls_set(long v);
 #define JACL_GRANULE      16u
 #define JACL_MAX_WORKERS  64
 
-/* Dynamic VA layout for non-GC stacks & Unir pools above `window_end + 16 MiB` (leaving 16 MiB
- * of sbrk/C/Nim heap headroom for co-linked apps like examples/app). `libtemen_gc`'s AddressSpace
- * arena starts at `JACL_DYN_GC_ARENA_OFF` (48 MiB above `jacl_dyn_base`) and skips `-EEXIST`
- * collisions with any `SharedRegion` or co-linked allocator. */
-#define JACL_DYN_SBRK_HEADROOM  (16ul << 20)
-#define JACL_DYN_TASK_OFF       (0ul << 20)    /* 64 * 64 KiB = 4 MiB VA (mapped lazily per slot) */
-#define JACL_DYN_GEN_OFF        (4ul << 20)    /* 32 * 64 KiB = 2 MiB VA (mapped lazily per slot) */
-#define JACL_DYN_VCPU_OFF       (6ul << 20)    /* 32 * 64 KiB = 2 MiB VA (pool + batch stacks) */
-#define JACL_DYN_UNIR_POOL_OFF  (8ul << 20)    /* 16 MiB VA for unir_host_alloc (lazy 1 MiB slabs) */
-#define JACL_DYN_UNIR_MAP_OFF   (24ul << 20)   /* 16 MiB VA for unir SharedRegion mappings */
-#define JACL_DYN_GC_ARENA_OFF   (48ul << 20)   /* libtemen_gc AddressSpace arena base */
-
-static uint64_t jacl_dyn_base;
 static int32_t  jacl_dyn_enabled;
 static uint64_t jacl_gc_arena_lo;
 static int32_t  jacl_heap_inited;
 
-static uint64_t jacl_dyn_choose_base(void) {
-#ifdef JACL_NATIVE_SHIM
-  return 0;
-#else
-  /* POWERBOX_HEAP_BRK (16384 + 32) is seeded to `1 << size_log2` by synth_manifest_start(..., true). */
-  long brk = *(volatile long *)(uintptr_t)(16384u + 32u);
-  if (brk > 0) {
-    uint64_t b = ((uint64_t)brk + 0xFFFFul) & ~0xFFFFul;
-    return b + JACL_DYN_SBRK_HEADROOM;
-  }
-  /* Bare driver (run_test without _start): start at 32 MiB, well above static BSS. */
-  return 32ul << 20;
-#endif
+/* Shared kernel-brokered VA helpers for sched.c, fiber.c, and unir/chan_unir.c (unity-included).
+ * Every allocation/reservation goes through TEMEN's `AddressSpace::map_any` so JACL stacks,
+ * Unir pools/regions, `libtemen_gc`, and any co-linked allocator (`libtemen_alloc`, Nim, C)
+ * coexist in one domain with zero hardcoded VA bands (`jacl_impl#347`). */
+static void *jacl_dyn_alloc(uint64_t len, uint64_t align) {
+  if (!jacl_dyn_enabled || len == 0) return 0;
+  long r = __vm_map_any((long)len, (long)align, 3);
+  return r > 0 ? (void *)(uintptr_t)(uint64_t)r : 0;
 }
 
-/* Shared helpers for sched.c, fiber.c, and unir/chan_unir.c (unity-included). */
-static uint64_t jacl_dyn_va_for(uint64_t off) {
-  uint64_t base = jacl_dyn_base ? jacl_dyn_base : jacl_dyn_choose_base();
-  return base ? base + off : 0;
+static void *jacl_dyn_reserve(uint64_t len, uint64_t align) {
+  if (len == 0) return 0;
+  long r = __vm_map_any((long)len, (long)align, 0);
+  return r > 0 ? (void *)(uintptr_t)(uint64_t)r : 0;
 }
 
-static void *jacl_dyn_map_slot(uint64_t off, uint32_t len) {
-  if (!jacl_dyn_enabled || !jacl_dyn_base) return 0;
-  uint64_t addr = jacl_dyn_base + off;
-  if (__vm_map((long)addr, (long)len, 3) != 0) return 0;
-  return (void *)(uintptr_t)addr;
+static int jacl_dyn_commit(void *addr, uint64_t len) {
+  if (!addr || len == 0) return 0;
+  return __vm_protect((long)(uintptr_t)addr, (long)len, 3) == 0;
+}
+
+static void jacl_dyn_free(void *addr, uint64_t len) {
+  if (!addr || len == 0) return;
+  (void)__vm_unmap((long)(uintptr_t)addr, (long)len);
 }
 
 /* ---- Shadow root stack & C allocation pin stack (delegated to libtemen_gc) ---- */
@@ -445,21 +431,27 @@ void jacl_heap_init(void) {
   jacl_gc_active[0] = 1;
 #endif
 
-  uint64_t base = jacl_dyn_choose_base();
-  if (base) {
-    jacl_dyn_base = base;
 #ifdef JACL_HEAP_BYTES
-    jacl_dyn_enabled = 0;
-    uint64_t arena = base + JACL_DYN_GC_ARENA_OFF;
-    jacl_gc_arena_lo = arena;
-    (void)temen_gc_init((size_t)arena, (size_t)(arena + (uint64_t)JACL_HEAP_BYTES));
-#else
-    jacl_dyn_enabled = 1;
-    uint64_t arena = base + JACL_DYN_GC_ARENA_OFF;
-    jacl_gc_arena_lo = arena;
-    (void)temen_gc_init((size_t)arena, 0);
-#endif
+  jacl_dyn_enabled = 0;
+  /* Reserve an aligned VA band via __vm_map_any and release it immediately so libtemen_gc's
+   * bounded __vm_map mode maps segments strictly within [arena, arena + cap) without any
+   * hardcoded VA offset. */
+  uint64_t cap = (uint64_t)JACL_HEAP_BYTES;
+  if (cap < (256ul << 10)) cap = (256ul << 10);
+  long r = __vm_map_any((long)cap, (long)(256ul << 10), 0);
+  if (r > 0) {
+    (void)__vm_unmap(r, (long)cap);
+    jacl_gc_arena_lo = (uint64_t)r;
+    (void)temen_gc_init((size_t)r, (size_t)((uint64_t)r + cap));
+  } else {
+    jacl_gc_arena_lo = 0;
+    (void)temen_gc_init(0, 0);
   }
+#else
+  jacl_dyn_enabled = 1;
+  jacl_gc_arena_lo = 0;
+  (void)temen_gc_init(0, 0);
+#endif
 
   TemenGcHooks hooks;
   hooks.val_to_ptr = jacl_gc_val_to_ptr;
