@@ -26,7 +26,7 @@ void unir_host_free(void *ptr, uint64_t size, uint64_t align) {
 extern int64_t __vm_post(int32_t region, int64_t off, int64_t badge);
 
 int64_t mux_host_main(void) {
-  unir_vat *vat = unir_vat_root(16ull << 20, 20ull << 20);
+  unir_vat *vat = unir_vat_root(0, 0);
   if (!vat) return 10;
 
   int64_t srv_mod = unir_endowed(vat, "bin.server", 10);

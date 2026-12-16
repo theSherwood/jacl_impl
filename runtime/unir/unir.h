@@ -48,11 +48,13 @@ typedef struct unir_grant {
 /* The unit's heap, `unir_host_alloc` and `unir_host_free`, which the embedder defines, is
  * declared in `unir_store.h`: its handles, the vat's bookkeeping and the store all use it. */
 
-/* The root vat. Regions map in [map_base, map_end), which must be free window space. */
+/* The root vat. `map_base` and `map_end` are ignored (decision #736.1: regions are placed by
+ * temen's kernel VA broker via `__vm_region_map_any`); callers may pass 0, 0. */
 unir_vat *unir_vat_root(uint64_t map_base, uint64_t map_end);
 
 /* A spawned child's vat, holding the arguments its parent passed (NULL if they are
- * malformed). Only a child may call it: a root's argument area holds the host's argv. */
+ * malformed). Only a child may call it: a root's argument area holds the host's argv.
+ * `map_base` and `map_end` are ignored (decision #736.1); callers may pass 0, 0. */
 unir_vat *unir_vat_child(uint64_t map_base, uint64_t map_end);
 
 /* Copies the vat's arguments into `buf`; returns their length, or UNIR_ETOO_SMALL. */
