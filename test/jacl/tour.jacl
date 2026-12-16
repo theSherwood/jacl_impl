@@ -215,13 +215,11 @@ proc main {} {
 
   # ----- streams -----
   # Lazy sequences from generators (`yield`), ranges, or `lines`.
-  # `collect` materializes; `filter`/`transform` work on either. Collecting
-  # a TYPED stream produces a typed vec — [Vec i64] here (typed collect) —
-  # so the comparisons use typed-vec literals. Dyn streams (like the
-  # unannotated `count-up` below) still collect to a plain vec.
-  assert [== [collect [range-inclusive 1 5]] [[Vec i64] 1 2 3 4 5]]
-  assert [== [collect [transform [range-inclusive 1 5] [\ * $it 2]]] [[Vec i64] 2 4 6 8 10]]
-  assert [== [collect [transform [filter [range-inclusive 1 6] [\ == 0 [% $it 2]]] [\ * $it $it]]] [[Vec i64] 4 16 36]]
+  # `collect` materializes into a dynamic `vec`; `filter`/`transform`
+  # work on either streams or vectors.
+  assert [== [collect [range-inclusive 1 5]] [vec 1 2 3 4 5]]
+  assert [== [collect [transform [range-inclusive 1 5] [\ * $it 2]]] [vec 2 4 6 8 10]]
+  assert [== [collect [transform [filter [range-inclusive 1 6] [\ == 0 [% $it 2]]] [\ * $it $it]]] [vec 4 16 36]]
 
   # ----- generators -----
   # `count-up` (defined above) is a generator: each call returns a
@@ -242,12 +240,14 @@ proc main {} {
   assert [== $head first]
   assert [== $tail [vec second third]]
 
-  # ----- structs -----
-  # `struct Name {type field, ...}` at module level. Constructor
-  # `[Name vals...]`. Field access via `->`.
+  # ----- structs & flat LP64 layout -----
+  # `struct Name {type field, ...}` at module level. Flat C-ABI LP64 LE layout;
+  # constructor `[Name field val ...]`; field access via `->`; `sizeof`/`alignof`.
   def pt [Pt x 3 y 4]
   assert [== $pt->x 3]
   assert [== $pt->y 4]
+  assert [== [sizeof Pt] 8]
+  assert [== [alignof Pt] 4]
 
   # ----- maps -----
   # `[map "k" v "k2" v2 ...]`. `map-get` reads; `->` is sugar for
@@ -257,15 +257,19 @@ proc main {} {
   def cfg [map port 42]
   assert [== $cfg->port 42]
 
-  # ----- typed collections -----
-  # `[Vec T]` / `[Map K V]` parameterize element / key / value types. The typed
-  # binding requires the typed constructor (`[[Vec i32] ...]`), and the
-  # compiler checks element types at push/set sites. Untyped `[vec ...]`
-  # / `[map ...]` still work for dyn-everything use.
-  def [Vec i32] typed-nums [[Vec i32] 10 20 30]
-  assert [== [vec-get $typed-nums 1] 20]
-  def [Map dyn Pt] coords [[Map dyn Pt] origin [Pt x 0 y 0] right [Pt x 1 y 0]]
-  assert [== [map-get $coords right]->x 1]
+  # ----- static collections & explicit box/unbox border -----
+  # `[Arr T]`, `[Buf N T]`, and `[Slice T]` hold static C-ABI types. Dynamic
+  # `[vec ...]` / `[map ...]` hold `dyn` values; structs cross the border
+  # explicitly via `[box ...]` and `[unbox T ...]`.
+  def [Arr i32] typed-nums [[Arr i32] 10 20 30]
+  assert [== [arr-get $typed-nums 1] 20]
+  def [Buf 3 i32] buf [[Buf 3 i32] 4 5 6]
+  def [Slice i32] sl [as-slice $buf]
+  assert [== [slice-len $sl] 3]
+  assert [== [slice-get $sl 2] 6]
+  def coords [map origin [box [Pt x 0 y 0]] right [box [Pt x 1 y 0]]]
+  def Pt right-pt [unbox Pt [map-get $coords right]]
+  assert [== $right-pt->x 1]
 
   # ----- mutable state -----
   # `box` is thread-local; `atom` is CAS-shared. `reset` stores;

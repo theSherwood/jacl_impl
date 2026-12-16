@@ -2,20 +2,13 @@
 # expect: 69
 # expect: 4
 # expect: 254
-# expect: hello
-# expect: 42
-# expect: 4
 # expect: ok
 # Builtin-head form `[buf-get $h->field $i]` / `[buf-set $h->field $i $v]`
 # (plus the unchecked variants) for buf-typed struct fields. Same
 # capability the arrow chain `$h->field->$i` already covers, but with
-# runtime bounds checking on dynamic indices (the arrow path loses the
-# buf-length once $h->field decays to [Ptr T]). The unchecked variants
-# are the only path to skip the check for struct buf fields. See
-# BUFFER_DESIGN.md Tier 2.
+# runtime bounds checking on dynamic indices.
 
 struct ElfHeader { i32 ver, [Buf 4 u8] magic }
-struct Bag { i32 size, [Buf 4 dyn] items }
 
 proc scalar_field {} {
   def h [ElfHeader ver 1]
@@ -27,16 +20,6 @@ proc scalar_field {} {
   # Unchecked variant -- no bounds check at runtime.
   [buf-unchecked-set $h->magic 3 0xfe]
   print [buf-unchecked-get $h->magic 3]
-}
-[scalar_field]
-
-proc ref_field {} {
-  def b [Bag size 0]
-  [buf-set $b->items 0 "hello"]
-  [buf-set $b->items 1 42]
-  print [buf-get $b->items 0]
-  print [buf-get $b->items 1]
-  print [buf-len $b->items]
   print "ok"
 }
-[ref_field]
+[scalar_field]

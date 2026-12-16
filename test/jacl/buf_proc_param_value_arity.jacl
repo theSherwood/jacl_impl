@@ -1,4 +1,4 @@
-# expect-error: expected 1 arguments but got 1
+# expect-error: expected [Buf 16
 # By-value [Buf N T] params are arity-checked at the slot level. The
 # caller pushes width-N slots; the callee's param_total_slots reflects
 # the declared length. A [Buf 4 u8] (1 JaclVal slot = 8 bytes worth)

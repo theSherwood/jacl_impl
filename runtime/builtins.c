@@ -1027,7 +1027,10 @@ JaclVal jacl_is_future_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) ==
 JaclVal jacl_is_map_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x07); }
 /* Is V a closure? (0x08) — guards an indirect call so calling a non-callable errors cleanly
  * ("cannot call") instead of reading a garbage function index. */
-JaclVal jacl_is_closure_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x08); }
+JaclVal jacl_is_closure_v(JaclVal v) {
+  uint32_t t = jaclrt_type_index(v);
+  return jaclrt_bool(t == 0x08 || t == 0x17);
+}
 /* The `cannot call` error for a non-callable head value. */
 JaclVal jacl_cannot_call(void) { return jaclrt_set_error(jacl_str_new("cannot call", 11)); }
 
@@ -1510,7 +1513,9 @@ JaclVal jacl_ptr_cast(JaclVal addr, JaclVal name) {
 }
 JaclVal jacl_ptr_addr(JaclVal p) {
   if (jaclrt_is_error(p)) return p;
-  if (jaclrt_type_index(p) != 0x1C) return p;   /* already a raw address (untyped/decayed) */
+  uint32_t t = jaclrt_type_index(p);
+  if (t == 0x1F || t == 0x1E || t == 0x13 || t == 0x16) return jacl_fptr_raw(p);
+  if (t != 0x1C) return p;   /* already a raw address (untyped/decayed) */
   JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(p));
   return jacl_vec_get(vec, 0);
 }

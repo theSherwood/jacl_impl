@@ -2055,20 +2055,20 @@ fn a_destructuring_dotdot_takes_the_struct_the_typer_infers() {
     let out = staged_stdout(
         "dotdot_typer",
         "struct P {i32 x, i32 y}\n\
-         struct Q {P at, str name}\n\
+         struct Q {P at, i32 tag}\n\
          def p [P x 1 y 2]\n\
          proc show {} { def {..} $p; + $x $y }\n\
          print [show]\n\
          proc origin {} P { P x 5 y 6 }\n\
          def {..} [origin]\n\
          print [+ $x $y]\n\
-         def ps [[Vec P] [P x 10 y 20] [P x 30 y 40]]\n\
+         def ps [[Arr P] [P x 10 y 20] [P x 30 y 40]]\n\
          for $ps q { def {..} $q; print [+ $x $y] }\n\
-         def {..} [Q at [P x 3 y 4] name n]\n\
+         def {..} [Q at [P x 3 y 4] tag 9]\n\
          def {..} $at\n\
-         print \"$name $x $y\"\n",
+         print \"$tag $x $y\"\n",
     );
-    assert_eq!(out, "3\n11\n30\n70\nn 3 4\n");
+    assert_eq!(out, "3\n11\n30\n70\n9 3 4\n");
     let out = staged_stdout(
         "dotdot_shadow",
         "struct P {i32 x, i32 y}\ndef str x outer\ndef {..} [P x 7 y 8]\ndef i32 w $x\nprint $w\n",
@@ -3318,4 +3318,116 @@ fn secret_taint_flags_end_to_end() {
     let (_, out) = run_jacl_file(path);
     assert_eq!(String::from_utf8_lossy(&out), want);
 }
+
+#[test]
+fn type_system_v2_end_to_end_programs() {
+    // #337, #210, #340, #94: flat LP64 LE structs, explicit box/unbox border with #95 taint/secret
+    // refusal, [Slice T], [FnPtr], Unir wire output/frame-view, and native f32/f64 math.
+    for file in [
+        "type_system_v2_flat_structs.jacl",
+        "type_system_v2_border_and_slices.jacl",
+        "type_system_v2_unir_wire.jacl",
+        "type_system_v2_native_floats.jacl",
+    ] {
+        let path = format!("{}/../../test/jacl/{file}", env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let want: String = src
+            .lines()
+            .filter_map(|l| l.strip_prefix("# expect: "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let (_, out) = run_jacl_file(&path);
+        assert_eq!(String::from_utf8_lossy(&out), want, "{file}");
+    }
+}
+
+#[test]
+fn type_system_v2_flat_struct_c_ffi_parity() {
+    // #340: pass a JACL flat LP64 LE struct pointer straight to C11 (`t_verify_flat_mixed`) and
+    // verify exact sizeof, field offsets/values (u8/u64/i32/f64/u8[4]), and zeroed padding bytes.
+    let src = "\
+struct FlatMixed { u8 tag, u64 big, i32 count, f64 val, [Buf 4 u8] magic }\n\
+extern t_verify_flat_mixed {[Ptr FlatMixed] m, i64 jacl_sz} i64\n\
+proc main {} {\n\
+  def m [FlatMixed tag 7 big 10000000007 count -42 val 3.5]\n\
+  set $m->magic->0 0x7f\n\
+  set $m->magic->1 0x45\n\
+  set $m->magic->2 0x4c\n\
+  set $m->magic->3 0x46\n\
+  print [t_verify_flat_mixed [addr $m] [to i64 [sizeof FlatMixed]]]\n\
+}\n\
+main\n";
+    let tmp = std::env::temp_dir().join(format!("jacl_flat_ffi_{}.jacl", std::process::id()));
+    std::fs::write(&tmp, src).expect("write temp jacl");
+    let cat = jacl_runtime_harness::translate_catalog();
+    let catalog = LinkUnit { module: cat.module, exports: cat.exports, ..Default::default() };
+    let path_str = tmp.to_str().unwrap();
+    let (linked, entry) = link_program(path_str, emit_file(path_str), vec![catalog]);
+    let _ = std::fs::remove_file(&tmp);
+    let pb = temen_ir::synth_manifest_start(linked, entry, true).expect("synth_manifest_start");
+    let inst = temen_run::instantiate_with_imports(pb, jacl_imports()).expect("instantiate");
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .unwrap_or_else(|e| panic!("flat struct C FFI on {backend:?}: {e}"));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "9999999972\n", "{backend:?}");
+    }
+}
+
+#[test]
+fn type_system_v2_native_float_and_int_loop_ir_has_no_boxing() {
+    // #94: verify tight typed f64 + i64 loops lower purely to native TEMEN IR float/int ops with
+    // zero dynamic arithmetic or boxing runtime calls inside the raw proc body.
+    let src = "\
+proc sum_loop {i64 n} f64 {\n\
+  mut f64 acc 0.0\n\
+  mut i64 i 0\n\
+  while [< $i $n] {\n\
+    if [== [% $i 2] 0] {\n\
+      set acc [+ $acc [to f64 $i]]\n\
+    }\n\
+    set i [+ $i 1]\n\
+  }\n\
+  return $acc\n\
+}\n\
+print [sum_loop 10]\n";
+    let tmp = std::env::temp_dir().join(format!("jacl_native_loop_{}.jacl", std::process::id()));
+    std::fs::write(&tmp, src).expect("write temp jacl");
+    let out = Command::new(driver())
+        .arg("--text")
+        .arg("--file")
+        .arg(&tmp)
+        .output()
+        .expect("emit --text");
+    assert!(out.status.success(), "emit failed: {}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8(out.stdout).expect("utf8 ir");
+    // Find the raw proc function (takes `(i64, i64) -> (i64, i64)`).
+    let raw_fn = ir
+        .split("\nfunc ")
+        .find(|f| f.contains("(i64, i64) -> (i64, i64)"))
+        .unwrap_or_else(|| panic!("missing raw f64 return proc in IR:\n{ir}"));
+    for forbidden in [
+        "jacl_add",
+        "jacl_sub",
+        "jacl_mul",
+        "jacl_lt",
+        "jacl_mod",
+        "jacl_eq",
+        "jacl_f64_box",
+        "jacl_f64_unbox",
+        "jacl_i64_box",
+        "jacl_i64_unbox",
+    ] {
+        assert!(
+            !raw_fn.contains(forbidden),
+            "raw loop proc must not call `{forbidden}`:\nfunc {raw_fn}"
+        );
+    }
+    assert!(raw_fn.contains("f64.add"), "expected native f64.add in raw loop:\nfunc {raw_fn}");
+    assert!(raw_fn.contains("i64.rem_s"), "expected native i64.rem_s in raw loop:\nfunc {raw_fn}");
+    let (_, stdout) = run_jacl_file(tmp.to_str().unwrap());
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(String::from_utf8_lossy(&stdout), "20\n");
+}
+
 

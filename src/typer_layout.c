@@ -100,6 +100,7 @@ typedef struct {
   uint32_t           scope_depth;
   uint32_t           proc_depth;
   bool               in_generator;
+  bool               in_suspending_proc;
   uint32_t           yield_elem_idx;
   JaclType           cur_proc_ret_type;
   uint32_t           cur_proc_ret_idx;
@@ -613,10 +614,53 @@ static bool typer__parse_field_type_str(TyperCtx* tc, const char* s, uint32_t le
     return true;
   }
 
-  /* FnPtr{...} */
-  if (len > 7 && memcmp(s, "FnPtr{", 6) == 0 && s[len - 1] == '}') {
+  /* FnPtr{P1,P2->R} */
+  if (len >= 7 && memcmp(s, "FnPtr{", 6) == 0 && s[len - 1] == '}') {
+    const char* inner = s + 6;
+    uint32_t ilen = len - 7;
+    uint32_t arrow = ilen;
+    int depth = 0;
+    for (uint32_t i = 0; i + 1 < ilen; i++) {
+      if (inner[i] == '{') depth++;
+      else if (inner[i] == '}') depth--;
+      else if (depth == 0 && inner[i] == '-' && inner[i + 1] == '>') { arrow = i; break; }
+    }
+    uint32_t pidxs[TYPER_MAX_PROC_PARAMS];
+    uint8_t  pcnt = 0;
+    uint32_t pstart = 0;
+    depth = 0;
+    for (uint32_t i = 0; i <= arrow; i++) {
+      if (i < arrow && inner[i] == '{') depth++;
+      else if (i < arrow && inner[i] == '}') depth--;
+      else if ((i == arrow || (depth == 0 && inner[i] == ',')) && i > pstart) {
+        uint32_t a = pstart, b = i;
+        while (a < b && inner[a] == ' ') a++;
+        while (b > a && inner[b - 1] == ' ') b--;
+        if (b > a) {
+          TypeSpec pt;
+          if (!typer__parse_field_type_str(tc, inner + a, b - a, &pt)) return false;
+          if (!is_static_type(pt.type)) return false;
+          if (pcnt < TYPER_MAX_PROC_PARAMS) pidxs[pcnt++] = typer__encode_spec(tc, pt);
+        }
+        pstart = i + 1;
+      } else if (i == pstart && i < arrow && inner[i] == ',') {
+        pstart = i + 1;
+      }
+    }
+    uint32_t ridx = JACL_SCALAR_TYPE_IDX(TYPE_NIL);
+    if (arrow + 2 < ilen) {
+      uint32_t a = arrow + 2, b = ilen;
+      while (a < b && inner[a] == ' ') a++;
+      while (b > a && inner[b - 1] == ' ') b--;
+      if (b > a) {
+        TypeSpec rt;
+        if (!typer__parse_field_type_str(tc, inner + a, b - a, &rt)) return false;
+        if (!is_static_type(rt.type) && rt.type != TYPE_NIL) return false;
+        ridx = typer__encode_spec(tc, rt);
+      }
+    }
     out->type = TYPE_FNPTR;
-    out->idx = type_shape_intern_fnptr(tc->shared_reg, NULL, 0, JACL_SCALAR_TYPE_IDX(TYPE_NIL));
+    out->idx = type_shape_intern_fnptr(tc->shared_reg, pidxs, pcnt, ridx);
     return true;
   }
 
@@ -1106,6 +1150,29 @@ static bool typer__body_yields(const AstNode* node) {
       for (uint32_t i = 0; i < node->data.command.arg_count; i++)
         if (typer__body_yields(node->data.command.args[i])) return true;
       return false;
+    default: return false;
+  }
+}
+
+static bool typer__body_suspends(const AstNode* node) {
+  if (!node) return false;
+  switch (node->type) {
+    case AST_BLOCK:
+      for (uint32_t i = 0; i < node->data.block.count; i++)
+        if (typer__body_suspends(node->data.block.commands[i])) return true;
+      return false;
+    case AST_RETURN:
+      return typer__body_suspends(node->data.return_stmt.value);
+    case AST_COMMAND: {
+      uint8_t hid = node->data.command.head_id;
+      if (hid == HEAD_PROC) return false; /* nested proc has its own scope */
+      if (hid == HEAD_YIELD || hid == HEAD_AWAIT || hid == HEAD_PARALLEL || hid == HEAD_RACE)
+        return true;
+      if (typer__body_suspends(node->data.command.head)) return true;
+      for (uint32_t i = 0; i < node->data.command.arg_count; i++)
+        if (typer__body_suspends(node->data.command.args[i])) return true;
+      return false;
+    }
     default: return false;
   }
 }

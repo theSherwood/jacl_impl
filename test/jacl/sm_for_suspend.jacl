@@ -35,7 +35,7 @@ proc tens {} [Stream i64] {
   }
 }
 proc vgen {} [Stream i32] {
-  def vs [[Vec i32] 5 6]
+  def vs [[Arr i32] 5 6]
   for $vs v {
     yield $v
   }
@@ -52,10 +52,8 @@ proc xs {} [Stream i32] {
 proc awsum {} {
   mut i64 acc 0
   for [range 1 4] i {
-    # NOTE: the spawn body must not capture $i — nested-closure capture of
-    # SM state fields is a pre-existing gap (NOT_IMPLEMENTED.md §8e).
-    def [Future i64] f [spawn { 7 }]
-    def i64 r [await $f]
+    def f [spawn { 7 }]
+    def i64 r [to i64 [await $f]]
     set acc [+ $acc [* $i $r]]
   }
   $acc

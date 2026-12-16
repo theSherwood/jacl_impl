@@ -65,9 +65,20 @@ static int tui_widget_id(JaclVal v, uint32_t *out) {
   return 0;
 }
 
-/* Looks up field `name` in a JACL struct (`0x12`), zero-allocation. Never accepts `dyn` maps. */
-static JaclVal *tui_struct_slot(JaclVal s, const char *name) {
-  if (jaclrt_type_index(s) != 0x12) return 0;
+/* Looks up field `name` in a JACL struct (`0x12` or flat `0x13`), never accepts `dyn` maps. */
+static int tui_struct_get_val(JaclVal s, const char *name, JaclVal *out) {
+  if (jaclrt_type_index(s) == 0x0B) s = jacl_box_get(s);
+  uint32_t t = jaclrt_type_index(s);
+  if (t == 0x13) {
+    JACL_ROOTS_1(s);
+    JaclVal fn = jacl_str_new(name, (uint32_t)strlen(name));
+    JaclVal v = jacl_fstruct_get(s, fn);
+    JACL_ROOTS_END();
+    if (jaclrt_is_error(v)) return 0;
+    *out = v;
+    return 1;
+  }
+  if (t != 0x12) return 0;
   uint32_t nl = (uint32_t)strlen(name);
   JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(s));
   int32_t n = jaclrt_as_i32(p[1]);
@@ -77,34 +88,58 @@ static JaclVal *tui_struct_slot(JaclVal s, const char *name) {
     JaclVal fk = p[2 + 2 * k];
     if (!jaclrt_is_string(fk) || jacl_str_len(fk) != nl) continue;
     jacl_str_bytes(fk, kb, sizeof kb);
-    if (memcmp(kb, name, nl) == 0) return &p[3 + 2 * k];
+    if (memcmp(kb, name, nl) == 0) { *out = p[3 + 2 * k]; return 1; }
   }
   return 0;
 }
 
+static void tui_struct_set_val(JaclVal s, const char *name, JaclVal val) {
+  if (jaclrt_type_index(s) == 0x0B) s = jacl_box_get(s);
+  uint32_t t = jaclrt_type_index(s);
+  if (t == 0x13) {
+    JACL_ROOTS_2(s, val);
+    JaclVal fn = jacl_str_new(name, (uint32_t)strlen(name));
+    (void)jacl_fstruct_put(s, fn, val);
+    JACL_ROOTS_END();
+    return;
+  }
+  if (t != 0x12) return;
+  uint32_t nl = (uint32_t)strlen(name);
+  JaclVal *p = (JaclVal *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(s));
+  int32_t n = jaclrt_as_i32(p[1]);
+  char kb[32];
+  if (nl >= sizeof kb) return;
+  for (int32_t k = 0; k < n; k++) {
+    JaclVal fk = p[2 + 2 * k];
+    if (!jaclrt_is_string(fk) || jacl_str_len(fk) != nl) continue;
+    jacl_str_bytes(fk, kb, sizeof kb);
+    if (memcmp(kb, name, nl) == 0) { p[3 + 2 * k] = val; return; }
+  }
+}
+
 static int tui_struct_u32(JaclVal s, const char *name, uint32_t *out) {
-  JaclVal *slot = tui_struct_slot(s, name);
-  if (!slot) return 0;
+  JaclVal v = JACL_NIL;
+  if (!tui_struct_get_val(s, name, &v)) return 0;
   int64_t n = 0;
-  if (!jacl_int_val_checked(*slot, &n) || n < 0 || n > (int64_t)UINT32_MAX) return 0;
+  if (!jacl_int_val_checked(v, &n) || n < 0 || n > (int64_t)UINT32_MAX) return 0;
   *out = (uint32_t)n;
   return 1;
 }
 
 static int tui_struct_u32_opt(JaclVal s, const char *name, uint32_t *out) {
-  JaclVal *slot = tui_struct_slot(s, name);
-  if (!slot) { *out = 0; return 1; }
+  JaclVal v = JACL_NIL;
+  if (!tui_struct_get_val(s, name, &v)) { *out = 0; return 1; }
   int64_t n = 0;
-  if (!jacl_int_val_checked(*slot, &n) || n < 0 || n > (int64_t)UINT32_MAX) return 0;
+  if (!jacl_int_val_checked(v, &n) || n < 0 || n > (int64_t)UINT32_MAX) return 0;
   *out = (uint32_t)n;
   return 1;
 }
 
 static int tui_struct_i32_opt(JaclVal s, const char *name, int32_t *out) {
-  JaclVal *slot = tui_struct_slot(s, name);
-  if (!slot) { *out = 0; return 1; }
+  JaclVal v = JACL_NIL;
+  if (!tui_struct_get_val(s, name, &v)) { *out = 0; return 1; }
   int64_t n = 0;
-  if (!jacl_int_val_checked(*slot, &n) || n < INT32_MIN || n > INT32_MAX) return 0;
+  if (!jacl_int_val_checked(v, &n) || n < INT32_MIN || n > INT32_MAX) return 0;
   *out = (int32_t)n;
   return 1;
 }
@@ -204,7 +239,7 @@ JaclVal jacl_tui_event(JaclVal tv, JaclVal ev) {
   if (p) {
     if (cap < sizeof(unir_event)) return end_err("tui-event", "buffer smaller than unir_event");
     memcpy(&e, p, sizeof e);
-  } else if (jaclrt_type_index(ev) == 0x12) {
+  } else if (jaclrt_type_index(ev) == 0x12 || jaclrt_type_index(ev) == 0x13) {
     if (!tui_struct_u32(ev, "kind", &e.kind) ||
         !tui_struct_u32_opt(ev, "rows", &e.rows) ||
         !tui_struct_u32_opt(ev, "cols", &e.cols) ||
@@ -373,8 +408,7 @@ JaclVal jacl_tui_list(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal itemsv, JaclV
   int64_t rc = unir_tui_list(t, wid, &r, ptrs, lens, n, &sel);
   tui_dealloc(ptrs, ptrs_sz); tui_dealloc(lens, lens_sz); tui_dealloc(flat, total);
   if (rc < 0) return end_err("tui-list", "invalid list item");
-  JaclVal *slot = tui_struct_slot(statev, "selected");
-  if (slot) *slot = jacl_int_result((int64_t)sel);
+  tui_struct_set_val(statev, "selected", jacl_int_result((int64_t)sel));
   return jaclrt_bool(rc == 1);
 }
 
@@ -497,8 +531,7 @@ JaclVal jacl_tui_table(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal headersv, Ja
   int64_t rc = unir_tui_list(t, wid, &body, ptrs, lens, nrows, &sel);
   tui_dealloc(ptrs, ptrs_sz); tui_dealloc(lens, lens_sz); tui_dealloc(buf, buf_sz);
   if (rc < 0) return end_err("tui-table", "invalid table cell");
-  JaclVal *slot = tui_struct_slot(statev, "selected");
-  if (slot) *slot = jacl_int_result((int64_t)sel);
+  tui_struct_set_val(statev, "selected", jacl_int_result((int64_t)sel));
   return jaclrt_bool(rc == 1);
 }
 
@@ -520,8 +553,7 @@ JaclVal jacl_tui_input(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal bufv, JaclVa
   uint64_t len = len32;
   int64_t rc = unir_tui_input(t, wid, &r, p, cap, &len);
   if (rc < 0) return end_err("tui-input", "input failed");
-  JaclVal *slot = tui_struct_slot(statev, "len");
-  if (slot) *slot = jacl_int_result((int64_t)len);
+  tui_struct_set_val(statev, "len", jacl_int_result((int64_t)len));
   return jaclrt_bool(rc == 1);
 }
 
@@ -544,8 +576,7 @@ JaclVal jacl_tui_password(JaclVal tv, JaclVal idv, JaclVal rv, JaclVal bufv, Jac
   uint64_t len = len32;
   int64_t rc = unir_tui_password(t, wid, &r, p, cap, &len);
   if (rc < 0) return end_err("tui-password", "password input failed");
-  JaclVal *slot = tui_struct_slot(statev, "len");
-  if (slot) *slot = jacl_int_result((int64_t)len);
+  tui_struct_set_val(statev, "len", jacl_int_result((int64_t)len));
   return jaclrt_bool(rc == 1);
 }
 

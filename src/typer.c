@@ -99,6 +99,16 @@ static bool typer__check_value_compat(TyperCtx* tc, TypeSpec want, AstNode* expr
       }
       return true;
     }
+    /* Non-capturing top-level proc decays to [FnPtr {P...} R]. */
+    if (want.type == TYPE_FNPTR && actual == TYPE_CLOSURE && expr->type == AST_VAR_REF) {
+      const TyperProc* fp = typer__find_proc(tc, expr->data.var_ref.name,
+                                             expr->data.var_ref.length);
+      if (fp) {
+        expr->inferred_type       = TYPE_FNPTR;
+        expr->inferred_struct_idx = want.idx;
+        return true;
+      }
+    }
     char msg[256];
     if (ctx_name && ctx_name_len > 0) {
       jacl_format_assign_mismatch(msg, sizeof(msg), want.type, actual, ctx_name, ctx_name_len);
@@ -623,7 +633,105 @@ static void typer__handle_def_mut(TyperCtx* tc, AstNode* node, bool is_mut) {
       }
       typer__scope_add_full(tc, nm, nl, name_node->scope_mark, ft, fidx, fbl, 0, is_mut, false);
     }
+    if (name_node->data.destructure_named.spread_all && src) {
+      for (uint8_t fi = 0; fi < src->field_count; fi++) {
+        bool named = false;
+        for (uint32_t i = 0; i < name_node->data.destructure_named.count; i++) {
+          if (name_node->data.destructure_named.name_lens[i] == src->field_name_lens[fi] &&
+              memcmp(name_node->data.destructure_named.names[i],
+                     src->field_names[fi], src->field_name_lens[fi]) == 0) {
+            named = true; break;
+          }
+        }
+        if (!named) {
+          typer__scope_add_full(tc, src->field_names[fi], src->field_name_lens[fi],
+                                name_node->scope_mark, (JaclType)src->field_types[fi],
+                                src->field_struct_idxs[fi], src->field_buf_lens[fi], 0, is_mut, false);
+        }
+      }
+    } else if (name_node->data.destructure_named.rest_name_len > 0) {
+      typer__scope_add_full(tc, name_node->data.destructure_named.rest_name,
+                            name_node->data.destructure_named.rest_name_len,
+                            name_node->scope_mark, TYPE_MAP, UINT32_MAX, 0, 0, is_mut, false);
+    }
     return;
+  }
+  if (name_node->type == AST_BLOCK && val_node->type != AST_BLOCK) {
+    typer__infer_node(tc, val_node);
+    const TyperStruct* src = (val_node->inferred_type == TYPE_STRUCT &&
+                              val_node->inferred_struct_idx < tc->struct_count)
+                             ? &tc->structs[val_node->inferred_struct_idx] : NULL;
+    AstNode* toks[TYPER_MAX_STRUCT_FIELDS + 4];
+    uint32_t nt = 0;
+    bool all_fields = false;
+    bool ok = true;
+    for (uint32_t i = 0; i < name_node->data.block.count; i++) {
+      AstNode* cmd = name_node->data.block.commands[i];
+      if (typer__word_eq(cmd, "..", 2)) { all_fields = true; continue; }
+      if (cmd->type != AST_COMMAND) { ok = false; break; }
+      if (cmd->data.command.head && nt < TYPER_MAX_STRUCT_FIELDS + 4)
+        toks[nt++] = cmd->data.command.head;
+      for (uint32_t j = 0; j < cmd->data.command.arg_count && nt < TYPER_MAX_STRUCT_FIELDS + 4; j++)
+        toks[nt++] = cmd->data.command.args[j];
+    }
+    if (ok && nt > 0 && typer__word_eq(toks[nt - 1], "..", 2)) {
+      all_fields = true;
+      nt--;
+    }
+    if (ok && (nt > 0 || all_fields)) {
+      for (uint32_t k = 0; k < nt; k++) {
+        AstNode* tk = toks[k];
+        if (tk->type == AST_SPREAD && tk->data.spread.expr &&
+            tk->data.spread.expr->type == AST_LIT_STRING) {
+          typer__scope_add_full(tc, tk->data.spread.expr->data.lit_string.value,
+                                tk->data.spread.expr->data.lit_string.length,
+                                tk->scope_mark, src ? TYPE_MAP : TYPE_VEC,
+                                UINT32_MAX, 0, 0, is_mut, false);
+          break;
+        }
+        if (typer__word_eq(tk, "..", 2) && k + 1 < nt && toks[k + 1]->type == AST_LIT_STRING) {
+          typer__scope_add_full(tc, toks[k + 1]->data.lit_string.value,
+                                toks[k + 1]->data.lit_string.length,
+                                toks[k + 1]->scope_mark, src ? TYPE_MAP : TYPE_VEC,
+                                UINT32_MAX, 0, 0, is_mut, false);
+          break;
+        }
+        if (tk->type == AST_LIT_STRING) {
+          const char* nm = tk->data.lit_string.value;
+          uint32_t    nl = tk->data.lit_string.length;
+          JaclType ft = TYPE_DYN; uint32_t fidx = UINT32_MAX; uint32_t fbl = 0;
+          if (src) {
+            int fi = typer__struct_find_field(src, nm, nl);
+            if (fi >= 0) {
+              ft   = (JaclType)src->field_types[fi];
+              fidx = src->field_struct_idxs[fi];
+              fbl  = src->field_buf_lens[fi];
+            }
+          }
+          typer__scope_add_full(tc, nm, nl, tk->scope_mark, ft, fidx, fbl, 0, is_mut, false);
+        }
+      }
+      if (all_fields && src) {
+        for (uint8_t fi = 0; fi < src->field_count; fi++) {
+          bool named = false;
+          for (uint32_t k = 0; k < nt; k++) {
+            if (toks[k]->type == AST_LIT_STRING &&
+                toks[k]->data.lit_string.length == src->field_name_lens[fi] &&
+                memcmp(toks[k]->data.lit_string.value,
+                       src->field_names[fi], src->field_name_lens[fi]) == 0) {
+              named = true; break;
+            }
+          }
+          if (!named) {
+            typer__scope_add_full(tc, src->field_names[fi], src->field_name_lens[fi],
+                                  name_node->scope_mark, (JaclType)src->field_types[fi],
+                                  src->field_struct_idxs[fi], src->field_buf_lens[fi],
+                                  0, is_mut, false);
+          }
+        }
+      }
+      return;
+    }
   }
 
   /* Normal named binding. */
@@ -645,9 +753,15 @@ static void typer__handle_def_mut(TyperCtx* tc, AstNode* node, bool is_mut) {
   if (bname && !name_node->is_gensym && tc->scope_depth > 0 &&
       !(blen == 1 && bname[0] == '_')) {
     const TyperBinding* prev = typer__scope_resolve_cur(tc, bname, blen, name_node->scope_mark);
-    if (prev && !prev->is_mut) {
-      typer__errorf(tc, name_node->start, "variable '%.*s' already defined in this scope",
-                    (int)blen, bname);
+    if (prev) {
+      if (prev->is_mut != is_mut && tc->in_suspending_proc) {
+        typer__errorf(tc, name_node->start,
+                      "variable '%.*s' redeclared with different storage shape",
+                      (int)blen, bname);
+      } else if (!prev->is_mut && !is_mut) {
+        typer__errorf(tc, name_node->start, "variable '%.*s' already defined in this scope",
+                      (int)blen, bname);
+      }
     }
   }
 
@@ -901,18 +1015,20 @@ static void typer__handle_proc(TyperCtx* tc, AstNode* node) {
 
   bool is_gen = typer__body_yields(body);
   bool     saved_gen  = tc->in_generator;
+  bool     saved_susp = tc->in_suspending_proc;
   uint32_t saved_yidx = tc->yield_elem_idx;
   JaclType saved_rt   = tc->cur_proc_ret_type;
   uint32_t saved_ri   = tc->cur_proc_ret_idx;
   const char* saved_pn = tc->cur_proc_name;
   uint32_t    saved_pl = tc->cur_proc_name_len;
 
-  tc->in_generator      = is_gen;
-  tc->yield_elem_idx    = (has_ret && ret.type == TYPE_STREAM) ? ret.idx : UINT32_MAX;
-  tc->cur_proc_ret_type = has_ret ? ret.type : TYPE_DYN;
-  tc->cur_proc_ret_idx  = has_ret ? ret.idx : UINT32_MAX;
-  tc->cur_proc_name     = pname;
-  tc->cur_proc_name_len = plen;
+  tc->in_generator       = is_gen;
+  tc->in_suspending_proc = typer__body_suspends(body);
+  tc->yield_elem_idx     = (has_ret && ret.type == TYPE_STREAM) ? ret.idx : UINT32_MAX;
+  tc->cur_proc_ret_type  = has_ret ? ret.type : TYPE_DYN;
+  tc->cur_proc_ret_idx   = has_ret ? ret.idx : UINT32_MAX;
+  tc->cur_proc_name      = pname;
+  tc->cur_proc_name_len  = plen;
   tc->proc_depth++;
   typer__scope_push(tc);
 
@@ -960,12 +1076,13 @@ static void typer__handle_proc(TyperCtx* tc, AstNode* node) {
 
   typer__scope_pop(tc);
   tc->proc_depth--;
-  tc->in_generator      = saved_gen;
-  tc->yield_elem_idx    = saved_yidx;
-  tc->cur_proc_ret_type = saved_rt;
-  tc->cur_proc_ret_idx  = saved_ri;
-  tc->cur_proc_name     = saved_pn;
-  tc->cur_proc_name_len = saved_pl;
+  tc->in_generator       = saved_gen;
+  tc->in_suspending_proc = saved_susp;
+  tc->yield_elem_idx     = saved_yidx;
+  tc->cur_proc_ret_type  = saved_rt;
+  tc->cur_proc_ret_idx   = saved_ri;
+  tc->cur_proc_name      = saved_pn;
+  tc->cur_proc_name_len  = saved_pl;
 }
 
 /* --- Binary & unary numeric / comparison inference (#94) --- */
@@ -1026,11 +1143,19 @@ static void typer__infer_binop(TyperCtx* tc, AstNode* node, uint8_t hid) {
     }
   }
 
-  /* Find the first proved static numeric operand (if any) to guide literal retyping. */
+  /* Find the first proved static numeric operand (preferring non-literals so e.g.
+   * `[+ 3.0 $f64_var]` adopts f64 rather than the literal's default f32). */
   JaclType proved = TYPE_DYN;
   for (uint32_t i = 0; i < argc; i++) {
+    if (args[i]->type == AST_LIT_INT || args[i]->type == AST_LIT_FLOAT) continue;
     JaclType t = (JaclType)args[i]->inferred_type;
     if (is_numeric_type(t)) { proved = t; break; }
+  }
+  if (proved == TYPE_DYN) {
+    for (uint32_t i = 0; i < argc; i++) {
+      JaclType t = (JaclType)args[i]->inferred_type;
+      if (is_numeric_type(t)) { proved = t; break; }
+    }
   }
   /* If no operand was typed yet, check contextual expected_type for arithmetic. */
   if (proved == TYPE_DYN && is_arith && is_numeric_type(tc->expected_type)) {
@@ -1086,8 +1211,45 @@ static void typer__infer_dot(TyperCtx* tc, AstNode* node) {
   AstNode* key  = args[1];
   typer__infer_node(tc, recv);
 
-  /* 3-arg dot mutation `[. EXPR key VAL]` -> delegate to set logic. */
+  /* 3-arg dot mutation `[. EXPR key VAL]` -> check struct field mutability & compat. */
   if (argc == 3) {
+    JaclType rt3 = (JaclType)recv->inferred_type;
+    uint32_t sidx3 = UINT32_MAX;
+    if (rt3 == TYPE_STRUCT) sidx3 = recv->inferred_struct_idx;
+    else if (rt3 == TYPE_PTR) {
+      TypeSpec pt = typer__decode_idx(tc, recv->inferred_struct_idx);
+      if (pt.type == TYPE_STRUCT) sidx3 = pt.idx;
+    }
+    if (sidx3 != UINT32_MAX && sidx3 < tc->struct_count && key->type == AST_LIT_STRING) {
+      const TyperStruct* s = &tc->structs[sidx3];
+      const char* fn = key->data.lit_string.value;
+      uint32_t    fl = key->data.lit_string.length;
+      int fi = typer__struct_find_field(s, fn, fl);
+      if (fi < 0) {
+        if (s->is_ctx) typer__errorf(tc, key->start, "no field '%.*s' on ctx", (int)fl, fn);
+        else if (s->field_count > 0)
+          typer__errorf(tc, key->start, "no field '%.*s' on struct '%.*s'",
+                        (int)fl, fn, (int)s->name_len, s->name);
+        typer__infer_node(tc, args[2]);
+      } else {
+        if (!s->field_is_mut[fi]) {
+          if (s->is_ctx)
+            typer__errorf(tc, key->start, "cannot mutate immutable field '%.*s' on ctx", (int)fl, fn);
+          else
+            typer__errorf(tc, key->start, "cannot mutate immutable field '%.*s' on struct '%.*s'",
+                          (int)fl, fn, (int)s->name_len, s->name);
+        }
+        TypeSpec fsp = { (JaclType)s->field_types[fi], s->field_struct_idxs[fi],
+                         s->field_buf_lens[fi], 0 };
+        JaclType saved = tc->expected_type;
+        if (fsp.type != TYPE_DYN) tc->expected_type = fsp.type;
+        typer__infer_node(tc, args[2]);
+        tc->expected_type = saved;
+        if (fsp.type != TYPE_DYN) typer__check_value_compat(tc, fsp, args[2], fn, fl);
+      }
+      node->inferred_type = TYPE_NIL;
+      return;
+    }
     typer__infer_node(tc, key);
     typer__infer_node(tc, args[2]);
     node->inferred_type = TYPE_NIL;
@@ -1137,24 +1299,31 @@ static void typer__infer_dot(TyperCtx* tc, AstNode* node) {
   /* [Buf N T] / [Slice T] / [Arr T] indexing. */
   if (rt == TYPE_BUF || rt == TYPE_SLICE || rt == TYPE_TYPED_ARR) {
     typer__infer_node(tc, key);
-    if (rt == TYPE_BUF && recv->inferred_buf_len > 0) {
+    uint32_t recv_dim = (recv->type == AST_COMMAND && recv->data.command.head_id == HEAD_DOT &&
+                         recv->inferred_buf_inner_len > 0)
+                        ? recv->inferred_buf_inner_len : recv->inferred_buf_len;
+    bool dyn_idx = (rt == TYPE_BUF && recv_dim > 0 && key->type != AST_LIT_INT);
+    if (rt == TYPE_BUF && recv_dim > 0) {
       if (key->type == AST_LIT_INT) {
         int64_t idx = key->data.lit_int.value;
-        if (idx < 0 || (uint64_t)idx >= recv->inferred_buf_len) {
+        if (idx < 0 || (uint64_t)idx >= recv_dim) {
           char bdesc[64];
-          TypeSpec bsp = { TYPE_BUF, recv->inferred_struct_idx, recv->inferred_buf_len, 0 };
+          TypeSpec bsp = { TYPE_BUF, recv->inferred_struct_idx, recv_dim, 0 };
           typer__format_spec(tc, bsp, bdesc, sizeof(bdesc));
           typer__errorf(tc, key->start, "buf index %" PRId64 " out of bounds for %s", idx, bdesc);
         }
       } else {
         /* Dynamic index into a buf: stamp dimension size on this dot node so codegen bounds-checks. */
-        node->inferred_buf_len = recv->inferred_buf_len;
+        node->inferred_buf_len = recv_dim;
       }
     }
     TypeSpec el = typer__decode_idx(tc, recv->inferred_struct_idx);
     node->inferred_type       = (uint8_t)el.type;
     node->inferred_struct_idx = el.idx;
-    if (el.type == TYPE_BUF) node->inferred_buf_len = el.buf_len;
+    if (el.type == TYPE_BUF) {
+      if (dyn_idx) node->inferred_buf_inner_len = el.buf_len;
+      else         node->inferred_buf_len = el.buf_len;
+    }
     return;
   }
 
@@ -2139,6 +2308,19 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
   if ((hid == HEAD_FILTER || hid == HEAD_TAKE) &&
       !typer__find_proc(tc, head->data.lit_string.value, head->data.lit_string.length)) {
     for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+    if (hid == HEAD_FILTER && argc >= 2 && args[0]->inferred_type == TYPE_STREAM &&
+        args[0]->inferred_struct_idx != UINT32_MAX) {
+      TypeSpec el = typer__decode_idx(tc, args[0]->inferred_struct_idx);
+      AstNode* cb = args[1];
+      bool is_inline = (cb->type == AST_COMMAND &&
+                        (cb->data.command.head_id == HEAD_PROC ||
+                         (cb->data.command.head && cb->data.command.head->type == AST_LIT_STRING &&
+                          cb->data.command.head->data.lit_string.length == 1 &&
+                          cb->data.command.head->data.lit_string.value[0] == '\\')));
+      if (el.type == TYPE_STRUCT && !is_inline) {
+        typer__errorf(tc, cb->start, "stream HOF over struct stream requires an inline callback");
+      }
+    }
     if (argc >= 1) {
       node->inferred_type       = args[0]->inferred_type;
       node->inferred_struct_idx = args[0]->inferred_struct_idx;
@@ -2162,6 +2344,14 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
     if (argc >= 2 && src_eidx != UINT32_MAX) {
       TypeSpec el = typer__decode_idx(tc, src_eidx);
       AstNode* mapper = args[1];
+      bool is_inline = (mapper->type == AST_COMMAND &&
+                        (mapper->data.command.head_id == HEAD_PROC ||
+                         (mapper->data.command.head && mapper->data.command.head->type == AST_LIT_STRING &&
+                          mapper->data.command.head->data.lit_string.length == 1 &&
+                          mapper->data.command.head->data.lit_string.value[0] == '\\')));
+      if (el.type == TYPE_STRUCT && !is_inline) {
+        typer__errorf(tc, mapper->start, "stream HOF over struct stream requires an inline callback");
+      }
       AstNode* probe_body = NULL;
       AstNode  synth_cmd;
       const char* pname = "it";
