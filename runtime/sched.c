@@ -254,11 +254,15 @@ extern long jacl_batch_arg[JACL_BATCH_MAX];
 extern long jacl_batch_result[JACL_BATCH_MAX];
 extern long jacl_batch_n;
 
-/* ---- fiber data-stack pool (jacl_impl#347: lazy __vm_map_any slots + small static fallback) ---- */
-#define JACL_TASK_STACKS        64
-#define JACL_TASK_STATIC_STACKS 4
-#define JACL_TASK_STACK_BYTES   (1u << 16)
-static char  jacl_task_stack_static[JACL_TASK_STATIC_STACKS][JACL_TASK_STACK_BYTES] __attribute__((aligned(16)));
+/* ---- fiber data-stack pool (jacl_impl#347: lazy guarded __vm_map_any slots + static fallback) ----
+ * Dynamic task stacks are 256 KiB + 64 KiB PROT_NONE top guard (Rust C-ABI calls such as
+ * unir_sync_step + unir-fs exceed 64 KiB on the upward-growing data stack); the static fallback
+ * stays 64 KiB to keep .bss small when dynamic mapping is disabled. */
+#define JACL_TASK_STACKS             64
+#define JACL_TASK_STATIC_STACKS      4
+#define JACL_TASK_STATIC_STACK_BYTES (1u << 16)
+#define JACL_TASK_DYN_STACK_BYTES    (256u << 10)
+static char  jacl_task_stack_static[JACL_TASK_STATIC_STACKS][JACL_TASK_STATIC_STACK_BYTES] __attribute__((aligned(16)));
 static void *jacl_task_stack_ptr[JACL_TASK_STACKS];
 static int   jacl_task_stack_free[JACL_TASK_STACKS];
 static int   jacl_task_stack_nfree = -1;   /* -1 = uninitialized */
@@ -318,7 +322,7 @@ static void *grab_task_stack(void) {
   if (jacl_task_stack_nfree == 0) return 0;
   int idx = jacl_task_stack_free[--jacl_task_stack_nfree];
   if (!jacl_task_stack_ptr[idx]) {
-    void *p = jacl_dyn_alloc(JACL_TASK_STACK_BYTES, 4096);
+    void *p = jacl_dyn_alloc_stack(JACL_TASK_DYN_STACK_BYTES);
     if (!p) {
       if (idx >= JACL_TASK_STATIC_STACKS) {
         jacl_task_stack_free[jacl_task_stack_nfree++] = idx;
@@ -417,7 +421,7 @@ static void *jacl_vcpu_stack_ptr[JACL_VCPU_SLOTS];
 static void *get_vcpu_stack(int slot) {
   if (slot < 0 || slot >= JACL_VCPU_SLOTS) return 0;
   if (!jacl_vcpu_stack_ptr[slot]) {
-    void *p = jacl_dyn_alloc(JACL_SCHED_STACK, 4096);
+    void *p = jacl_dyn_alloc_stack(JACL_SCHED_STACK);
     if (!p && slot < JACL_VCPU_STATIC_SLOTS) p = jacl_vcpu_stack_static[slot];
     jacl_vcpu_stack_ptr[slot] = p;
   }
@@ -928,7 +932,12 @@ static JaclObj *ctl_job(void) {
   JaclObj *j = jacl_running_job[self];
   if (!__vm_atomic_load32(&jacl_gc_in_task[self]) || !j) return 0;
   uintptr_t here = (uintptr_t)&j;
-  return here - (uintptr_t)job_get(j, 16) < JACL_TASK_STACK_BYTES ? j : 0;
+  uintptr_t base = (uintptr_t)job_get(j, 16);
+  uintptr_t s_lo = (uintptr_t)jacl_task_stack_static;
+  uint32_t sz = (base - s_lo < sizeof(jacl_task_stack_static))
+                    ? JACL_TASK_STATIC_STACK_BYTES
+                    : JACL_TASK_DYN_STACK_BYTES;
+  return here - base < sz ? j : 0;
 }
 
 #ifdef JACL_UNIR

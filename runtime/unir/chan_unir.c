@@ -11,12 +11,6 @@
 /* Bytes per ring slot (frame header included): frames carry up to 1016 bytes. */
 #define JACL_UNIR_SLOT 1024u
 
-/* Where this vat maps edge regions: page-aligned window space that holds nothing else, which
- * the unir binding requires. Reserved via `AddressSpace::map_any(PROT_NONE)` (`jacl_impl#347`)
- * so it costs zero static BSS and zero anonymous pages while preventing any other allocator
- * from colliding with the range: `SharedRegion` mappings alias pages into this band on demand. */
-#define JACL_UNIR_MAP_BYTES (16u << 20)
-
 static void unir_lock(int32_t *l) {
   while (__vm_atomic_cas32(l, 0, 1) != 0) {}
 }
@@ -212,16 +206,13 @@ static const char *vat_note_open(unir_vat *vat, const char *name, uint32_t len) 
 
 /* The vat, created on first use: a spawned one's (a pipeline stage's, pipe_unir.c, or a
  * service's client's, service_unir.c) holds the arguments and capabilities its parent passed,
- * which unir_vat_child reads; a root's is unir_vat_root. 0 if the map area is not page-aligned.
- * Under the vat's lock. */
+ * which unir_vat_child reads; a root's is unir_vat_root. Since unir#736 (decision #736.1),
+ * unir-temen places shared regions via temen's kernel VA broker (`__vm_region_map_any`) and
+ * ignores `map_base`/`map_end`, so no VA reservation is needed. Under the vat's lock. */
 static unir_vat *unir_vat_get(void) {
   if (!jacl_unir_vat) {
-    void *p = jacl_dyn_reserve(JACL_UNIR_MAP_BYTES, 65536);
-    uint64_t base = (uint64_t)(uintptr_t)p;
-    if (!base || (base & 0xFFFF)) return 0;
-    uint64_t end = base + JACL_UNIR_MAP_BYTES;
-    jacl_unir_vat = unir_vat_child(base, end);
-    if (!jacl_unir_vat) jacl_unir_vat = unir_vat_root(base, end);
+    jacl_unir_vat = unir_vat_child(0, 0);
+    if (!jacl_unir_vat) jacl_unir_vat = unir_vat_root(0, 0);
   }
   return jacl_unir_vat;
 }

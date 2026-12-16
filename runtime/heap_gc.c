@@ -11,7 +11,7 @@
  *   - Multi-vCPU fiber-aware stop-the-world quiesce (suspending task fibers to bare OS threads
  *     before calling `temen_gc_collect()`, `#142`). Compiled out completely under
  *     `-DJACL_SINGLE_THREADED` (`#96`) so browser / wasm-tier builds have zero atomics/futexes.
- *   - Dynamic VA helpers (`jacl_dyn_alloc` / `jacl_dyn_reserve` / `jacl_dyn_commit` /
+ *   - Dynamic VA helpers (`jacl_dyn_alloc_stack` / `jacl_dyn_reserve` / `jacl_dyn_commit` /
  *     `jacl_dyn_free`) backed by TEMEN's `AddressSpace::map_any` (`__vm_map_any` /
  *     `__vm_protect` / `__vm_unmap`), eliminating hardcoded VA bands (`jacl_impl#347`).
  */
@@ -27,7 +27,7 @@
 #define JACL_MAX_WORKERS        64
 static int32_t jacl_dyn_enabled;
 static int32_t jacl_gc_in_task[JACL_MAX_WORKERS];
-static void *jacl_dyn_alloc(uint64_t len, uint64_t align) { (void)len; (void)align; return 0; }
+static void *jacl_dyn_alloc_stack(uint64_t len) { (void)len; return 0; }
 static void *jacl_dyn_reserve(uint64_t len, uint64_t align) { (void)len; (void)align; return 0; }
 static int   jacl_dyn_commit(void *addr, uint64_t len) { (void)addr; (void)len; return 0; }
 static void  jacl_dyn_free(void *addr, uint64_t len) { (void)addr; (void)len; }
@@ -112,12 +112,6 @@ static int32_t  jacl_heap_inited;
  * Every allocation/reservation goes through TEMEN's `AddressSpace::map_any` so JACL stacks,
  * Unir pools/regions, `libtemen_gc`, and any co-linked allocator (`libtemen_alloc`, Nim, C)
  * coexist in one domain with zero hardcoded VA bands (`jacl_impl#347`). */
-static void *jacl_dyn_alloc(uint64_t len, uint64_t align) {
-  if (!jacl_dyn_enabled || len == 0) return 0;
-  long r = __vm_map_any((long)len, (long)align, 3);
-  return r > 0 ? (void *)(uintptr_t)(uint64_t)r : 0;
-}
-
 static void *jacl_dyn_reserve(uint64_t len, uint64_t align) {
   if (len == 0) return 0;
   long r = __vm_map_any((long)len, (long)align, 0);
@@ -132,6 +126,23 @@ static int jacl_dyn_commit(void *addr, uint64_t len) {
 static void jacl_dyn_free(void *addr, uint64_t len) {
   if (!addr || len == 0) return;
   (void)__vm_unmap((long)(uintptr_t)addr, (long)len);
+}
+
+/* Allocate a guarded upward-growing data stack via __vm_map_any: `len` bytes of RW followed by
+ * a 64 KiB PROT_NONE top guard (64 KiB covers 4 KiB Linux, 16 KiB Apple Silicon, and 64 KiB
+ * wasm page sizes; PROT_NONE costs zero memory budget). Any stack overflow traps cleanly on the
+ * guard instead of silently clobbering an adjacent __vm_map_any mapping. */
+#define JACL_STACK_GUARD_BYTES (64u << 10)
+static void *jacl_dyn_alloc_stack(uint64_t len) {
+  if (!jacl_dyn_enabled || len == 0) return 0;
+  uint64_t total = len + JACL_STACK_GUARD_BYTES;
+  void *p = jacl_dyn_reserve(total, JACL_STACK_GUARD_BYTES);
+  if (!p) return 0;
+  if (!jacl_dyn_commit(p, len)) {
+    jacl_dyn_free(p, total);
+    return 0;
+  }
+  return p;
 }
 
 /* ---- Shadow root stack & C allocation pin stack (delegated to libtemen_gc) ---- */
