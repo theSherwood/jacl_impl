@@ -26,12 +26,13 @@ static JaclRootFrame *jacl_gen_roots[JACL_GEN_STACKS];
 static int            jacl_gen_stack_next;
 
 /* Grab the next fiber data stack from the pool (-1 when exhausted). In dynamic mode each 64 KiB
- * slot is committed on first use via __vm_map_any; otherwise falls back to the small static pool. */
+ * slot is committed on first use via __vm_map_any with a 64 KiB PROT_NONE top guard page;
+ * otherwise falls back to the small static pool. */
 static int jacl_grab_fiber_stack(void) {
   if (jacl_gen_stack_next >= JACL_GEN_STACKS) return -1;
   int slot = jacl_gen_stack_next;
   if (!jacl_gen_stack_ptr[slot]) {
-    void *p = jacl_dyn_alloc(JACL_GEN_STACK_BYTES, 4096);
+    void *p = jacl_dyn_alloc_stack(JACL_GEN_STACK_BYTES);
     if (!p) {
       if (slot >= JACL_GEN_STATIC_STACKS) return -1;
       p = jacl_gen_stacks_static[slot];
