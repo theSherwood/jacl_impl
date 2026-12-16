@@ -9,7 +9,11 @@
 /* ---- internal representation (mirrors temen-ir's Inst / Terminator shape) ---- */
 
 typedef enum {
-  K_CONST_I32, K_CONST_I64, K_INTBIN, K_INTCMP, K_LOAD, K_STORE, K_CALL, K_CALL_IMPORT,
+  K_CONST_I32, K_CONST_I64, K_CONST_F32, K_CONST_F64,
+  K_INTBIN, K_INTCMP, K_FLOATBIN, K_FLOATUN, K_FLOATCMP,
+  K_CAST, K_FTOI, K_ITOF,
+  K_LOAD, K_STORE, K_MEM_COPY, K_MEM_FILL,
+  K_CALL, K_CALL_IMPORT,
   K_REF_FUNC, K_CONVERT, K_CALL_INDIRECT, K_SUSPEND, K_DATA_SELF
 } InstKind;
 
@@ -160,6 +164,10 @@ uint64_t irb_add_data(IrModule *m, const char *bytes, uint32_t len) {
   return off;
 }
 
+uint64_t irb_next_data_off(const IrModule *m) {
+  return (m->data_top + 7) & ~(uint64_t)7;
+}
+
 IrVal irb_data_addr(IrFunc *f, IrBlock b, uint64_t local_off) {
   /* Link-form own-data address (v9 `data.self`): the object dialect carries the offset in
    * the instruction itself; `link` rewrites it to `i64.const (dbase + local_off)`. Replaces
@@ -234,6 +242,18 @@ IrVal irb_const_i64(IrFunc *f, IrBlock b, int64_t c) {
   in->kind = K_CONST_I64; in->nresults = 1; in->c64 = c;
   return take_val(blk);
 }
+IrVal irb_const_f32(IrFunc *f, IrBlock b, uint32_t bits) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_CONST_F32; in->nresults = 1; in->c32 = (int32_t)bits;
+  return take_val(blk);
+}
+IrVal irb_const_f64(IrFunc *f, IrBlock b, uint64_t bits) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_CONST_F64; in->nresults = 1; in->c64 = (int64_t)bits;
+  return take_val(blk);
+}
 IrVal irb_intbin(IrFunc *f, IrBlock b, IrType ty, IrBinOp op, IrVal a, IrVal x) {
   Block *blk = block_at(f, b);
   Inst *in = push_inst(blk);
@@ -244,6 +264,42 @@ IrVal irb_intcmp(IrFunc *f, IrBlock b, IrType ty, IrCmpOp op, IrVal a, IrVal x) 
   Block *blk = block_at(f, b);
   Inst *in = push_inst(blk);
   in->kind = K_INTCMP; in->nresults = 1; in->ty = ty; in->op = (int)op; in->a = a; in->x = x;
+  return take_val(blk);
+}
+IrVal irb_floatbin(IrFunc *f, IrBlock b, IrType ty, IrFloatBinOp op, IrVal a, IrVal x) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_FLOATBIN; in->nresults = 1; in->ty = ty; in->op = (int)op; in->a = a; in->x = x;
+  return take_val(blk);
+}
+IrVal irb_floatun(IrFunc *f, IrBlock b, IrType ty, IrFloatUnOp op, IrVal a) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_FLOATUN; in->nresults = 1; in->ty = ty; in->op = (int)op; in->a = a;
+  return take_val(blk);
+}
+IrVal irb_floatcmp(IrFunc *f, IrBlock b, IrType ty, IrFloatCmpOp op, IrVal a, IrVal x) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_FLOATCMP; in->nresults = 1; in->ty = ty; in->op = (int)op; in->a = a; in->x = x;
+  return take_val(blk);
+}
+IrVal irb_cast(IrFunc *f, IrBlock b, IrCastOp op, IrVal a) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_CAST; in->nresults = 1; in->op = (int)op; in->a = a;
+  return take_val(blk);
+}
+IrVal irb_ftoi_sat(IrFunc *f, IrBlock b, IrFToIOp op, IrVal a) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_FTOI; in->nresults = 1; in->op = (int)op; in->a = a;
+  return take_val(blk);
+}
+IrVal irb_itof(IrFunc *f, IrBlock b, IrIToFOp op, IrVal a) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_ITOF; in->nresults = 1; in->op = (int)op; in->a = a;
   return take_val(blk);
 }
 IrVal irb_load(IrFunc *f, IrBlock b, IrLoadOp op, IrVal addr, uint64_t offset, uint8_t align) {
@@ -259,6 +315,18 @@ void irb_store(IrFunc *f, IrBlock b, IrStoreOp op, IrVal addr, IrVal value,
   Inst *in = push_inst(blk);
   in->kind = K_STORE; in->nresults = 0; in->op = (int)op;
   in->addr = addr; in->value = value; in->offset = offset; in->align = align;
+}
+void irb_mem_copy(IrFunc *f, IrBlock b, IrVal dst, IrVal src, IrVal len) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_MEM_COPY; in->nresults = 0;
+  in->addr = dst; in->a = src; in->x = len;
+}
+void irb_mem_fill(IrFunc *f, IrBlock b, IrVal dst, IrVal val, IrVal len) {
+  Block *blk = block_at(f, b);
+  Inst *in = push_inst(blk);
+  in->kind = K_MEM_FILL; in->nresults = 0;
+  in->addr = dst; in->value = val; in->x = len;
 }
 IrVal irb_call(IrFunc *f, IrBlock b, const IrFunc *callee, const IrVal *args, int nargs) {
   Block *blk = block_at(f, b);
@@ -461,19 +529,97 @@ static void out_memarg(Out *o, uint64_t offset, uint8_t align) {
   if (offset != 0) out_fmt(o, " offset=%llu", (unsigned long long)offset);
 }
 
+static void out_f32_const(Out *o, uint32_t bits) {
+  uint32_t exp = (bits >> 23) & 0xFFu;
+  uint32_t frac = bits & 0x7FFFFFu;
+  if (exp == 0xFFu) {
+    if (frac != 0) { out_fmt(o, "nan:%u", bits); return; }
+    out_str(o, (bits >> 31) ? "-inf" : "inf");
+    return;
+  }
+  float v = 0.0f;
+  memcpy(&v, &bits, sizeof(v));
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.9g", (double)v);
+  if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
+    size_t n = strlen(buf);
+    if (n + 2 < sizeof(buf)) { buf[n] = '.'; buf[n + 1] = '0'; buf[n + 2] = '\0'; }
+  }
+  out_str(o, buf);
+}
+
+static void out_f64_const(Out *o, uint64_t bits) {
+  uint64_t exp = (bits >> 52) & 0x7FFULL;
+  uint64_t frac = bits & 0xFFFFFFFFFFFFFULL;
+  if (exp == 0x7FFULL) {
+    if (frac != 0) { out_fmt(o, "nan:%llu", (unsigned long long)bits); return; }
+    out_str(o, (bits >> 63) ? "-inf" : "inf");
+    return;
+  }
+  double v = 0.0;
+  memcpy(&v, &bits, sizeof(v));
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%.17g", v);
+  if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
+    size_t n = strlen(buf);
+    if (n + 2 < sizeof(buf)) { buf[n] = '.'; buf[n + 1] = '0'; buf[n + 2] = '\0'; }
+  }
+  out_str(o, buf);
+}
+
 static void out_inst(Out *o, const Inst *in) {
   switch (in->kind) {
     case K_CONST_I32: out_fmt(o, "i32.const %d", in->c32); break;
     case K_CONST_I64: out_fmt(o, "i64.const %lld", (long long)in->c64); break;
+    case K_CONST_F32: out_str(o, "f32.const "); out_f32_const(o, (uint32_t)in->c32); break;
+    case K_CONST_F64: out_str(o, "f64.const "); out_f64_const(o, (uint64_t)in->c64); break;
     case K_INTBIN:
       out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), binop_name(in->op), in->a, in->x); break;
     case K_INTCMP:
       out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), cmpop_name(in->op), in->a, in->x); break;
+    case K_FLOATBIN: {
+      static const char *fb[] = {"add", "sub", "mul", "div", "min", "max", "copysign"};
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fb[in->op], in->a, in->x); break;
+    }
+    case K_FLOATUN: {
+      static const char *fu[] = {"abs", "neg", "sqrt", "ceil", "floor", "trunc", "nearest"};
+      out_fmt(o, "%s.%s v%u", type_name(in->ty), fu[in->op], in->a); break;
+    }
+    case K_FLOATCMP: {
+      static const char *fc[] = {"eq", "ne", "lt", "le", "gt", "ge"};
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fc[in->op], in->a, in->x); break;
+    }
+    case K_CAST: {
+      static const char *cs[] = {
+        "f32.demote_f64", "f64.promote_f32",
+        "f32.reinterpret_i32", "i32.reinterpret_f32",
+        "f64.reinterpret_i64", "i64.reinterpret_f64"
+      };
+      out_fmt(o, "%s v%u", cs[in->op], in->a); break;
+    }
+    case K_FTOI: {
+      static const char *ft[] = {
+        "i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u", "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u",
+        "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u"
+      };
+      out_fmt(o, "%s v%u", ft[in->op], in->a); break;
+    }
+    case K_ITOF: {
+      static const char *it[] = {
+        "f32.convert_i32_s", "f32.convert_i32_u", "f32.convert_i64_s", "f32.convert_i64_u",
+        "f64.convert_i32_s", "f64.convert_i32_u", "f64.convert_i64_s", "f64.convert_i64_u"
+      };
+      out_fmt(o, "%s v%u", it[in->op], in->a); break;
+    }
     case K_LOAD:
       out_fmt(o, "%s v%u", loadop_name(in->op), in->addr); out_memarg(o, in->offset, in->align); break;
     case K_STORE:
       out_fmt(o, "%s v%u v%u", storeop_name(in->op), in->addr, in->value);
       out_memarg(o, in->offset, in->align); break;
+    case K_MEM_COPY:
+      out_fmt(o, "mem.copy v%u v%u v%u", in->addr, in->a, in->x); break;
+    case K_MEM_FILL:
+      out_fmt(o, "mem.fill v%u v%u v%u", in->addr, in->value, in->x); break;
     case K_CALL:
       out_fmt(o, "call %u", in->callee); out_arglist(o, in->args, in->nargs); break;
     case K_CALL_IMPORT:
@@ -775,6 +921,19 @@ static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
   switch (in->kind) {
     case K_CONST_I32: out_u8(o, 0x10); out_sleb(o, (int64_t)in->c32); break;
     case K_CONST_I64: out_u8(o, 0x11); out_sleb(o, in->c64); break;
+    case K_CONST_F32: {
+      uint32_t b = (uint32_t)in->c32;
+      uint8_t le[4] = { (uint8_t)b, (uint8_t)(b >> 8), (uint8_t)(b >> 16), (uint8_t)(b >> 24) };
+      out_u8(o, 0x12); out_raw(o, le, 4); break;
+    }
+    case K_CONST_F64: {
+      uint64_t b = (uint64_t)in->c64;
+      uint8_t le[8] = {
+        (uint8_t)b, (uint8_t)(b >> 8), (uint8_t)(b >> 16), (uint8_t)(b >> 24),
+        (uint8_t)(b >> 32), (uint8_t)(b >> 40), (uint8_t)(b >> 48), (uint8_t)(b >> 56)
+      };
+      out_u8(o, 0x13); out_raw(o, le, 8); break;
+    }
     /* Wire v16 (temen#2585): an integer binary or compare op of two values is its family's
      * register opcode, then the op's BinOp or CmpOp index. The one-byte opcodes are the immediate
      * forms, which irb never emits: temen folds constants itself. */
@@ -784,6 +943,21 @@ static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
     case K_INTCMP:
       out_u8(o, (uint8_t)(in->ty == IRB_I32 ? 0x3B : 0x5B)); out_u8(o, (uint8_t)in->op);
       out_uleb(o, in->a); out_uleb(o, in->x); break;
+    case K_FLOATBIN:
+      out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0x90 : 0xA0) + in->op));
+      out_uleb(o, in->a); out_uleb(o, in->x); break;
+    case K_FLOATUN:
+      out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0x98 : 0xA8) + in->op));
+      out_uleb(o, in->a); break;
+    case K_FLOATCMP:
+      out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0xB0 : 0xB8) + in->op));
+      out_uleb(o, in->a); out_uleb(o, in->x); break;
+    case K_CAST:
+      out_u8(o, (uint8_t)(0xC0 + in->op)); out_uleb(o, in->a); break;
+    case K_FTOI:
+      out_u8(o, (uint8_t)(0xD0 + in->op)); out_uleb(o, in->a); break;
+    case K_ITOF:
+      out_u8(o, (uint8_t)(0xE0 + in->op)); out_uleb(o, in->a); break;
     case K_LOAD:
       /* LOAD = opcode, addr, offset (no align byte — the align field was removed from the wire). */
       out_u8(o, (uint8_t)(0xF0 + in->op));
@@ -792,6 +966,10 @@ static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
       /* STORE = opcode, addr, value, offset (no align byte). */
       out_u8(o, (uint8_t)(0x84 + in->op));
       out_uleb(o, in->addr); out_uleb(o, in->value); out_uleb(o, in->offset); break;
+    case K_MEM_COPY:
+      out_u8(o, 0x8D); out_uleb(o, in->addr); out_uleb(o, in->a); out_uleb(o, in->x); break;
+    case K_MEM_FILL:
+      out_u8(o, 0x8F); out_uleb(o, in->addr); out_uleb(o, in->value); out_uleb(o, in->x); break;
     case K_CALL:
       out_u8(o, 0x73); out_uleb(o, in->callee); out_idxs(o, in->args, in->nargs); break;
     case K_CALL_IMPORT: {
@@ -1015,9 +1193,24 @@ static int irb_is_safepoint_inst(const Inst *in) {
 
 static IrType irb_inst_res_type(const IrModule *m, const Inst *in, int r) {
   switch (in->kind) {
-    case K_CONST_I32: case K_INTCMP: case K_REF_FUNC: return IRB_I32;
+    case K_CONST_I32: case K_INTCMP: case K_FLOATCMP: case K_REF_FUNC: return IRB_I32;
     case K_CONST_I64: case K_DATA_SELF: case K_SUSPEND: return IRB_I64;
-    case K_INTBIN: return in->ty;
+    case K_CONST_F32: return IRB_F32;
+    case K_CONST_F64: return IRB_F64;
+    case K_INTBIN: case K_FLOATBIN: case K_FLOATUN: return in->ty;
+    case K_CAST:
+      switch (in->op) {
+        case IRB_DEMOTE: case IRB_REINTERP_I32_F32: return IRB_F32;
+        case IRB_PROMOTE: case IRB_REINTERP_I64_F64: return IRB_F64;
+        case IRB_REINTERP_F32_I32: return IRB_I32;
+        case IRB_REINTERP_F64_I64: return IRB_I64;
+        default: return IRB_I64;
+      }
+    case K_FTOI:
+      return (in->op == IRB_FTOI_F32_I64S || in->op == IRB_FTOI_F32_I64U ||
+              in->op == IRB_FTOI_F64_I64S || in->op == IRB_FTOI_F64_I64U) ? IRB_I64 : IRB_I32;
+    case K_ITOF:
+      return (in->op >= IRB_ITOF_I32_F64S) ? IRB_F64 : IRB_F32;
     case K_LOAD:
       if (in->op == IRB_LOAD_F32) return IRB_F32;
       if (in->op == IRB_LOAD_F64) return IRB_F64;
@@ -1043,7 +1236,7 @@ static void irb_scan_block_liveness(const IrModule *m, const Block *blk,
   for (int i = 0; i < blk->ninsts; i++) {
     const Inst *in = &blk->insts[i];
     switch (in->kind) {
-      case K_INTBIN: case K_INTCMP:
+      case K_INTBIN: case K_INTCMP: case K_FLOATBIN: case K_FLOATCMP:
         irb_mark_use(in->a, i, last_use, nvals);
         irb_mark_use(in->x, i, last_use, nvals);
         break;
@@ -1053,6 +1246,16 @@ static void irb_scan_block_liveness(const IrModule *m, const Block *blk,
       case K_STORE:
         irb_mark_use(in->addr, i, last_use, nvals);
         irb_mark_use(in->value, i, last_use, nvals);
+        break;
+      case K_MEM_COPY:
+        irb_mark_use(in->addr, i, last_use, nvals);
+        irb_mark_use(in->a, i, last_use, nvals);
+        irb_mark_use(in->x, i, last_use, nvals);
+        break;
+      case K_MEM_FILL:
+        irb_mark_use(in->addr, i, last_use, nvals);
+        irb_mark_use(in->value, i, last_use, nvals);
+        irb_mark_use(in->x, i, last_use, nvals);
         break;
       case K_CALL:
         for (int k = 0; k < in->nargs; k++) irb_mark_use(in->args[k], i, last_use, nvals);
@@ -1065,7 +1268,7 @@ static void irb_scan_block_liveness(const IrModule *m, const Block *blk,
         irb_mark_use(in->addr, i, last_use, nvals);
         for (int k = 0; k < in->nargs; k++) irb_mark_use(in->args[k], i, last_use, nvals);
         break;
-      case K_CONVERT: case K_SUSPEND:
+      case K_CONVERT: case K_SUSPEND: case K_FLOATUN: case K_CAST: case K_FTOI: case K_ITOF:
         irb_mark_use(in->a, i, last_use, nvals);
         break;
       default: break;
@@ -1114,9 +1317,14 @@ static void irb_emit_root_call(Block *dst, const char *fn, IrVal callee_sp, IrVa
 
 static void irb_remap_inst(Inst *in, const IrVal *map) {
   switch (in->kind) {
-    case K_INTBIN: case K_INTCMP: in->a = map[in->a]; in->x = map[in->x]; break;
+    case K_INTBIN: case K_INTCMP: case K_FLOATBIN: case K_FLOATCMP:
+      in->a = map[in->a]; in->x = map[in->x]; break;
     case K_LOAD: in->addr = map[in->addr]; break;
     case K_STORE: in->addr = map[in->addr]; in->value = map[in->value]; break;
+    case K_MEM_COPY:
+      in->addr = map[in->addr]; in->a = map[in->a]; in->x = map[in->x]; break;
+    case K_MEM_FILL:
+      in->addr = map[in->addr]; in->value = map[in->value]; in->x = map[in->x]; break;
     case K_CALL:
       for (int k = 0; k < in->nargs; k++) in->args[k] = map[in->args[k]];
       break;
@@ -1128,7 +1336,8 @@ static void irb_remap_inst(Inst *in, const IrVal *map) {
       in->addr = map[in->addr];
       for (int k = 0; k < in->nargs; k++) in->args[k] = map[in->args[k]];
       break;
-    case K_CONVERT: case K_SUSPEND: in->a = map[in->a]; break;
+    case K_CONVERT: case K_SUSPEND: case K_FLOATUN: case K_CAST: case K_FTOI: case K_ITOF:
+      in->a = map[in->a]; break;
     default: break;
   }
 }

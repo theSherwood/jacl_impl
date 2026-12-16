@@ -1,0 +1,44 @@
+# expect: 45
+# expect: 3.5
+# expect: -2.25
+# expect: true
+# expect: false
+# expect: 12.5
+# expect: ok
+# Type System v2 (#94): native unboxed f32/f64 arithmetic, comparisons, [to f64/f32],
+# raw float proc params/returns, and unboxed flat struct f64 field accumulation.
+
+struct Vec2 { f64 x, f64 y }
+
+proc sum_f64 {i64 n} f64 {
+  mut f64 acc 0.0
+  mut i64 i 0
+  while [< $i $n] {
+    set acc [+ $acc [to f64 $i]]
+    set i [+ $i 1]
+  }
+  return $acc
+}
+
+proc dot2 {Vec2 a, Vec2 b} f64 {
+  + [* $a->x $b->x] [* $a->y $b->y]
+}
+
+proc neg_f32 {f32 x} f32 {
+  - $x
+}
+
+proc main {} {
+  print [sum_f64 10]
+  def f64 half 0.5
+  print [+ 3.0 $half]
+  def f32 v 2.25
+  print [neg_f32 $v]
+  print [< 1.5 2.5]
+  print [>= 1.5 2.5]
+  def a [Vec2 x 2.0 y 3.0]
+  def b [Vec2 x 2.5 y 2.5]
+  print [dot2 $a $b]
+  print "ok"
+}
+main

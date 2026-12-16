@@ -44,8 +44,11 @@ typedef uint64_t JaclVal;
 #define JACL_TAG_U64           ((uint64_t)0x0F << JACL_TAG_SHIFT)
 #define JACL_TAG_F64           ((uint64_t)0x10 << JACL_TAG_SHIFT)
 #define JACL_TAG_STRUCT        ((uint64_t)0x12 << JACL_TAG_SHIFT)
+#define JACL_TAG_FSTRUCT       ((uint64_t)0x13 << JACL_TAG_SHIFT)   /* flat LP64 LE C-ABI struct (#340) */
 #define JACL_TAG_ROPE_STRING   ((uint64_t)0x14 << JACL_TAG_SHIFT)
 #define JACL_TAG_STREAM        ((uint64_t)0x15 << JACL_TAG_SHIFT)
+#define JACL_TAG_SLICE         ((uint64_t)0x16 << JACL_TAG_SHIFT)   /* [Slice T]: {ptr, len, owner, esz, ecode} */
+#define JACL_TAG_FNPTR         ((uint64_t)0x17 << JACL_TAG_SHIFT)   /* [FnPtr]: inline funcref index */
 #define JACL_TAG_ARR           ((uint64_t)0x1A << JACL_TAG_SHIFT)   /* mutable array (mirrors src/jacl.h) */
 /* Typed vector `[Vec T]` — SAME representation as a plain vector (RRB root cell), a distinct
  * tag only so print renders it comma-style (`[1, 2, 3]`) vs a dynamic `[vec 1 2 3]`. temen's
@@ -71,10 +74,9 @@ typedef uint64_t JaclVal;
 #define JACL_TAG_FPTR          ((uint64_t)0x1F << JACL_TAG_SHIFT)
 
 /* Bitmask of heap-managed type indices (after >> shift) — O(1) is-heap test.
- * Mirrors src/jacl.h's JACL_HEAP_TAG_MASK, with STREAM (0x15, bit 21), TVEC (0x1B),
- * PTR (0x1C), FATPTR (0x1D) and flat buffers/pointers (0x1E/0x1F) added since the runtime's
- * streams / typed vectors / typed pointers / fat pointers / flat buffers are GC objects. */
-#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x15) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
+ * Mirrors src/jacl.h's JACL_HEAP_TAG_MASK, with FSTRUCT (0x13), STREAM (0x15), SLICE (0x16),
+ * ARR (0x1A), TVEC (0x1B), PTR (0x1C), FATPTR (0x1D), FBUF (0x1E), FPTR (0x1F). */
+#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x13) | (1u << 0x15) | (1u << 0x16) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
 
 /* Flag bits (61..63), above the 5-bit type (mirrors src/value.c). */
 #define JACL_FLAG_TAINTED      ((uint64_t)1 << 63)
@@ -717,5 +719,39 @@ JaclVal jacl_gen_done(JaclVal gen);
 /* P3.2 spawn/await: a future is a task fiber driven to completion by await. */
 JaclVal jacl_spawn(JaclVal closure);
 JaclVal jacl_await(JaclVal future);
+
+/* Type System v2 (flat_v2.c): flat LP64 LE structs, slices, explicit unbox, float box/unbox, Unir wire (#337/#340/#94/#210). */
+#define JACL_FSTRUCT_DATA_OFF 16u
+
+JaclVal jacl_f64_box(int64_t bits);
+int64_t jacl_f64_unbox(JaclVal v);
+JaclVal jacl_f32_box(int64_t bits);
+int64_t jacl_f32_unbox(JaclVal v);
+
+JaclVal jacl_fstruct_new(int64_t desc_ptr);
+JaclVal jacl_fstruct_copy(JaclVal v);
+int64_t jacl_fstruct_data_ptr(JaclVal v);
+int     jacl_fstruct_equal(JaclVal a, JaclVal b);
+JaclVal jacl_fstruct_get(JaclVal sv, JaclVal name);
+JaclVal jacl_fstruct_put(JaclVal sv, JaclVal name, JaclVal val);
+JaclVal jacl_fstruct_addr_field(JaclVal sv, JaclVal name);
+JaclVal jacl_fbuf_subview_blob(JaclVal owner, int64_t payload_byte_off, int64_t count, int64_t elem_code);
+JaclVal jacl_fstruct_typeof(JaclVal sv);
+JaclVal jacl_fstruct_to_bytes(JaclVal sv);
+JaclVal jacl_unbox_fstruct(JaclVal v, int64_t desc_ptr);
+JaclVal jacl_unbox_scalar(JaclVal v, int64_t type_code);
+JaclVal jacl_frame_view(JaclVal bytes, int64_t desc_ptr);
+
+JaclVal jacl_slice_new(int64_t ptr, int64_t len, JaclVal owner, int64_t elem_size, int64_t elem_code);
+JaclVal jacl_slice_from(JaclVal src);
+int64_t jacl_slice_len_raw(JaclVal s);
+int64_t jacl_slice_ptr_raw(JaclVal s);
+JaclVal jacl_slice_len_v(JaclVal s);
+JaclVal jacl_slice_get(JaclVal s, JaclVal idx);
+JaclVal jacl_slice_set(JaclVal s, JaclVal idx, JaclVal val);
+int     jacl_slice_equal(JaclVal a, JaclVal b);
+void    jacl_fstruct_repr(void *rb, JaclVal sv);
+void    jacl_slice_repr(void *rb, JaclVal sv);
+JaclVal jacl_fstruct_destructure_rest(JaclVal v, JaclVal names, int32_t nn);
 
 #endif /* JACLRT_H */

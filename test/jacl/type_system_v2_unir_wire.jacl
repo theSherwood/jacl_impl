@@ -1,0 +1,35 @@
+# expect: 16
+# expect: 42
+# expect: 1000000007
+# expect: 0
+# expect: true
+# expect: true
+# expect: ok
+# Type System v2 (#210): Unir flat wire interop — `output S`, `[fstruct-to-bytes]`,
+# `[frame-view S $bytes]`, LP64 LE byte parity, short-buffer & taint refusal.
+
+struct EventFrame { u32 kind, u8 flags, u64 seq }
+output EventFrame
+
+proc main {} {
+  def ev [EventFrame kind 42 flags 7 seq 1000000007]
+  def bytes [fstruct-to-bytes $ev]
+  print [buf-len $bytes]
+
+  # Decode flat LP64 LE bytes back into EventFrame via frame-view.
+  def EventFrame ev2 [frame-view EventFrame $bytes]
+  print $ev2->kind
+  print $ev2->seq
+  # Padding bytes 5..7 are strictly zeroed (Unir Invariant 6).
+  print $bytes->5
+
+  # Short buffer and tainted bytes are refused cleanly.
+  def [Buf 4 u8] tiny [[Buf 4 u8] 1 2 3 4]
+  print [error? [frame-view EventFrame $tiny]]
+  print [error? [frame-view EventFrame [set-taint $bytes]]]
+
+  assert [== $ev $ev2]
+  assert [== $ev2->flags 7]
+  print "ok"
+}
+main

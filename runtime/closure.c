@@ -36,6 +36,7 @@ JaclVal jacl_closure_new_shape(JaclVal fnref, JaclVal nupvals, JaclVal shape) {
  * covers the fixed ones, to call with the arguments packed in a vector; -1 when it takes neither,
  * which used to trap the call (#281). */
 JaclVal jacl_closure_fn_for(JaclVal c, JaclVal argc) {
+  if (jaclrt_type_index(c) == 0x17) return (JaclVal)(c & JACL_PAYLOAD_MASK);
   JaclObj *o = (JaclObj *)jaclrt_as_ptr(c);
   uint64_t fn = (uint64_t)((int64_t *)jacl_obj_payload(o))[0];
   uint32_t shape = o->_rsv, n = (uint32_t)(uint64_t)argc;
@@ -76,6 +77,7 @@ JaclVal jacl_closure_set(JaclVal c, JaclVal i, JaclVal v) {
 }
 
 JaclVal jacl_closure_fn(JaclVal c) {
+  if (jaclrt_type_index(c) == 0x17) return (JaclVal)(c & JACL_PAYLOAD_MASK);
   int64_t *slots = (int64_t *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(c));
   return (JaclVal)slots[0];
 }

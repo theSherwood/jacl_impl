@@ -314,9 +314,10 @@ JaclVal jacl_print(JaclVal v) {
   } else if (t == 0x01) {                          /* bool */
     if (jaclrt_as_bool(v)) jacl_out("true\n", 5);
     else jacl_out("false\n", 6);
-  } else if (t == 0x06 || t == 0x07 || t == 0x12 || t == 0x1A || t == 0x1B || t == 0x1C || t == 0x1E ||
+  } else if (t == 0x06 || t == 0x07 || t == 0x12 || t == 0x13 || t == 0x16 || t == 0x17 ||
+             t == 0x1A || t == 0x1B || t == 0x1C || t == 0x1E ||
              t == 0x08 || t == 0x09 || t == 0x0E || t == 0x10 ||
-             t == 0x0B || t == 0x0C) {   /* collections (incl. typed vec/ptr/flat buf) + closure + wide/bigint + box/atom */
+             t == 0x0B || t == 0x0C) {   /* collections (incl. flat structs/slices/fnptrs/buf) + closure + wide/bigint + box/atom */
     JaclVal s = jacl_to_string(v);
     uint32_t len = jacl_str_len(s);
     char sb[2048];

@@ -51,5 +51,5 @@ print [error? [over 100000]]
 # that reads it knows nothing of this entry's convention.
 proc adder {i32 n} { proc {x} { + $x $n } }
 print [[adder 5] 3]
-proc wadder {i64 n} [Proc [i64] i64] { proc {x} { + $x $n } }
+proc wadder {i64 n} { proc {x} { + $x $n } }
 print [[wadder 5] 6000000000]

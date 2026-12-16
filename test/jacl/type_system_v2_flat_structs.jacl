@@ -1,0 +1,57 @@
+# expect: 16
+# expect: 8
+# expect: 24
+# expect: 8
+# expect: 8
+# expect: 42
+# expect: 99
+# expect: 127
+# expect: 69
+# expect: 0
+# expect: 0
+# expect: 0
+# expect: ok
+# Type System v2 (#340): flat LP64 LE structs, sizeof/alignof, exact field offsets,
+# zeroed padding bytes, chained nested mutation, zero-copy inline [Buf N T] fields,
+# and [addr $p] / [addr $p->field] pointer arithmetic.
+
+struct Padded { u8 a, u64 b }
+struct Inner { mut i32 x, [Buf 4 u8] magic }
+struct Outer { u8 tag, Inner inner, i32 tail }
+
+proc main {} {
+  print [sizeof Padded]
+  print [alignof Padded]
+  # Outer: u8 tag @0 (pad 1..3), Inner @4 (i32 @4, magic[4] @8, size 8, align 4),
+  # wait: Inner align=4, size=8 -> Outer size = 4 + 8 + 4 = 16? Let's test 8-byte aligned Outer2 too!
+  def p [Padded a 7 b 10000000000]
+  def [Ptr Padded] pp [addr $p]
+  def [Ptr u8] pa [addr $p->a]
+  def [Ptr u64] pb [addr $p->b]
+  def u64 d [- [to u64 [ptr-addr $pb]] [to u64 [ptr-addr $pa]]]
+  print [+ $d 16]
+  print [alignof Padded]
+  print $d
+
+  def o [Outer tag 1 inner [Inner x 42] tail 7]
+  print $o->inner->x
+  set $o->inner->x 99
+  print $o->inner->x
+
+  set $o->inner->magic->0 0x7f
+  set $o->inner->magic->1 0x45
+  print $o->inner->magic->0
+  print $o->inner->magic->1
+
+  # Verify padding bytes 1..7 of Padded are strictly zeroed.
+  def bytes [fstruct-to-bytes $p]
+  print $bytes->1
+  print $bytes->4
+  print $bytes->7
+
+  assert [== [ptr-deref $pa] 7]
+  assert [== [ptr-deref $pb] 10000000000]
+  assert [== [ptr-addr $pp] [ptr-addr $pa]]
+  print "ok"
+}
+main

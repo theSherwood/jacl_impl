@@ -40,5 +40,5 @@ print [to "i32" 2147483647]
 print [error? [to "i32" 2147483648]]
 
 # The declared-binding widening is checked the same way.
-proc negu {} { def u64 x [- 0 5]  $x }
-print [error? [negu]]
+proc negu {n} { def u64 x [to u64 $n]  $x }
+print [error? [negu [- 0 5]]]

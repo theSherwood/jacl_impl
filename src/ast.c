@@ -211,6 +211,11 @@ typedef enum {
   /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
   HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
 
+  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210) */
+  HEAD_SIZEOF, HEAD_ALIGNOF,
+  HEAD_AS_SLICE, HEAD_SLICE_LEN, HEAD_SLICE_GET, HEAD_SLICE_SET,
+  HEAD_OUTPUT, HEAD_FRAME_VIEW,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -324,6 +329,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "extern", 6) == 0) return HEAD_EXTERN;
       if (memcmp(s, "region", 6) == 0) return HEAD_REGION;
       if (memcmp(s, "typeof", 6) == 0) return HEAD_TYPEOF;
+      if (memcmp(s, "sizeof", 6) == 0) return HEAD_SIZEOF;
+      if (memcmp(s, "output", 6) == 0) return HEAD_OUTPUT;
       return HEAD_NONE;
     case 7:
       if (memcmp(s, "unwatch", 7) == 0) return HEAD_UNWATCH;
@@ -352,6 +359,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-put", 7) == 0) return HEAD_TUI_PUT;
       if (memcmp(s, "tui-key", 7) == 0) return HEAD_TUI_KEY;
       if (memcmp(s, "secret?", 7) == 0) return HEAD_SECRET_Q;
+      if (memcmp(s, "alignof", 7) == 0) return HEAD_ALIGNOF;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -378,6 +386,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-text", 8) == 0) return HEAD_TUI_TEXT;
       if (memcmp(s, "tui-list", 8) == 0) return HEAD_TUI_LIST;
       if (memcmp(s, "tainted?", 8) == 0) return HEAD_TAINTED_Q;
+      if (memcmp(s, "as-slice", 8) == 0) return HEAD_AS_SLICE;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -403,6 +412,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-table", 9) == 0) return HEAD_TUI_TABLE;
       if (memcmp(s, "tui-input", 9) == 0) return HEAD_TUI_INPUT;
       if (memcmp(s, "set-taint", 9) == 0) return HEAD_SET_TAINT;
+      if (memcmp(s, "slice-len", 9) == 0) return HEAD_SLICE_LEN;
+      if (memcmp(s, "slice-get", 9) == 0) return HEAD_SLICE_GET;
+      if (memcmp(s, "slice-set", 9) == 0) return HEAD_SLICE_SET;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -421,6 +433,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-button", 10) == 0) return HEAD_TUI_BUTTON;
       if (memcmp(s, "set-secret", 10) == 0) return HEAD_SET_SECRET;
       if (memcmp(s, "ends-with?", 10) == 0) return HEAD_ENDS_WITH;
+      if (memcmp(s, "frame-view", 10) == 0) return HEAD_FRAME_VIEW;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -525,34 +538,22 @@ typedef enum {
   TYPE_VEC,
   TYPE_MAP,
   TYPE_CLOSURE,
-  TYPE_STRUCT,
-  TYPE_STREAM,
-  TYPE_TYPED_VEC,
-  TYPE_TYPED_MAP,
-  TYPE_FUTURE,
-  TYPE_PTR,       /* typed pointer; pointee idx in inferred_struct_idx */
-  TYPE_BOX,       /* mutable box (cell); element idx in inferred_struct_idx */
-  TYPE_BUF,       /* fixed-size C-ABI array; elem idx in inferred_struct_idx,
-                     N in inferred_buf_len. See BUFFER_DESIGN.md */
-  /* Static-only small int types. No NaN-box representation: valid as
-   * [Buf N T] elements and struct fields; at any boundary that would
-   * cross into dyn, the value widens to i32 (signed) / u32 (unsigned).
-   * Not usable as standalone locals/params/returns yet. */
+  TYPE_STRUCT,    /* flat C-ABI LP64 LE struct; registry idx in inferred_struct_idx */
+  TYPE_STREAM,    /* generator / stream; element idx in inferred_struct_idx */
+  TYPE_PTR,       /* raw 64-bit typed pointer [Ptr T]; pointee idx in inferred_struct_idx */
+  TYPE_BUF,       /* fixed-size inline C-ABI array [Buf N T]; elem idx in inferred_struct_idx, N in inferred_buf_len */
   TYPE_I8,
   TYPE_U8,
   TYPE_I16,
   TYPE_U16,
-  /* Mutable, growable, heap reference array (segment_array-backed). Sibling
-   * to TYPE_VEC/TYPE_TYPED_VEC but mutable + reference-identity. elem idx
-   * (typed form) in inferred_struct_idx. See ARR_DESIGN.md. */
-  TYPE_ARR,
-  TYPE_TYPED_ARR
+  TYPE_ARR,       /* untyped dynamic mutable array */
+  TYPE_TYPED_ARR, /* flat contiguous growable unboxed array [Arr T]; elem idx in inferred_struct_idx */
+  TYPE_SLICE,     /* flat fat pointer [Slice T] { ptr: u64, len: u64 }; elem idx in inferred_struct_idx */
+  TYPE_FNPTR      /* non-capturing direct C/TEMEN function pointer [FnPtr {P...} R]; shape idx in inferred_struct_idx */
 } JaclType;
 
-/* Typed-collection element encoding for struct_idx: real struct registry
- * indices live below 0xFF00; values in [0xFF00, 0x10000) encode a scalar
- * JaclType (used for [Vec i64], [Map i32 i64] etc.). Shared between
- * the compiler and the typer so both can speak the same ABI. */
+/* Element encoding for struct_idx: real struct registry indices live below
+ * 0xFF00; values in [0xFF00, 0x10000) encode a scalar JaclType. */
 #define JACL_SCALAR_VEC_BASE         0xFF00u
 #define JACL_IS_SCALAR_TYPE_IDX(idx) ((idx) >= JACL_SCALAR_VEC_BASE && (idx) < 0x10000u)
 #define JACL_SCALAR_TYPE_IDX(t)      (JACL_SCALAR_VEC_BASE + (uint32_t)(t))
@@ -580,7 +581,7 @@ static const struct { const char* name; uint32_t len; JaclType type; } type_keyw
 };
 #define TYPE_KEYWORD_COUNT (sizeof(type_keyword_table) / sizeof(type_keyword_table[0]))
 
-static bool is_type_keyword(const char* word, size_t len) {
+bool is_type_keyword(const char* word, size_t len) {
   for (uint32_t i = 0; i < TYPE_KEYWORD_COUNT; i++) {
     if (type_keyword_table[i].len == (uint32_t)len &&
         memcmp(word, type_keyword_table[i].name, len) == 0)
@@ -589,7 +590,7 @@ static bool is_type_keyword(const char* word, size_t len) {
   return false;
 }
 
-static JaclType type_from_keyword(const char* word, size_t len) {
+JaclType type_from_keyword(const char* word, size_t len) {
   for (uint32_t i = 0; i < TYPE_KEYWORD_COUNT; i++) {
     if (type_keyword_table[i].len == (uint32_t)len &&
         memcmp(word, type_keyword_table[i].name, len) == 0)
@@ -600,48 +601,60 @@ static JaclType type_from_keyword(const char* word, size_t len) {
 
 const char* type_name(JaclType t) {
   switch (t) {
-    case TYPE_DYN:     return "dyn";
-    case TYPE_BOOL:    return "bool";
-    case TYPE_NIL:     return "nil";
-    case TYPE_I32:     return "i32";
-    case TYPE_I64:     return "i64";
-    case TYPE_U32:     return "u32";
-    case TYPE_U64:     return "u64";
-    case TYPE_F32:     return "f32";
-    case TYPE_F64:     return "f64";
-    case TYPE_STR:     return "str";
-    case TYPE_VEC:     return "vec";
-    case TYPE_MAP:     return "map";
-    case TYPE_CLOSURE: return "closure";
-    case TYPE_STRUCT:     return "struct";
-    case TYPE_STREAM:    return "stream";
-    case TYPE_TYPED_VEC: return "typed-vec";
-    case TYPE_TYPED_MAP: return "typed-map";
-    case TYPE_FUTURE:    return "future";
-    case TYPE_PTR:       return "ptr";
-    case TYPE_BOX:       return "box";
-    case TYPE_BUF:       return "buf";
+    case TYPE_DYN:       return "dyn";
+    case TYPE_BOOL:      return "bool";
+    case TYPE_NIL:       return "nil";
     case TYPE_I8:        return "i8";
     case TYPE_U8:        return "u8";
     case TYPE_I16:       return "i16";
     case TYPE_U16:       return "u16";
+    case TYPE_I32:       return "i32";
+    case TYPE_I64:       return "i64";
+    case TYPE_U32:       return "u32";
+    case TYPE_U64:       return "u64";
+    case TYPE_F32:       return "f32";
+    case TYPE_F64:       return "f64";
+    case TYPE_STR:       return "str";
+    case TYPE_VEC:       return "vec";
+    case TYPE_MAP:       return "map";
+    case TYPE_CLOSURE:   return "closure";
+    case TYPE_STRUCT:    return "struct";
+    case TYPE_STREAM:    return "stream";
+    case TYPE_PTR:       return "ptr";
+    case TYPE_BUF:       return "buf";
     case TYPE_ARR:       return "arr";
     case TYPE_TYPED_ARR: return "typed-arr";
+    case TYPE_SLICE:     return "slice";
+    case TYPE_FNPTR:     return "fnptr";
   }
   return "unknown";
 }
 
-static bool is_numeric_type(JaclType t) {
-  return t == TYPE_I32 || t == TYPE_I64 || t == TYPE_U32 ||
-         t == TYPE_U64 || t == TYPE_F32 || t == TYPE_F64;
+bool is_int_type(JaclType t) {
+  return t == TYPE_I8 || t == TYPE_U8 || t == TYPE_I16 || t == TYPE_U16 ||
+         t == TYPE_I32 || t == TYPE_U32 || t == TYPE_I64 || t == TYPE_U64;
 }
 
-static bool is_unboxed_type(JaclType t) {
+bool is_float_type(JaclType t) {
+  return t == TYPE_F32 || t == TYPE_F64;
+}
+
+bool is_numeric_type(JaclType t) {
+  return is_int_type(t) || is_float_type(t);
+}
+
+bool is_scalar_static_type(JaclType t) {
+  return t == TYPE_BOOL || is_numeric_type(t);
+}
+
+bool is_static_type(JaclType t) {
+  return is_scalar_static_type(t) ||
+         t == TYPE_STRUCT || t == TYPE_BUF || t == TYPE_PTR ||
+         t == TYPE_SLICE || t == TYPE_TYPED_ARR || t == TYPE_FNPTR;
+}
+
+bool is_unboxed_type(JaclType t) {
   return t == TYPE_I64 || t == TYPE_U64 || t == TYPE_F64;
-}
-
-static bool is_typed_collection(JaclType t) {
-  return t == TYPE_TYPED_VEC || t == TYPE_TYPED_MAP;
 }
 
 /* -------------------------------------------------------------------------
@@ -668,15 +681,9 @@ struct AstNode {
   uint8_t     is_caret;    /* US-013: ^name in syntax-quote — force scope mark 0 */
   uint8_t     is_gensym;   /* US-014: var-ref produced by gensym — accepted as binding name */
   uint8_t     inferred_type; /* JaclType (TYPE_DYN default), populated by typer pass */
-  uint32_t    inferred_struct_idx; /* struct registry index when inferred_type==TYPE_STRUCT or typed-collection (elem idx), UINT32_MAX otherwise */
-  uint32_t    inferred_key_struct_idx; /* key struct idx for TYPE_TYPED_MAP, UINT32_MAX otherwise */
-  uint32_t    inferred_buf_len; /* N for TYPE_BUF; 0 otherwise. See BUFFER_DESIGN.md */
-  uint32_t    inferred_buf_inner_len; /* M for TYPE_BUF nested [Buf N [Buf M T]]; 0 otherwise. M4.2 */
-  uint32_t    inferred_proc_shape_idx; /* step 2b: a SHARED-registry TYPE_SHAPE_PROC
-                                        * idx (== compiler-registry idx) stamped by
-                                        * the typer for the compiler to read directly
-                                        * instead of re-deriving a closure's signature;
-                                        * UINT32_MAX otherwise. Keep in sync with jacl.h. */
+  uint32_t    inferred_struct_idx; /* struct / elem / pointee / fnptr registry idx, UINT32_MAX otherwise */
+  uint32_t    inferred_buf_len;    /* N for TYPE_BUF, or compile-time byte size/align for sizeof/alignof; 0 otherwise */
+  uint32_t    inferred_buf_inner_len; /* M for nested [Buf N [Buf M T]]; 0 otherwise */
   union {
     struct { AstNode*  head; AstNode** args; uint32_t arg_count;
              uint8_t   head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
@@ -737,8 +744,6 @@ struct AstNode {
 AstNode* ast_alloc(arena_t* arena) {
   AstNode* node = (AstNode*)arena_alloc(arena, sizeof(AstNode));
   node->inferred_struct_idx = UINT32_MAX;
-  node->inferred_key_struct_idx = UINT32_MAX;
-  node->inferred_proc_shape_idx = UINT32_MAX;  /* step 2b */
   return node;
 }
 

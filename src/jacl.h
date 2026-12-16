@@ -341,6 +341,11 @@ typedef enum {
   /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
   HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
 
+  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210) */
+  HEAD_SIZEOF, HEAD_ALIGNOF,
+  HEAD_AS_SLICE, HEAD_SLICE_LEN, HEAD_SLICE_GET, HEAD_SLICE_SET,
+  HEAD_OUTPUT, HEAD_FRAME_VIEW,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
 
@@ -362,14 +367,9 @@ struct AstNode {
   uint8_t     is_caret;    /* US-013: ^name in syntax-quote — force scope mark 0 */
   uint8_t     is_gensym;   /* US-014: var-ref produced by gensym — accepted as binding name */
   uint8_t     inferred_type; /* JaclType (TYPE_DYN default), populated by typer pass */
-  uint32_t    inferred_struct_idx; /* struct registry index when inferred_type==TYPE_STRUCT or typed-collection (elem idx), UINT32_MAX otherwise */
-  uint32_t    inferred_key_struct_idx; /* key struct idx for TYPE_TYPED_MAP, UINT32_MAX otherwise */
-  uint32_t    inferred_buf_len; /* N for TYPE_BUF; 0 otherwise. See BUFFER_DESIGN.md */
-  uint32_t    inferred_buf_inner_len; /* M for TYPE_BUF nested form [Buf N [Buf M T]]; 0 otherwise (scalar/struct element). See BUFFER_DESIGN.md M4.2 */
-  uint32_t    inferred_proc_shape_idx; /* step 2b: SHARED-registry TYPE_SHAPE_PROC idx
-                                        * for the compiler to read a closure signature
-                                        * directly; UINT32_MAX otherwise. Keep in sync
-                                        * with struct AstNode in src/ast.c. */
+  uint32_t    inferred_struct_idx; /* struct / elem / pointee / fnptr registry idx, UINT32_MAX otherwise */
+  uint32_t    inferred_buf_len;    /* N for TYPE_BUF, or compile-time byte size/align for sizeof/alignof; 0 otherwise */
+  uint32_t    inferred_buf_inner_len; /* M for nested [Buf N [Buf M T]]; 0 otherwise */
   union {
     struct { AstNode*  head; AstNode** args; uint32_t arg_count;
              uint8_t   head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
@@ -544,35 +544,23 @@ typedef enum {
   TYPE_VEC,
   TYPE_MAP,
   TYPE_CLOSURE,
-  TYPE_STRUCT,
-  TYPE_STREAM,
-  TYPE_TYPED_VEC,
-  TYPE_TYPED_MAP,
-  TYPE_FUTURE,
-  TYPE_PTR,       /* typed pointer; pointee idx in inferred_struct_idx */
-  TYPE_BOX,       /* mutable box (cell); element idx in inferred_struct_idx */
-  TYPE_BUF,       /* fixed-size C-ABI array; elem idx in inferred_struct_idx,
-                     N in inferred_buf_len. See BUFFER_DESIGN.md */
-  /* Static-only small int types (no NaN-box rep; widen to i32/u32 at
-   * dyn boundaries). Usable as [Buf N T] elements and struct fields. */
+  TYPE_STRUCT,    /* flat C-ABI LP64 LE struct; registry idx in inferred_struct_idx */
+  TYPE_STREAM,    /* generator / stream; element idx in inferred_struct_idx */
+  TYPE_PTR,       /* raw 64-bit typed pointer [Ptr T]; pointee idx in inferred_struct_idx */
+  TYPE_BUF,       /* fixed-size inline C-ABI array [Buf N T]; elem idx in inferred_struct_idx, N in inferred_buf_len */
   TYPE_I8,
   TYPE_U8,
   TYPE_I16,
   TYPE_U16,
-  /* Mutable, growable, heap-allocated reference array (segment_array-backed).
-   * Sibling to TYPE_VEC/TYPE_TYPED_VEC but mutable + reference-identity.
-   * See ARR_DESIGN.md. elem idx (typed form) in inferred_struct_idx. */
-  TYPE_ARR,
-  TYPE_TYPED_ARR
+  TYPE_ARR,       /* untyped dynamic mutable array */
+  TYPE_TYPED_ARR, /* flat contiguous growable unboxed array [Arr T]; elem idx in inferred_struct_idx */
+  TYPE_SLICE,     /* flat fat pointer [Slice T] { ptr: u64, len: u64 }; elem idx in inferred_struct_idx */
+  TYPE_FNPTR      /* non-capturing direct C/TEMEN function pointer [FnPtr {P...} R]; shape idx in inferred_struct_idx */
 } JaclType;
 
-/* Typed-collection element encoding for struct_idx: real struct registry
- * indices live below 0xFF00; values in [0xFF00, 0x10000) encode a scalar
- * JaclType (used for [Vec i64], [Map i32 i64] etc.). Shared between
- * the compiler and the typer so both can speak the same ABI. */
-#define JACL_SCALAR_VEC_BASE        0xFF00u
+#define JACL_SCALAR_VEC_BASE         0xFF00u
 #define JACL_IS_SCALAR_TYPE_IDX(idx) ((idx) >= JACL_SCALAR_VEC_BASE && (idx) < 0x10000u)
-#define JACL_SCALAR_TYPE_IDX(t)     (JACL_SCALAR_VEC_BASE + (uint32_t)(t))
+#define JACL_SCALAR_TYPE_IDX(t)      (JACL_SCALAR_VEC_BASE + (uint32_t)(t))
 #define JACL_TYPE_IDX_TO_SCALAR(idx) ((JaclType)((idx) - JACL_SCALAR_VEC_BASE))
 
 typedef struct {
@@ -582,66 +570,53 @@ typedef struct {
   uint32_t    struct_type_idx;
   uint32_t    offset;
   uint32_t    size;
+  uint32_t    alignment;
   bool        is_mutable;
-  uint32_t    buf_len;  /* TYPE_BUF field: N elements. 0 otherwise. */
+  uint32_t    buf_len;
 } StructTypeField;
 
 typedef struct {
-  const char* name;
-  uint32_t    name_len;
-  uint32_t    field_count;
-  uint32_t    total_size;
-  uint32_t    alignment;
-  /* See src/shapes.c for layout rationale -- 32 bytes = 256 bits.
-   * Must stay byte-for-byte in sync with shapes.c. */
-  uint8_t     slot_ref_bitmap[32];
-  StructTypeField fields[];   /* flexible array member */
+  const char*     name;
+  uint32_t        name_len;
+  uint32_t        field_count;
+  uint32_t        total_size;
+  uint32_t        alignment;
+  StructTypeField fields[];
 } StructTypeDef;
 
-/* TypeShape: see src/shapes.c (TYPE_REGISTRY_REFACTOR.md). The unity
- * build's source-of-truth lives in shapes.c; this mirror is for
- * external consumers (test binaries, embedders). Must stay byte-for-
- * byte identical to shapes.c or external reads grab wrong offsets. */
 typedef enum {
   TYPE_SHAPE_NONE = 0,
   TYPE_SHAPE_STRUCT,
   TYPE_SHAPE_CTX,
-  TYPE_SHAPE_TYPED_VEC,
-  TYPE_SHAPE_TYPED_MAP,
   TYPE_SHAPE_BUF,
   TYPE_SHAPE_PTR,
-  TYPE_SHAPE_FUTURE,
-  TYPE_SHAPE_BOX,
+  TYPE_SHAPE_SLICE,
   TYPE_SHAPE_TYPED_ARR,
-  TYPE_SHAPE_PROC,            /* [Proc [P…] R]. See shapes.c / TYPED_CLOSURES_DESIGN B3. */
+  TYPE_SHAPE_FNPTR
 } TypeShapeKind;
 
 typedef struct {
   TypeShapeKind kind;
   union {
     StructTypeDef* struct_def;
-    struct { uint32_t elem_idx; } tvec;
-    struct { uint32_t key_idx; uint32_t value_idx; } tmap;
     struct { uint32_t len; uint32_t elem_idx; } buf;
     struct { uint32_t pointee_idx; } ptr;
-    struct { uint32_t resolves_to_idx; } future;
-    struct { uint32_t boxes_idx; } box;
+    struct { uint32_t elem_idx; } slice;
     struct { uint32_t elem_idx; } tarr;
-    struct { uint32_t params_off; uint16_t param_count; uint32_t return_idx; } proc;
+    struct { uint32_t params_off; uint16_t param_count; uint32_t return_idx; } fnptr;
   } u;
 } TypeShape;
 
 struct StructTypeRegistry {
-  StructTypeDef** defs;       /* defs[type_idx] → StructTypeDef* (defs[0] = NULL, reserved) */
-  TypeShape*      shapes;     /* parallel view -- shapes[idx].kind + payload (Phase 1) */
-  uint32_t count;             /* next available type_idx (starts at 1; 0 is reserved) */
-  uint32_t capacity;
-  arena_t* arena;             /* arena for StructTypeDef allocations (not owned) */
-  uint32_t ctx_type_idx;      /* type_idx of the ctx struct (0 = not yet registered) */
-  /* TYPE_SHAPE_PROC param-idx side pool — see shapes.c. Must stay in sync. */
-  uint32_t* proc_param_pool;
-  uint32_t  proc_param_count;
-  uint32_t  proc_param_cap;
+  StructTypeDef** defs;
+  TypeShape*      shapes;
+  uint32_t        count;
+  uint32_t        capacity;
+  arena_t*        arena;
+  uint32_t        ctx_type_idx;
+  uint32_t*       fnptr_param_pool;
+  uint32_t        fnptr_param_count;
+  uint32_t        fnptr_param_cap;
 };
 
 
@@ -863,9 +838,16 @@ extern int jacl_format_ptr_null_bad_arg (char *buf, size_t bufsz);
 extern bool is_type_keyword (const char *word, size_t len);
 extern JaclType type_from_keyword (const char *word, size_t len);
 extern const char *type_name (JaclType t);
+extern bool is_int_type (JaclType t);
+extern bool is_float_type (JaclType t);
 extern bool is_numeric_type (JaclType t);
+extern bool is_scalar_static_type (JaclType t);
+extern bool is_static_type (JaclType t);
 extern bool is_unboxed_type (JaclType t);
 extern uint32_t struct__type_size (JaclType t, StructTypeRegistry *reg, uint32_t struct_idx);
+extern uint32_t struct__type_align (JaclType t, StructTypeRegistry *reg, uint32_t struct_idx);
+extern uint64_t compiler__encoding_byte_size (StructTypeRegistry *reg, uint32_t encoded);
+extern uint32_t compiler__encoding_align (StructTypeRegistry *reg, uint32_t encoded);
 /* persistent_arities is NULL when there is no persistent embedder
  * context. When non-NULL, compiler_compile reads its (entries, count)
  * on entry to seed the per-compile table, and on a successful commit

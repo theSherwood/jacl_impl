@@ -1,0 +1,52 @@
+# expect: 10
+# expect: 20
+# expect: true
+# expect: true
+# expect: true
+# expect: true
+# expect: 3
+# expect: 77
+# expect: true
+# expect: 30
+# expect: ok
+# Type System v2 (#337): explicit [box]/[unbox T $v] border, #95 taint/secret
+# refusal on [unbox], [Slice T] bounds-checked views, and [FnPtr] in flat structs.
+
+struct Point { i32 x, i32 y }
+struct Handler { [FnPtr {i32, i32} i32] cb, i32 bias }
+
+proc add_pair {i32 a, i32 b} i32 { + $a $b }
+
+proc main {} {
+  # Explicit box / unbox round-trip across dynamic map/vec.
+  def p [Point x 10 y 20]
+  def m [map pt [box $p] n [box 42]]
+  def Point p2 [unbox Point [map-get $m pt]]
+  print $p2->x
+  print $p2->y
+
+  # Type mismatch & out-of-range unbox return error values.
+  print [error? [unbox Point [box 123]]]
+  print [error? [unbox u8 [box 300]]]
+
+  # #95 security boundary: tainted or secret dyn values cannot cross [unbox].
+  def tainted_pt [set-taint [box $p]]
+  print [error? [unbox Point $tainted_pt]]
+  def secret_num [set-secret [box 42]]
+  print [error? [unbox i32 $secret_num]]
+
+  # [Slice T]: fat view over flat [Buf N T], mutates backing buffer, bounds-checked.
+  def [Buf 3 i32] buf [[Buf 3 i32] 1 2 3]
+  def [Slice i32] sl [as-slice $buf]
+  print [slice-len $sl]
+  slice-set $sl 1 77
+  print $buf->1
+  print [error? [slice-get $sl 5]]
+
+  # [FnPtr] stored in a flat LP64 struct field and invoked directly.
+  def h [Handler cb $add_pair bias 0]
+  def f $h->cb
+  print [$f 10 20]
+  print "ok"
+}
+main

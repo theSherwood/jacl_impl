@@ -21,8 +21,8 @@ proc bigs {} [Stream Big] {
   yield [Big a 30 b 0 c 0 d 0 e 0]
 }
 proc s-sum {} {
-  def [Future i32] f [spawn { 10 }]
-  def i32 w [await $f]
+  def f [spawn { 10 }]
+  def i32 w [to i32 [await $f]]
   mut i32 acc 0
   for [pts] p {
     set acc [+ $acc [+ $p->x $w]]
@@ -30,9 +30,9 @@ proc s-sum {} {
   $acc
 }
 proc v-sum {} {
-  def [Future i32] f [spawn { 100 }]
-  def i32 w [await $f]
-  def vs [[Vec Pt] [Pt x 1 y 0] [Pt x 2 y 0]]
+  def f [spawn { 100 }]
+  def i32 w [to i32 [await $f]]
+  def vs [[Arr Pt] [Pt x 1 y 0] [Pt x 2 y 0]]
   mut i32 acc 0
   for $vs p {
     set acc [+ $acc $p->x]
@@ -40,8 +40,8 @@ proc v-sum {} {
   [+ $acc $w]
 }
 proc a-sum {} {
-  def [Future i32] f [spawn { 1000 }]
-  def i32 w [await $f]
+  def f [spawn { 1000 }]
+  def i32 w [to i32 [await $f]]
   def as [[Arr Pt] [Pt x 5 y 0] [Pt x 6 y 0]]
   mut i32 acc 0
   for $as p {
@@ -50,8 +50,8 @@ proc a-sum {} {
   [+ $acc $w]
 }
 proc big-sum {} {
-  def [Future i32] f [spawn { 0 }]
-  def i32 w [await $f]
+  def f [spawn { 0 }]
+  def i32 w [to i32 [await $f]]
   mut i32 acc 0
   for [bigs] b {
     set acc [+ $acc [+ $b->a [+ $b->e $w]]]

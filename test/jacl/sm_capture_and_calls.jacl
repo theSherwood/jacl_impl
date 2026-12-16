@@ -12,14 +12,14 @@
 # 3) Both combined: the loop binding (an SM state field) captured by a spawn
 #    body inside a suspending for-loop.
 proc t {} {
-  def [Future i64] f0 [spawn { 5 }]
-  def i64 x [await $f0]
-  def [Future i64] f [spawn { [* $x 2] }]
+  def f0 [spawn { 5 }]
+  def i64 x [to i64 [await $f0]]
+  def f [spawn { [* $x 2] }]
   [await $f]
 }
 proc pause-and {i64 v} i64 {
-  def [Future i64] f [spawn { $v }]
-  [await $f]
+  def f [spawn { $v }]
+  [to i64 [await $f]]
 }
 proc agg {} {
   mut i64 acc 0
@@ -31,8 +31,8 @@ proc agg {} {
 proc cap-loop {} {
   mut i64 acc 0
   for [range 1 4] i {
-    def [Future i64] f [spawn { [* $i 2] }]
-    def i64 r [await $f]
+    def f [spawn { [* $i 2] }]
+    def i64 r [to i64 [await $f]]
     set acc [+ $acc $r]
   }
   $acc

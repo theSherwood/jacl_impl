@@ -307,32 +307,30 @@ static void test_vec_len_returns_i32(void) {
   arena_destroy(&a);
 }
 
-static void test_typed_vec_binding(void) {
-  current_test = "typed_vec_binding";
+static void test_retired_typed_vec_rejected(void) {
+  current_test = "retired_typed_vec_rejected";
   arena_t a = {0};
-  ParseResult r = run_typer("def [Vec i32] xs [vec 1 2 3]", &a);
-  /* The $xs binding registered with TYPE_TYPED_VEC. Verify by
-   * referencing it in a follow-up var-ref. */
+  TyperResult tr = {0};
+  LexResult lex = lexer_lex("def [Vec i32] xs [vec 1 2 3]", &a);
+  ParseResult pr = parser_parse(lex, &a);
+  typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+  if (tr.error_count == 0 || !strstr(tr.first_error, "[Vec T]")) {
+    fprintf(stderr, "  FAIL %s: expected retired [Vec T] diagnostic, got '%s'\n",
+            current_test, tr.first_error);
+    failures++;
+  } else { passes++; }
   arena_destroy(&a);
-  (void)r;
-  /* Re-run with a follow-up that exposes the binding type via var-ref. */
-  arena_t b = {0};
-  r = run_typer("def [Vec i32] xs [vec 1 2 3]\ndef x $xs", &b);
-  AstNode* vx = find_var_ref(r.nodes[1], "xs");
-  ASSERT_NOT_NULL(vx);
-  ASSERT_TYPE(vx, TYPE_TYPED_VEC);
-  arena_destroy(&b);
 }
 
-static void test_vec_push_preserves_typed(void) {
-  current_test = "vec_push_preserves_typed";
+static void test_vec_push_returns_vec(void) {
+  current_test = "vec_push_returns_vec";
   arena_t a = {0};
   ParseResult r = run_typer(
-    "def [Vec i32] xs [vec 1 2 3]\n"
+    "def xs [vec 1 2 3]\n"
     "def ys [vec-push $xs 4]", &a);
   AstNode* vp = find_cmd(r.nodes[1], "vec-push");
   ASSERT_NOT_NULL(vp);
-  ASSERT_TYPE(vp, TYPE_TYPED_VEC);
+  ASSERT_TYPE(vp, TYPE_VEC);
   arena_destroy(&a);
 }
 
@@ -394,28 +392,25 @@ static void test_parallel_returns_vec(void) {
   arena_destroy(&a);
 }
 
-static void test_spawn_returns_future(void) {
-  current_test = "spawn_returns_future";
+static void test_spawn_returns_dyn(void) {
+  current_test = "spawn_returns_dyn";
   arena_t a = {0};
   ParseResult r = run_typer("def f [spawn { 42 }]", &a);
   AstNode* sp = find_cmd(r.nodes[0], "spawn");
   ASSERT_NOT_NULL(sp);
-  ASSERT_TYPE(sp, TYPE_FUTURE);
+  ASSERT_TYPE(sp, TYPE_DYN);
   arena_destroy(&a);
 }
 
-static void test_await_of_future_narrows_to_element(void) {
-  current_test = "await_of_future_narrows_to_element";
+static void test_await_returns_dyn(void) {
+  current_test = "await_returns_dyn";
   arena_t a = {0};
-  /* Body's tail is i32 (default int literal type). Spawn's element
-   * idx is set to JACL_SCALAR_TYPE_IDX(TYPE_I32); await unwraps to i32. */
   ParseResult r = run_typer(
-      "def i32 n 42\n"
-      "def f [spawn { $n }]\n"
+      "def f [spawn { 42 }]\n"
       "def x [await $f]", &a);
-  AstNode* aw = find_cmd(r.nodes[2], "await");
+  AstNode* aw = find_cmd(r.nodes[1], "await");
   ASSERT_NOT_NULL(aw);
-  ASSERT_TYPE(aw, TYPE_I32);
+  ASSERT_TYPE(aw, TYPE_DYN);
   arena_destroy(&a);
 }
 
@@ -441,54 +436,39 @@ static void test_hash_returns_i32(void) {
   arena_destroy(&a);
 }
 
-static void test_first_narrows_typed_vec_elem(void) {
-  current_test = "first_narrows_typed_vec_elem";
+static void test_typed_arr_get_narrows(void) {
+  current_test = "typed_arr_get_narrows";
   arena_t a = {0};
   ParseResult r = run_typer(
-      "def [Vec i64] xs [[Vec i64] 1 2 3]\n"
-      "def n [first $xs]", &a);
-  AstNode* fst = find_cmd(r.nodes[1], "first");
-  ASSERT_NOT_NULL(fst);
-  ASSERT_TYPE(fst, TYPE_I64);
+      "def [Arr i64] xs [[Arr i64] 1 2 3]\n"
+      "def n [arr-get $xs 0]", &a);
+  AstNode* ag = find_cmd(r.nodes[1], "arr-get");
+  ASSERT_NOT_NULL(ag);
+  ASSERT_TYPE(ag, TYPE_I64);
   arena_destroy(&a);
 }
 
-static void test_take_preserves_typed_vec(void) {
-  current_test = "take_preserves_typed_vec";
+static void test_vec_get_returns_dyn(void) {
+  current_test = "vec_get_returns_dyn";
   arena_t a = {0};
   ParseResult r = run_typer(
-      "def [Vec i64] xs [[Vec i64] 1 2 3]\n"
-      "def ys [take $xs 2]", &a);
-  AstNode* tk = find_cmd(r.nodes[1], "take");
-  ASSERT_NOT_NULL(tk);
-  ASSERT_TYPE(tk, TYPE_TYPED_VEC);
-  arena_destroy(&a);
-}
-
-static void test_vec_get_scalar_narrows(void) {
-  current_test = "vec_get_scalar_narrows";
-  arena_t a = {0};
-  /* [vec-get $typed_vec idx] narrows to the element type when the
-   * receiver is a typed vec with a scalar element idx (encoded via
-   * the JACL_SCALAR_TYPE_IDX sentinel). */
-  ParseResult r = run_typer(
-      "def [Vec i64] xs [[Vec i64] 1 2 3]\n"
+      "def xs [vec 1 2 3]\n"
       "def n [vec-get $xs 0]", &a);
   AstNode* vg = find_cmd(r.nodes[1], "vec-get");
   ASSERT_NOT_NULL(vg);
-  ASSERT_TYPE(vg, TYPE_I64);
+  ASSERT_TYPE(vg, TYPE_DYN);
   arena_destroy(&a);
 }
 
-static void test_map_get_scalar_narrows(void) {
-  current_test = "map_get_scalar_narrows";
+static void test_map_get_returns_dyn(void) {
+  current_test = "map_get_returns_dyn";
   arena_t a = {0};
   ParseResult r = run_typer(
-      "def [Map dyn i32] m [[Map dyn i32] \"a\" 1 \"b\" 2]\n"
+      "def m [map \"a\" 1 \"b\" 2]\n"
       "def v [map-get $m \"a\"]", &a);
   AstNode* mg = find_cmd(r.nodes[1], "map-get");
   ASSERT_NOT_NULL(mg);
-  ASSERT_TYPE(mg, TYPE_I32);
+  ASSERT_TYPE(mg, TYPE_DYN);
   arena_destroy(&a);
 }
 
@@ -753,20 +733,18 @@ static void test_unannotated_generator_stream_dyn(void) {
   arena_destroy(&a);
 }
 
-static void test_future_t_annotation(void) {
-  current_test = "future_t_annotation";
+static void test_retired_future_rejected(void) {
+  current_test = "retired_future_rejected";
   arena_t a = {0};
-  /* Explicit [Future i64] annotation in def: spawn body produces i64
-   * (literal narrowed by expected_type push), binding is TYPE_FUTURE
-   * with i64 element idx, await unwraps to i64. Typer-only test —
-   * the compiler doesn't yet accept [Future T] as a def annotation
-   * (same gap exists for [Vec T] / [Map K V] in def position). */
-  ParseResult r = run_typer(
-      "def [Future i64] f [spawn { 42 }]\n"
-      "def x [await $f]", &a);
-  AstNode* aw = find_cmd(r.nodes[1], "await");
-  ASSERT_NOT_NULL(aw);
-  ASSERT_TYPE(aw, TYPE_I64);
+  TyperResult tr = {0};
+  LexResult lex = lexer_lex("def [Future i64] f [spawn { 42 }]", &a);
+  ParseResult pr = parser_parse(lex, &a);
+  typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+  if (tr.error_count == 0 || !strstr(tr.first_error, "[Future T]")) {
+    fprintf(stderr, "  FAIL %s: expected retired [Future T] diagnostic, got '%s'\n",
+            current_test, tr.first_error);
+    failures++;
+  } else { passes++; }
   arena_destroy(&a);
 }
 
@@ -904,18 +882,16 @@ static void test_proc_ptr_return(void) {
   arena_destroy(&a);
 }
 
-static void test_proc_future_return_compound(void) {
-  current_test = "proc_future_return_compound";
+static void test_proc_slice_return_compound(void) {
+  current_test = "proc_slice_return_compound";
   arena_t a = {0};
-  /* proc with [Future i64] return type — call returns TYPE_FUTURE
-   * with i64 element idx; await unwraps to i64. */
   ParseResult r = run_typer(
-      "proc mk {} [Future i64] { spawn { 42 } }\n"
-      "def f [mk]\n"
-      "def x [await $f]", &a);
-  AstNode* aw = find_cmd(r.nodes[2], "await");
-  ASSERT_NOT_NULL(aw);
-  ASSERT_TYPE(aw, TYPE_I64);
+      "extern mk_slice {} [Slice i64]\n"
+      "def s [mk_slice]\n"
+      "def x [slice-get $s 0]", &a);
+  AstNode* sg = find_cmd(r.nodes[2], "slice-get");
+  ASSERT_NOT_NULL(sg);
+  ASSERT_TYPE(sg, TYPE_I64);
   arena_destroy(&a);
 }
 
@@ -1089,86 +1065,65 @@ static void test_addr_of_scalar_field_returns_ptr(void) {
   arena_destroy(&a);
 }
 
-/* --- Stage 1 long-tail: box element narrowing --- */
+/* --- Type System v2: explicit box / unbox border --- */
 
-static void test_box_of_int_typed(void) {
-  current_test = "box_of_int_typed";
+static void test_box_returns_dyn(void) {
+  current_test = "box_returns_dyn";
   arena_t a = {0};
   ParseResult r = run_typer("def i32 n 42\ndef b [box $n]", &a);
   AstNode* box = find_cmd(r.nodes[1], "box");
   ASSERT_NOT_NULL(box);
-  ASSERT_TYPE(box, TYPE_BOX);
-  if (box) {
-    uint32_t want = JACL_SCALAR_TYPE_IDX(TYPE_I32);
-    if (box->inferred_struct_idx != want) {
-      fprintf(stderr, "  FAIL %s: box element idx expected %u got %u\n",
-              current_test, want, box->inferred_struct_idx);
-      failures++;
-    } else { passes++; }
-  }
+  ASSERT_TYPE(box, TYPE_DYN);
   arena_destroy(&a);
 }
 
-static void test_deref_box_narrows_to_int(void) {
-  current_test = "deref_box_narrows_to_int";
+static void test_unbox_narrows_to_static_type(void) {
+  current_test = "unbox_narrows_to_static_type";
   arena_t a = {0};
   ParseResult r = run_typer(
       "def i32 n 42\n"
       "def b [box $n]\n"
-      "def x [deref $b]", &a);
-  AstNode* d = find_cmd(r.nodes[2], "deref");
-  ASSERT_NOT_NULL(d);
-  ASSERT_TYPE(d, TYPE_I32);
+      "def x [unbox i32 $b]", &a);
+  AstNode* u = find_cmd(r.nodes[2], "unbox");
+  ASSERT_NOT_NULL(u);
+  ASSERT_TYPE(u, TYPE_I32);
   arena_destroy(&a);
 }
 
-static void test_deref_box_string(void) {
-  current_test = "deref_box_string";
+static void test_unbox_struct_narrows(void) {
+  current_test = "unbox_struct_narrows";
   arena_t a = {0};
-  ParseResult r = run_typer(
-      "def b [box \"hi\"]\n"
-      "def s [deref $b]", &a);
-  AstNode* d = find_cmd(r.nodes[1], "deref");
-  ASSERT_NOT_NULL(d);
-  ASSERT_TYPE(d, TYPE_STR);
-  arena_destroy(&a);
-}
-
-static void test_swap_box_narrows_to_element(void) {
-  current_test = "swap_box_narrows_to_element";
-  arena_t a = {0};
-  ParseResult r = run_typer(
-      "def i32 z 0\n"
-      "def b [box $z]\n"
-      "proc inc {x} { + $x 1 }\n"
-      "def n [swap $b $inc]", &a);
-  AstNode* s = find_cmd(r.nodes[3], "swap");
-  ASSERT_NOT_NULL(s);
-  ASSERT_TYPE(s, TYPE_I32);
-  arena_destroy(&a);
-}
-
-static void test_deref_box_struct_narrows(void) {
-  current_test = "deref_box_struct_narrows";
-  arena_t a = {0};
-  /* deref of a struct-element box narrows to TYPE_STRUCT with the
-   * pointee's struct registry idx — paired with OP_DEREF_INLINE on
-   * the codegen side so inline struct bytes flow without a heap
-   * round-trip. */
   ParseResult r = run_typer(
       "struct Point {i32 x i32 y}\n"
       "def b [box [Point x 1 y 2]]\n"
-      "def p [deref $b]", &a);
-  AstNode* d = find_cmd(r.nodes[2], "deref");
-  ASSERT_NOT_NULL(d);
-  ASSERT_TYPE(d, TYPE_STRUCT);
-  if (d) {
-    if (JACL_IS_SCALAR_TYPE_IDX(d->inferred_struct_idx)) {
-      fprintf(stderr, "  FAIL %s: pointee should be struct idx, got scalar sentinel %u\n",
-              current_test, d->inferred_struct_idx);
+      "def p [unbox Point $b]", &a);
+  AstNode* u = find_cmd(r.nodes[2], "unbox");
+  ASSERT_NOT_NULL(u);
+  ASSERT_TYPE(u, TYPE_STRUCT);
+  if (u) {
+    if (JACL_IS_SCALAR_TYPE_IDX(u->inferred_struct_idx)) {
+      fprintf(stderr, "  FAIL %s: unboxed struct idx should not be scalar sentinel %u\n",
+              current_test, u->inferred_struct_idx);
       failures++;
     } else { passes++; }
   }
+  arena_destroy(&a);
+}
+
+static void test_deref_and_swap_on_atom_return_dyn(void) {
+  current_test = "deref_and_swap_on_atom_return_dyn";
+  arena_t a = {0};
+  ParseResult r = run_typer(
+      "def a [atom 0]\n"
+      "proc inc {x} { + $x 1 }\n"
+      "def v [deref $a]\n"
+      "def n [swap $a $inc]", &a);
+  AstNode* d = find_cmd(r.nodes[2], "deref");
+  AstNode* s = find_cmd(r.nodes[3], "swap");
+  ASSERT_NOT_NULL(d);
+  ASSERT_NOT_NULL(s);
+  ASSERT_TYPE(d, TYPE_DYN);
+  ASSERT_TYPE(s, TYPE_DYN);
   arena_destroy(&a);
 }
 
@@ -1246,40 +1201,37 @@ static void test_buf_def_annotation(void) {
 static void test_for_map_key_value(void) {
   current_test = "for_map_key_value";
   arena_t a = {0};
-  /* `for $map k v` over [Map str i64]: enumerator k narrows to the KEY (str),
-   * value v to the VALUE (i64). */
+  /* `for $map k v` over dyn map: k and v are dyn. */
   ParseResult r = run_typer(
-    "def [Map str i64] m [[Map str i64] \"a\" 1]\n"
+    "def m [map \"a\" 1]\n"
     "for $m k v { print $k; print $v }", &a);
   AstNode* vk = find_var_ref(r.nodes[1], "k");
   AstNode* vv = find_var_ref(r.nodes[1], "v");
   ASSERT_NOT_NULL(vk);
   ASSERT_NOT_NULL(vv);
-  ASSERT_TYPE(vk, TYPE_STR);
-  ASSERT_TYPE(vv, TYPE_I64);
+  ASSERT_TYPE(vk, TYPE_DYN);
+  ASSERT_TYPE(vv, TYPE_DYN);
   arena_destroy(&a);
 }
 
 static void test_for_map_value_single(void) {
   current_test = "for_map_value_single";
   arena_t a = {0};
-  /* A SINGLE name over a map binds the VALUE (not the key). */
   ParseResult r = run_typer(
-    "def [Map str i64] m [[Map str i64] \"a\" 1]\n"
+    "def m [map \"a\" 1]\n"
     "for $m v { print $v }", &a);
   AstNode* vv = find_var_ref(r.nodes[1], "v");
   ASSERT_NOT_NULL(vv);
-  ASSERT_TYPE(vv, TYPE_I64);
+  ASSERT_TYPE(vv, TYPE_DYN);
   arena_destroy(&a);
 }
 
-static void test_for_vec_enumerate(void) {
-  current_test = "for_vec_enumerate";
+static void test_for_typed_arr_enumerate(void) {
+  current_test = "for_typed_arr_enumerate";
   arena_t a = {0};
-  /* `for $vec i x` over [Vec i64]: enumerator i is the i32 index, x the
-   * i64 element. */
+  /* `for $arr i x` over [Arr i64]: enumerator i is i32 index, x is i64 element. */
   ParseResult r = run_typer(
-    "def [Vec i64] xs [[Vec i64] 1 2 3]\n"
+    "def [Arr i64] xs [[Arr i64] 1 2 3]\n"
     "for $xs i x { print $i; print $x }", &a);
   AstNode* vi = find_var_ref(r.nodes[1], "i");
   AstNode* vx = find_var_ref(r.nodes[1], "x");
@@ -1374,6 +1326,65 @@ static void test_int_const_overflow_commitment_sites(void) {
   assert_typer_ok("const_ok_param_i64", "proc take {i64 x} i64 { $x }\ntake [* 3000000000 2]");
 }
 
+static void test_type_system_v2_border_and_layout(void) {
+  /* Retired erased types produce explicit migration diagnostics. */
+  assert_typer_err("v2_retire_vec", "def [Vec i32] xs [vec]", "[Vec T]");
+  assert_typer_err("v2_retire_map", "def [Map str i32] m [map]", "[Map ...]");
+  assert_typer_err("v2_retire_box", "def [Box i32] b [box 1]", "[Box T]");
+  assert_typer_err("v2_retire_future", "def [Future i32] f [spawn { 1 }]", "[Future T]");
+  assert_typer_err("v2_retire_proc", "proc g {[Proc {i32} i32] f} { $f }", "[Proc");
+
+  /* Dynamic / GC fields are forbidden inside flat C-ABI structs. */
+  assert_typer_err("v2_struct_forbids_str", "struct Bad {str name}", "cannot have dynamic/GC type");
+  assert_typer_err("v2_struct_forbids_dyn", "struct Bad {dyn v}", "cannot have dynamic/GC type");
+  assert_typer_err("v2_struct_forbids_vec", "struct Bad {vec xs}", "cannot have dynamic/GC type");
+  assert_typer_err("v2_struct_forbids_buf_dyn", "struct Bad {[Buf 4 dyn] xs}", "invalid static type");
+
+  /* Recursive by-value structs are rejected; pointer indirection is allowed. */
+  assert_typer_err("v2_struct_direct_cycle", "struct Node {Node next}", "recursive");
+  assert_typer_err("v2_struct_mutual_cycle", "struct A {B b}\nstruct B {A a}", "recursive");
+  assert_typer_ok("v2_struct_ptr_cycle_ok", "struct Node {i64 val [Ptr Node] next}");
+
+  /* Exact LP64 LE struct layout & compound fields. */
+  assert_typer_ok("v2_struct_compound_fields",
+                  "struct Inner {u8 tag u64 val}\n"
+                  "struct Outer {Inner hdr [Buf 4 u16] data [Slice u8] view [FnPtr {i32} i32] cb}\n"
+                  "def u64 sz [sizeof Outer]\n"
+                  "def u64 al [alignof Outer]\n");
+
+  /* Strict dyn <-> static border: no implicit boxing or unboxing. */
+  assert_typer_err("v2_no_implicit_unbox_def",
+                   "proc f {d} { def i32 x $d\n$x }", "cannot assign dyn to i32");
+  assert_typer_ok("v2_explicit_unbox_def",
+                  "proc f {d} i32 { def i32 x [unbox i32 $d]\n$x }");
+  assert_typer_err("v2_no_implicit_box_struct_vec",
+                   "struct Pt {i32 x i32 y}\ndef p [Pt x 1 y 2]\ndef xs [vec $p]",
+                   "use [box ...]");
+  assert_typer_err("v2_no_implicit_box_i64_vec",
+                   "def i64 n 7\ndef xs [vec $n]",
+                   "use [box ...]");
+  assert_typer_ok("v2_explicit_box_struct_vec",
+                  "struct Pt {i32 x i32 y}\ndef p [Pt x 1 y 2]\ndef xs [vec [box $p]]");
+  assert_typer_ok("v2_explicit_box_i64_vec",
+                  "def i64 n 7\ndef xs [vec [box $n]]");
+
+  /* Slice & FnPtr & Unir output/frame-view typing. */
+  assert_typer_ok("v2_slice_ops",
+                  "def [Buf 4 i32] b\n"
+                  "def [Slice i32] s [as-slice $b]\n"
+                  "def u64 n [slice-len $s]\n"
+                  "def i32 e [slice-get $s 0]\n"
+                  "slice-set $s 0 99\n");
+  assert_typer_ok("v2_unir_output_and_frame_view",
+                  "struct Row {u32 id i64 ts}\n"
+                  "output Row\n"
+                  "proc parse {bytes} u32 {\n"
+                  "  def Row r [frame-view Row $bytes]\n"
+                  "  $r->id\n"
+                  "}\n");
+  assert_typer_err("v2_output_rejects_dyn", "output str", "flat struct");
+}
+
 int main(void) {
   printf("=== test_typer ===\n");
 
@@ -1392,29 +1403,28 @@ int main(void) {
   test_range_returns_stream();
   test_vec_literal_returns_vec();
   test_vec_len_returns_i32();
-  test_typed_vec_binding();
-  test_vec_push_preserves_typed();
+  test_retired_typed_vec_rejected();
+  test_vec_push_returns_vec();
   test_map_has_returns_bool();
   test_def_sugar_returns_nil();
   test_mut_sugar_returns_nil();
   test_proc_def_returns_closure();
   test_print_returns_nil();
   test_parallel_returns_vec();
-  test_spawn_returns_future();
-  test_await_of_future_narrows_to_element();
+  test_spawn_returns_dyn();
+  test_await_returns_dyn();
   test_await_of_dyn_stays_dyn();
   test_hash_returns_i32();
-  test_first_narrows_typed_vec_elem();
-  test_take_preserves_typed_vec();
-  test_vec_get_scalar_narrows();
-  test_map_get_scalar_narrows();
+  test_typed_arr_get_narrows();
+  test_vec_get_returns_dyn();
+  test_map_get_returns_dyn();
   test_try_unifies_body_and_handler();
   test_try_handler_can_use_err_binding();
   test_try_heterogeneous_stays_dyn();
   test_with_ctx_inherits_body_type();
   test_race_homogeneous_narrows();
   test_race_heterogeneous_stays_dyn();
-  test_future_t_annotation();
+  test_retired_future_rejected();
   test_proc_stream_return_compound();
   test_range_stream_elem_i64();
   test_lines_stream_elem_str();
@@ -1427,7 +1437,7 @@ int main(void) {
   test_ptr_addr_returns_u64();
   test_ptr_t_def_annotation();
   test_proc_ptr_return();
-  test_proc_future_return_compound();
+  test_proc_slice_return_compound();
   test_extern_ptr_return_call();
   test_extern_with_params();
   test_extern_buf_to_ptr_decay();
@@ -1438,18 +1448,17 @@ int main(void) {
   test_ptr_nested_struct_field_chain();
   test_ptr_struct_field_returns_struct();
   test_addr_of_scalar_field_returns_ptr();
-  test_box_of_int_typed();
-  test_deref_box_narrows_to_int();
-  test_deref_box_string();
-  test_swap_box_narrows_to_element();
-  test_deref_box_struct_narrows();
+  test_box_returns_dyn();
+  test_unbox_narrows_to_static_type();
+  test_unbox_struct_narrows();
+  test_deref_and_swap_on_atom_return_dyn();
   test_nested_proc_call_narrows();
 
   test_buf_def_annotation();
 
   test_for_map_key_value();
   test_for_map_value_single();
-  test_for_vec_enumerate();
+  test_for_typed_arr_enumerate();
   test_transform_elem_is_mapper_return();
   test_transform_elem_follows_type_change();
   test_transform_elem_explicit_params_lambda();
@@ -1457,6 +1466,7 @@ int main(void) {
   test_filter_preserves_transformed_elem();
   test_transform_mixed_width_mapper_stays_dyn();
   test_int_const_overflow_commitment_sites();
+  test_type_system_v2_border_and_layout();
 
   printf("\n%d/%d passed", passes, passes + failures);
   if (failures > 0) {

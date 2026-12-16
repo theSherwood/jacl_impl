@@ -279,6 +279,49 @@ static IrModule *build_gc(void) {
   return m;
 }
 
+/* Float arithmetic, bit-casts, and bulk memory (mem.fill + mem.copy) for #94 / #340.
+ * Takes (addr: i64, x_bits: i64) where x_bits is f64 bits:
+ *   f = cast.i64_to_f64(x_bits)
+ *   y = -(f * 2.5 + 1.5)
+ *   store y_bits at addr, mem.copy 8 bytes to addr+16, mem.fill 8 bytes at addr+32 with 0xAA
+ *   if y < 0.0 -> load i64 from addr+16 else 0 */
+static IrModule *build_float_mem(void) {
+  IrModule *m = irb_module_new();
+  irb_set_memory(m, 16); /* 64 KiB */
+  IrType p[] = {IRB_I64, IRB_I64};
+  IrType r[] = {IRB_I64};
+  IrFunc *f = irb_func_new(m, p, 2, r, 1);
+  IrBlock b0 = irb_block(f, p, 2);
+  IrVal addr = 0, xbits = 1;
+  union { double d; uint64_t u; } u25 = {2.5}, u15 = {1.5}, u0 = {0.0};
+  IrVal fx = irb_cast(f, b0, IRB_REINTERP_I64_F64, xbits);
+  IrVal c25 = irb_const_f64(f, b0, u25.u);
+  IrVal c15 = irb_const_f64(f, b0, u15.u);
+  IrVal prod = irb_floatbin(f, b0, IRB_F64, IRB_FMUL, fx, c25);
+  IrVal sum = irb_floatbin(f, b0, IRB_F64, IRB_FADD, prod, c15);
+  IrVal neg = irb_floatun(f, b0, IRB_F64, IRB_FNEG, sum);
+  IrVal ybits = irb_cast(f, b0, IRB_REINTERP_F64_I64, neg);
+  irb_store(f, b0, IRB_STORE_I64, addr, ybits, 0, 8);
+  IrVal dst = irb_intbin(f, b0, IRB_I64, IRB_ADD, addr, irb_const_i64(f, b0, 16));
+  irb_mem_copy(f, b0, dst, addr, irb_const_i64(f, b0, 8));
+  IrVal fdst = irb_intbin(f, b0, IRB_I64, IRB_ADD, addr, irb_const_i64(f, b0, 32));
+  irb_mem_fill(f, b0, fdst, irb_const_i32(f, b0, 0xAA), irb_const_i64(f, b0, 8));
+  IrVal zero = irb_const_f64(f, b0, u0.u);
+  IrVal is_neg = irb_floatcmp(f, b0, IRB_F64, IRB_FLT, neg, zero);
+  IrVal loaded = irb_load(f, b0, IRB_LOAD_I64, dst, 0, 8);
+  IrVal z64 = irb_const_i64(f, b0, 0);
+  IrBlock bt = irb_block(f, r, 1);
+  IrBlock bf = irb_block(f, r, 1);
+  IrVal ta[] = {loaded};
+  IrVal fa[] = {z64};
+  irb_br_if(f, b0, is_neg, bt, ta, 1, bf, fa, 1);
+  IrVal rt[] = {0};
+  irb_return(f, bt, rt, 1);
+  IrVal rf[] = {0};
+  irb_return(f, bf, rf, 1);
+  return m;
+}
+
 int main(int argc, char **argv) {
   /* `emit_demo <module>` prints temen-text; `emit_demo <module> --encoded` writes the raw
    * temen-encode binary to stdout (for the cross-language round-trip test). */
@@ -295,6 +338,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(name, "call_jacl_add")) m = build_call_jacl_add();
   else if (!strcmp(name, "closure")) m = build_closure();
   else if (!strcmp(name, "gc")) m = build_gc();
+  else if (!strcmp(name, "float_mem")) m = build_float_mem();
   else { fprintf(stderr, "unknown module: %s\n", name); return 2; }
 
   if (encoded) {

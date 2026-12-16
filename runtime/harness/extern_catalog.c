@@ -61,3 +61,26 @@ uint32_t t_not32(uint32_t x) { return ~x; }
 /* `-x` at i32: an argument's arithmetic overflows into an error, not a wrapped word, before the
  * call is made (#290). */
 int32_t t_neg(int32_t x) { return -x; }
+
+/* Type System v2 (#340): verify a JACL flat struct pointer matches C11 LP64 LE layout,
+ * exact field values (u8/u64/i32/f64/u8[4]), sizeof, and zeroed padding bytes. */
+typedef struct {
+  uint8_t  tag;
+  uint64_t big;
+  int32_t  count;
+  double   val;
+  uint8_t  magic[4];
+} FlatMixed;
+
+int64_t t_verify_flat_mixed(const FlatMixed *m, int64_t jacl_sz) {
+  if ((int64_t)sizeof(FlatMixed) != jacl_sz) return -1;
+  const uint8_t *raw = (const uint8_t *)m;
+  for (int i = 1; i < 8; i++) if (raw[i] != 0) return -2;
+  if (m->tag != 7) return -3;
+  if (m->big != 10000000007ULL) return -4;
+  if (m->count != -42) return -5;
+  if (m->val != 3.5) return -6;
+  if (m->magic[0] != 0x7f || m->magic[1] != 0x45 || m->magic[2] != 0x4c || m->magic[3] != 0x46)
+    return -7;
+  return (int64_t)m->big + (int64_t)m->count + (int64_t)m->tag;
+}
