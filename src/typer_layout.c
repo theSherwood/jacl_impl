@@ -101,6 +101,7 @@ typedef struct {
   uint32_t           proc_depth;
   bool               in_generator;
   bool               in_suspending_proc;
+  uint32_t           pipe_implicit_arg;
   uint32_t           yield_elem_idx;
   JaclType           cur_proc_ret_type;
   uint32_t           cur_proc_ret_idx;

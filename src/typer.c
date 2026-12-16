@@ -1483,6 +1483,8 @@ static void typer__infer_compound_ctor(TyperCtx* tc, AstNode* node, AstNode* hea
 /* --- Command inference dispatcher --- */
 
 static void typer__infer_command(TyperCtx* tc, AstNode* node) {
+  uint32_t piped = tc->pipe_implicit_arg;
+  tc->pipe_implicit_arg = 0;
   AstNode* head = node->data.command.head;
   uint32_t argc = node->data.command.arg_count;
   AstNode** args = node->data.command.args;
@@ -1582,9 +1584,13 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
     return;
   }
 
-  /* Pipe `|`: propagate lhs stream/value type into rhs. */
+  /* Pipe `|`: propagate lhs stream/value into rhs (each rhs stage receives 1 implicit piped arg). */
   if (hid == HEAD_PIPE) {
-    for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+    for (uint32_t i = 0; i < argc; i++) {
+      tc->pipe_implicit_arg = (i > 0) ? 1u : 0u;
+      typer__infer_node(tc, args[i]);
+      tc->pipe_implicit_arg = 0u;
+    }
     if (argc >= 2) {
       node->inferred_type       = args[argc - 1]->inferred_type;
       node->inferred_struct_idx = args[argc - 1]->inferred_struct_idx;
@@ -2506,19 +2512,21 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
   const TyperProc* proc = typer__find_proc(tc, hname, hlen);
   if (proc) {
     bool has_spread = typer__has_spread_arg(node);
-    if (!has_spread && !proc->is_variadic && argc != proc->param_count) {
+    uint32_t eff_argc = argc + piped;
+    if (!has_spread && !proc->is_variadic && eff_argc != proc->param_count) {
       typer__errorf(tc, node->start, "proc '%.*s' expects %u arguments but got %u",
-                    (int)proc->name_len, proc->name, (unsigned)proc->param_count, argc);
-    } else if (!has_spread && proc->is_variadic && argc < proc->fixed_param_count) {
+                    (int)proc->name_len, proc->name, (unsigned)proc->param_count, eff_argc);
+    } else if (!has_spread && proc->is_variadic && eff_argc < proc->fixed_param_count) {
       typer__errorf(tc, node->start, "proc '%.*s' expects at least %u arguments but got %u",
-                    (int)proc->name_len, proc->name, (unsigned)proc->fixed_param_count, argc);
+                    (int)proc->name_len, proc->name, (unsigned)proc->fixed_param_count, eff_argc);
     }
     for (uint32_t i = 0; i < argc; i++) {
+      uint32_t pi = i + piped;
       TypeSpec psp = { TYPE_DYN, UINT32_MAX, 0, 0 };
-      if (i < proc->param_count && !(proc->is_variadic && i >= proc->fixed_param_count)) {
-        psp.type    = (JaclType)proc->param_types[i];
-        psp.idx     = proc->param_struct_idxs[i];
-        psp.buf_len = proc->param_buf_lens[i];
+      if (pi < proc->param_count && !(proc->is_variadic && pi >= proc->fixed_param_count)) {
+        psp.type    = (JaclType)proc->param_types[pi];
+        psp.idx     = proc->param_struct_idxs[pi];
+        psp.buf_len = proc->param_buf_lens[pi];
       }
       JaclType saved = tc->expected_type;
       if (psp.type != TYPE_DYN) tc->expected_type = psp.type;
