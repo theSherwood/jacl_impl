@@ -12,9 +12,9 @@
 #define JACL_UNIR_SLOT 1024u
 
 /* Where this vat maps edge regions: page-aligned window space that holds nothing else, which
- * the unir binding requires. Placed in reserved VA space above the dynamic GC heap
- * (`JACL_DYN_UNIR_MAP_OFF` in heap_gc.c) so it costs zero static BSS and zero anonymous pages:
- * `SharedRegion` mappings alias pages directly into this range on demand (jacl_impl#161). */
+ * the unir binding requires. Reserved via `AddressSpace::map_any(PROT_NONE)` (`jacl_impl#347`)
+ * so it costs zero static BSS and zero anonymous pages while preventing any other allocator
+ * from colliding with the range: `SharedRegion` mappings alias pages into this band on demand. */
 #define JACL_UNIR_MAP_BYTES (16u << 20)
 
 static void unir_lock(int32_t *l) {
@@ -56,12 +56,13 @@ static int unir_class(uint64_t size) {
 
 static int unir_pool_ensure(uint32_t need) {
   if (!jacl_unir_pool_base) {
-    void *p = jacl_dyn_map_slot(JACL_DYN_UNIR_POOL_OFF, JACL_UNIR_POOL_SLAB);
-    if (p) {
+    void *p = jacl_dyn_enabled ? jacl_dyn_reserve(JACL_UNIR_POOL_MAX_BYTES, 65536) : 0;
+    if (p && jacl_dyn_commit(p, JACL_UNIR_POOL_SLAB)) {
       jacl_unir_pool_base = (uint8_t *)p;
       jacl_unir_pool_cap = JACL_UNIR_POOL_SLAB;
       jacl_unir_pool_dyn = 1;
     } else {
+      if (p) jacl_dyn_free(p, JACL_UNIR_POOL_MAX_BYTES);
       jacl_unir_pool_base = jacl_unir_pool_static;
       jacl_unir_pool_cap = JACL_UNIR_POOL_BYTES;
       jacl_unir_pool_dyn = 0;
@@ -69,7 +70,7 @@ static int unir_pool_ensure(uint32_t need) {
   }
   while (jacl_unir_pool_used + need > jacl_unir_pool_cap) {
     if (!jacl_unir_pool_dyn || jacl_unir_pool_cap >= JACL_UNIR_POOL_MAX_BYTES) return 0;
-    if (!jacl_dyn_map_slot(JACL_DYN_UNIR_POOL_OFF + jacl_unir_pool_cap, JACL_UNIR_POOL_SLAB)) return 0;
+    if (!jacl_dyn_commit(jacl_unir_pool_base + jacl_unir_pool_cap, JACL_UNIR_POOL_SLAB)) return 0;
     jacl_unir_pool_cap += JACL_UNIR_POOL_SLAB;
   }
   return 1;
@@ -215,7 +216,8 @@ static const char *vat_note_open(unir_vat *vat, const char *name, uint32_t len) 
  * Under the vat's lock. */
 static unir_vat *unir_vat_get(void) {
   if (!jacl_unir_vat) {
-    uint64_t base = jacl_dyn_va_for(JACL_DYN_UNIR_MAP_OFF);
+    void *p = jacl_dyn_reserve(JACL_UNIR_MAP_BYTES, 65536);
+    uint64_t base = (uint64_t)(uintptr_t)p;
     if (!base || (base & 0xFFFF)) return 0;
     uint64_t end = base + JACL_UNIR_MAP_BYTES;
     jacl_unir_vat = unir_vat_child(base, end);

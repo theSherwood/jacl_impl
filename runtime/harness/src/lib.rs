@@ -480,8 +480,10 @@ pub fn default_imports() -> temen_run::Imports {
         .provide("stdin", temen_run::HostCap::stdin())
         .provide("vm_map", temen_run::HostCap::memory(0))
         .provide("vm_unmap", temen_run::HostCap::memory(1))
+        .provide("vm_protect", temen_run::HostCap::memory(2))
         .provide("vm_page_size", temen_run::HostCap::memory(3))
         .provide("vm_region_create", temen_run::HostCap::memory(4))
+        .provide("vm_map_any", temen_run::HostCap::memory(5))
 }
 
 /// Prune unreachable functions (stubbing dead bodies while preserving `FuncIdx`s and moving

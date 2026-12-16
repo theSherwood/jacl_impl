@@ -254,13 +254,12 @@ extern long jacl_batch_arg[JACL_BATCH_MAX];
 extern long jacl_batch_result[JACL_BATCH_MAX];
 extern long jacl_batch_n;
 
-/* ---- fiber data-stack pool (jacl_impl#161: lazy __vm_map slots + small static fallback) ---- */
+/* ---- fiber data-stack pool (jacl_impl#347: lazy __vm_map_any slots + small static fallback) ---- */
 #define JACL_TASK_STACKS        64
 #define JACL_TASK_STATIC_STACKS 4
 #define JACL_TASK_STACK_BYTES   (1u << 16)
 static char  jacl_task_stack_static[JACL_TASK_STATIC_STACKS][JACL_TASK_STACK_BYTES] __attribute__((aligned(16)));
-static char *jacl_task_stack_base;
-static uint8_t jacl_task_stack_mapped[JACL_TASK_STACKS];
+static void *jacl_task_stack_ptr[JACL_TASK_STACKS];
 static int   jacl_task_stack_free[JACL_TASK_STACKS];
 static int   jacl_task_stack_nfree = -1;   /* -1 = uninitialized */
 
@@ -300,32 +299,40 @@ static void sunlock(void) { __vm_atomic_store32(&jacl_sched_lock, 0); __vm_notif
 static JaclRootFrame *jacl_task_roots[JACL_TASK_STACKS];
 static JaclRootFrame *jacl_batch_roots[JACL_SCHED_MAX_WORKERS];
 
+static long find_task_stack_idx(void *stk) {
+  if (!stk) return -1;
+  for (int i = 0; i < JACL_TASK_STACKS; i++) {
+    if (jacl_task_stack_ptr[i] == stk) return i;
+  }
+  return -1;
+}
+
 /* stack pool (called under slock) */
 static void *grab_task_stack(void) {
   if (jacl_task_stack_nfree < 0) {
     int cap = jacl_dyn_enabled ? JACL_TASK_STACKS : JACL_TASK_STATIC_STACKS;
-    jacl_task_stack_base = jacl_dyn_enabled
-      ? (char *)(uintptr_t)jacl_dyn_va_for(JACL_DYN_TASK_OFF)
-      : (char *)jacl_task_stack_static;
-    /* Push in reverse so low indices (0, 1, ...) are popped first, keeping wasm32 memory compact. */
+    /* Push in reverse so low indices (0, 1, ...) are popped first. */
     for (int i = 0; i < cap; i++) jacl_task_stack_free[i] = cap - 1 - i;
     jacl_task_stack_nfree = cap;
   }
   if (jacl_task_stack_nfree == 0) return 0;
   int idx = jacl_task_stack_free[--jacl_task_stack_nfree];
-  if (jacl_dyn_enabled && !jacl_task_stack_mapped[idx]) {
-    if (!jacl_dyn_map_slot(JACL_DYN_TASK_OFF + (uint64_t)idx * JACL_TASK_STACK_BYTES, JACL_TASK_STACK_BYTES)) {
-      jacl_task_stack_free[jacl_task_stack_nfree++] = idx;
-      return 0;
+  if (!jacl_task_stack_ptr[idx]) {
+    void *p = jacl_dyn_alloc(JACL_TASK_STACK_BYTES, 4096);
+    if (!p) {
+      if (idx >= JACL_TASK_STATIC_STACKS) {
+        jacl_task_stack_free[jacl_task_stack_nfree++] = idx;
+        return 0;
+      }
+      p = jacl_task_stack_static[idx];
     }
-    jacl_task_stack_mapped[idx] = 1;
+    jacl_task_stack_ptr[idx] = p;
   }
   jacl_task_roots[idx] = 0;
-  return jacl_task_stack_base + (uint64_t)idx * JACL_TASK_STACK_BYTES;
+  return jacl_task_stack_ptr[idx];
 }
 static void release_task_stack(void *stk) {
-  if (!stk || !jacl_task_stack_base) return;
-  long idx = ((char *)stk - jacl_task_stack_base) / JACL_TASK_STACK_BYTES;
+  long idx = find_task_stack_idx(stk);
   if (idx >= 0 && idx < JACL_TASK_STACKS) {
     jacl_task_roots[idx] = 0;
     jacl_task_stack_free[jacl_task_stack_nfree++] = (int)idx;
@@ -400,9 +407,9 @@ static int32_t  jacl_pool_shutdown;
 static int32_t  jacl_pool_started;
 static int32_t  jacl_owner_rr;       /* round-robin owner assignment */
 static int      jacl_pool_handles[JACL_SCHED_MAX_WORKERS];
-/* Lazy per-worker vCPU / batch data stacks (jacl_impl#161): slots 0..15 serve pool & batch vCPUs,
- * slots 16..31 serve batch worker fibers. Each 64 KiB slot is mapped on first use via __vm_map
- * into JACL_DYN_VCPU_OFF; falls back to a tiny 2-slot static array when vm_map is unavailable. */
+/* Lazy per-worker vCPU / batch data stacks (jacl_impl#347): slots 0..15 serve pool & batch vCPUs,
+ * slots 16..31 serve batch worker fibers. Each 64 KiB slot is mapped on first use via __vm_map_any;
+ * falls back to a tiny 2-slot static array when dynamic mapping is unavailable. */
 #define JACL_VCPU_SLOTS        (2 * JACL_SCHED_MAX_WORKERS)
 #define JACL_VCPU_STATIC_SLOTS 2
 static char  jacl_vcpu_stack_static[JACL_VCPU_STATIC_SLOTS][JACL_SCHED_STACK] __attribute__((aligned(16)));
@@ -410,7 +417,7 @@ static void *jacl_vcpu_stack_ptr[JACL_VCPU_SLOTS];
 static void *get_vcpu_stack(int slot) {
   if (slot < 0 || slot >= JACL_VCPU_SLOTS) return 0;
   if (!jacl_vcpu_stack_ptr[slot]) {
-    void *p = jacl_dyn_map_slot(JACL_DYN_VCPU_OFF + (uint64_t)slot * JACL_SCHED_STACK, JACL_SCHED_STACK);
+    void *p = jacl_dyn_alloc(JACL_SCHED_STACK, 4096);
     if (!p && slot < JACL_VCPU_STATIC_SLOTS) p = jacl_vcpu_stack_static[slot];
     jacl_vcpu_stack_ptr[slot] = p;
   }
@@ -571,9 +578,7 @@ static int resume_job(JaclObj *j, long *out) {
    * and restore the worker-ambient ctx on the way out, so ctx stays task-isolated. */
   JaclVal saved_ctx = jacl_ctx_cur;
   jacl_ctx_cur = (JaclVal)job_get(j, 22);
-  long sidx = jacl_task_stack_base
-    ? ((char *)(uintptr_t)job_get(j, 16) - jacl_task_stack_base) / JACL_TASK_STACK_BYTES
-    : -1;
+  long sidx = find_task_stack_idx((void *)(uintptr_t)job_get(j, 16));
   int d = 0; long v = 0;
   for (;;) {
     jacl_gc_worker_park_if_requested();         /* never resume into an in-progress collection */
