@@ -938,7 +938,9 @@ static uint32_t typer__register_ctx_struct(TyperCtx* tc, AstNode** nodes, uint32
     bool dup = false;
     for (uint8_t k = 0; k < ctx->field_count; k++) {
       if (ctx->field_name_lens[k] == fl && memcmp(ctx->field_names[k], fn, fl) == 0) {
-        typer__errorf(tc, n->start, "ctx field '%.*s' already declared", (int)fl, fn);
+        if (n->data.ctx_decl.default_expr != NULL) {
+          typer__errorf(tc, n->start, "ctx field '%.*s' already declared", (int)fl, fn);
+        }
         dup = true;
         break;
       }

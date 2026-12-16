@@ -793,9 +793,15 @@ static void typer__handle_def_mut(TyperCtx* tc, AstNode* node, bool is_mut) {
   } else {
     /* Unannotated `def x expr` / `mut x expr`:
      * Inherit proved static types (struct, buf, slice, ptr, typed-arr, fnptr,
-     * typed scalar exprs); keep bare literals and `nil` (common sentinel init) as dyn. */
+     * typed scalar exprs); keep `nil` and unannotated `mut` bindings of
+     * dynamic-world types (str, vec, map, closure, bool) as dyn so idioms like
+     * `mut buf ""; set buf [slice ...]` and `mut need_draw $true; set need_draw [fn]`
+     * stay dynamic unless explicitly annotated (`mut str buf ""`). */
     JaclType vt = (JaclType)val_node->inferred_type;
-    if (vt == TYPE_NIL) {
+    bool keep_dyn = (vt == TYPE_NIL) ||
+                    (is_mut && (vt == TYPE_STR || vt == TYPE_BOOL || vt == TYPE_VEC ||
+                                vt == TYPE_MAP || vt == TYPE_ARR || vt == TYPE_CLOSURE));
+    if (keep_dyn) {
       bind_spec.type = TYPE_DYN;
       bind_spec.idx  = UINT32_MAX;
     } else {
