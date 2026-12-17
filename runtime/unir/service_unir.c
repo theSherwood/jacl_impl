@@ -136,22 +136,24 @@ JaclVal jacl_service_call(JaclVal svc, JaclVal req) {
 /* The service's next event, waiting as jacl_service_event says: `left` ns (-1: as long as it
  * takes), ended early by a task's write or end since `start` if `stirred`. */
 static JaclVal service_event_wait(unir_service *s, int woken, long left, int stirred, int32_t start) {
+  JaclWaitBudget bud = vat_budget_begin(left);
   for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
     int32_t seen = __vm_atomic_load32(&jacl_unir_events);
     if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) return JACL_NIL;   /* a task wrote or ended */
+    long rem = vat_budget_rem(&bud);
     unir_vat *vat = vat_take();
     int64_t r = unir_service_event(vat, s, 0);
-    int64_t armed = r == 0 && left && woken ? unir_service_arm(vat, s) : 0;
+    int64_t armed = r == 0 && rem && woken ? unir_service_arm(vat, s) : 0;
     vat_give();
-    if (r != 0 || !left) return service_result(s, r, "service-event");
-    /* Armed, or polling: wait for the next poll, an event, a task's write, or the time WAIT
-     * allows, a bounded wait at most a slice at a time. Not armed but woken, an event is ready:
-     * look again. */
+    if (r != 0 || !rem) return service_result(s, r, "service-event");
+    /* Armed, or polling: sleep on the scheduler until an event, stir, cancel, or deadline.
+     * With a host clock granted, bounded waits run as one wait with zero 1 s slicing (#270). */
     if (armed > 0 || !woken) {
-      long ns = !woken ? (left > 0 && left < idle ? left : idle)
-              : left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : left;
-      int32_t mark = !woken ? 0 : ns < 0 ? -1 : (int32_t)(ns / 1000 + 1);
-      if (vat_await(seen, ns, mark) == 2 && left > 0) left = left > ns ? left - ns : 0;
+      long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
+              : rem < 0 ? -1
+              : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+      int w = vat_await(seen, ns);
+      vat_budget_after(&bud, w, ns);
     }
     if (armed > 0) {
       vat = vat_take();
@@ -159,7 +161,7 @@ static JaclVal service_event_wait(unir_service *s, int woken, long left, int sti
       vat_give();
     }
     jacl_ctl_point();   /* a waiting job can be cancelled or suspended */
-    if (!left) return JACL_NIL;
+    if (!vat_budget_rem(&bud)) return JACL_NIL;
   }
 }
 
@@ -483,24 +485,27 @@ JaclVal jacl_mux_accept(JaclVal mv, JaclVal wait) {
   int64_t sid = 0;
   uint32_t profile = 0;
   int64_t fail = 0;
+  JaclWaitBudget bud = vat_budget_begin(left);
   for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
     int32_t seen = __vm_atomic_load32(&jacl_unir_events);
     if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) break;
+    long rem = vat_budget_rem(&bud);
     unir_vat *vat = vat_take();
     unir_mux *m = jacl_muxes[slot];
     int64_t pumped = m ? unir_mux_pump(vat, m) : UNIR_EENDED;
     sid = (m && (pumped >= 0 || pumped == UNIR_EENDED)) ? unir_mux_accept_stream(m, &profile) : 0;
-    int64_t armed = (m && pumped >= 0 && sid == 0 && left && woken) ? unir_mux_arm(vat, m) : 0;
+    int64_t armed = (m && pumped >= 0 && sid == 0 && rem && woken) ? unir_mux_arm(vat, m) : 0;
     vat_give();
     if (pumped > 0) vat_events();
     if (sid != 0) break;
     if (pumped < 0) { fail = pumped; break; }
-    if (!left) break;
+    if (!rem) break;
     if (armed > 0 || !woken) {
-      long ns = !woken ? (left > 0 && left < idle ? left : idle)
-              : left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : left;
-      int32_t mark = !woken ? 0 : ns < 0 ? -1 : (int32_t)(ns / 1000 + 1);
-      if (vat_await(seen, ns, mark) == 2 && left > 0) left = left > ns ? left - ns : 0;
+      long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
+              : rem < 0 ? -1
+              : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+      int w = vat_await(seen, ns);
+      vat_budget_after(&bud, w, ns);
     }
     if (armed > 0) {
       vat = vat_take();
@@ -508,7 +513,7 @@ JaclVal jacl_mux_accept(JaclVal mv, JaclVal wait) {
       vat_give();
     }
     jacl_ctl_point();
-    if (!left) break;
+    if (!vat_budget_rem(&bud)) break;
   }
   jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
   if (fail < 0) return mux_code_err("mux-accept", fail);
@@ -608,9 +613,11 @@ JaclVal jacl_mux_recv(JaclVal mv, JaclVal sidv, JaclVal wait) {
   memset(&msg, 0, sizeof msg);
   int64_t got = 0;
   int64_t fail = 0;
+  JaclWaitBudget bud = vat_budget_begin(left);
   for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
     int32_t seen = __vm_atomic_load32(&jacl_unir_events);
     if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) break;
+    long rem = vat_budget_rem(&bud);
     uint8_t *buf = (uint8_t *)fb_data(keep[0]);
     unir_vat *vat = vat_take();
     unir_mux *m = jacl_muxes[slot];
@@ -618,7 +625,7 @@ JaclVal jacl_mux_recv(JaclVal mv, JaclVal sidv, JaclVal wait) {
     got = (m && (pumped >= 0 || pumped == UNIR_EENDED))
         ? unir_mux_recv(m, (uint32_t)sid, &msg, buf, (uint64_t)cap)
         : 0;
-    int64_t armed = (m && pumped >= 0 && got == 0 && left && woken) ? unir_mux_arm(vat, m) : 0;
+    int64_t armed = (m && pumped >= 0 && got == 0 && rem && woken) ? unir_mux_arm(vat, m) : 0;
     vat_give();
     if (pumped > 0) vat_events();
     if (got == UNIR_ETOO_SMALL) {
@@ -629,12 +636,13 @@ JaclVal jacl_mux_recv(JaclVal mv, JaclVal sidv, JaclVal wait) {
     }
     if (got != 0) break;
     if (pumped < 0) { fail = pumped; break; }
-    if (!left) break;
+    if (!rem) break;
     if (armed > 0 || !woken) {
-      long ns = !woken ? (left > 0 && left < idle ? left : idle)
-              : left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : left;
-      int32_t mark = !woken ? 0 : ns < 0 ? -1 : (int32_t)(ns / 1000 + 1);
-      if (vat_await(seen, ns, mark) == 2 && left > 0) left = left > ns ? left - ns : 0;
+      long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
+              : rem < 0 ? -1
+              : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+      int w = vat_await(seen, ns);
+      vat_budget_after(&bud, w, ns);
     }
     if (armed > 0) {
       vat = vat_take();
@@ -642,7 +650,7 @@ JaclVal jacl_mux_recv(JaclVal mv, JaclVal sidv, JaclVal wait) {
       vat_give();
     }
     jacl_ctl_point();
-    if (!left) break;
+    if (!vat_budget_rem(&bud)) break;
   }
   jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
   if (fail < 0) JACL_KEEP_RETURN(keep, mux_code_err("mux-recv", fail));

@@ -13,9 +13,21 @@ extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
 /* Probe once, cache the handle. -2 = unprobed; negative = not granted; >=0 = the handle. */
 static int jacl_clock_handle = -2;
 
+/* Monotonic host time in nanoseconds when the "clock" capability is granted, else -1.
+ * Used by sched.c for exact multi-timer deadlines without ambient authority (#270 Option A). */
+static int64_t jacl_clock_now_ns(void) {
+#ifdef JACL_NATIVE_SHIM
+  return -1;
+#else
+  if (jacl_clock_handle == -2) jacl_clock_handle = __vm_cap_resolve("clock", 5);
+  if (jacl_clock_handle < 0) return -1;
+  return (int64_t)__vm_host_call(jacl_clock_handle, 0, 0, 0, 0, 0);
+#endif
+}
+
 /* `[clock]` — nanoseconds since the host's epoch. */
 JaclVal jacl_clock(void) {
-  if (jacl_clock_handle == -2) jacl_clock_handle = __vm_cap_resolve("clock", 5);
-  if (jacl_clock_handle < 0) return jacl_error_new(jacl_str_new("clock: no clock granted", 23));
-  return jacl_i64_box(__vm_host_call(jacl_clock_handle, 0, 0, 0, 0, 0));
+  int64_t ns = jacl_clock_now_ns();
+  if (ns < 0) return jacl_error_new(jacl_str_new("clock: no clock granted", 23));
+  return jacl_i64_box(ns);
 }

@@ -86,7 +86,7 @@ static JaclTranscript *transcript_of(JaclVal t) {
 static void transcript_wait(JaclTranscript *x) {
   while (__vm_atomic_cas32(&x->busy, 0, 1) != 0) {
     jacl_ctl_point();                              /* a waiting job can be cancelled or suspended */
-    (void)__vm_wait32(&x->busy, 1, -1);
+    jacl_sched_wait_word(&x->busy, 1, 1);
   }
 }
 
@@ -110,7 +110,7 @@ static JaclTranscript *transcript_take(JaclVal t, const char *what, JaclVal *err
 /* Gives `x` back after a call, waking a fiber that waits its turn. */
 static JaclVal transcript_give(JaclTranscript *x, JaclVal r) {
   __vm_atomic_store32(&x->busy, 0);
-  (void)__vm_notify(&x->busy, 1);
+  jacl_sched_wake_word(&x->busy, 0);
   return r;
 }
 
@@ -974,7 +974,7 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
      * job's report, the jobs session and the job's end signal it, the end whether the job
      * reported or not (unir#432). Without the notification it polls every JACL_JOB_POLL_NS. */
     if (armed > 0 || !woken)
-      (void)vat_await(seen, woken ? -1 : JACL_JOB_POLL_NS, woken ? -1 : 0);
+      (void)vat_await(seen, woken ? -1 : JACL_JOB_POLL_NS);
     if (armed > 0) {
       vat = vat_take();
       (void)unir_job_disarm(vat, jobs, job);

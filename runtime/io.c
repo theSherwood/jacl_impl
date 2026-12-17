@@ -128,7 +128,7 @@ JaclVal jacl_read_line(void) {
     int bell = stdin_bell();
     if (bell >= 0) (void)__vm_host_call(bell, 0, 0, 0, 0, 0);
 #ifndef JACL_SINGLE_THREADED
-    else (void)__vm_wait32(&jacl_sleep_word, 0, 10000000L);
+    else if (!jacl_sched_wait_timer(10000000L)) (void)__vm_wait32(&jacl_sleep_word, 0, 10000000L);
 #endif
   }
 }

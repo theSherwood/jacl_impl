@@ -44,6 +44,7 @@
 #define JACL_STDERR_VALUE 2
 
 extern int __vm_cap_resolve(const char *name, long len);
+extern long __vm_signal(int post);
 int __vm_cap_count(void);
 int __vm_cap_at(int index, int *type_id);
 
@@ -65,18 +66,33 @@ static void stage_open(void) {
   if (__vm_atomic_load32(&jacl_stage_opened) == 2 || !jacl_stage()) return;
   if (__vm_atomic_cas32(&jacl_stage_opened, 0, 1) != 0) {
     while (__vm_atomic_load32(&jacl_stage_opened) != 2)
-      __vm_wait32(&jacl_stage_opened, 1, -1);
+      jacl_sched_wait_word(&jacl_stage_opened, 1, 0);
     return;
   }
   static const char *const names[3] = {"unir.stdin", "unir.stdout", "unir.stderr"};
+  static const char *const posts[3] = {"unir.stdin.post", "unir.stdout.post", "unir.stderr.post"};
+  static const uint32_t post_lens[3] = {15, 16, 16};
   uint32_t max = (uint32_t)unir_edge_max_payload(JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   void *h[3] = {0, 0, 0};
   unir_vat *vat = vat_take();
   for (int i = 0; vat && i < 3; i++) {
     int64_t cap = unir_endowed(vat, names[i], i ? 11 : 10);
     if (cap < 0) continue;
-    h[i] = i ? (void *)unir_producer_open(vat, cap, JACL_STAGE_FRAMES, JACL_UNIR_SLOT)
-             : (void *)unir_consumer_open(vat, cap, JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
+    int64_t post = unir_endowed(vat, posts[i], post_lens[i]);
+    if (i) {
+      unir_producer *pr = unir_producer_open(vat, cap, JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
+      if (pr && post >= 0) (void)unir_producer_wake_via(pr, post);
+      h[i] = pr;
+    } else {
+      unir_consumer *co = unir_consumer_open(vat, cap, JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
+      if (co && post >= 0) {
+        (void)unir_consumer_wake_via(co, post);
+        /* unir_consumer_open published initial credit before wake_via was wired; signal once
+         * so a parent producer already armed on this edge wakes immediately (#270 slice 2). */
+        (void)__vm_signal((int)post);
+      }
+      h[i] = co;
+    }
   }
   vat_give();
   /* Wrapped outside the lock: chan_end allocates, which may collect. stdin and stdout carry
@@ -87,7 +103,7 @@ static void stage_open(void) {
     if (i < 2) chan_of(jacl_stage_ends[i])->typed = CHAN_UNKNOWN;
   }
   __vm_atomic_store32(&jacl_stage_opened, 2);
-  __vm_notify(&jacl_stage_opened, 1 << 30);
+  jacl_sched_wake_word(&jacl_stage_opened, 1);
 }
 
 static JaclVal stage_end(int i) {
@@ -101,11 +117,11 @@ JaclVal jacl_stdout(void) { return stage_end(1); }
 JaclVal jacl_stderr(void) { return stage_end(2); }
 
 /* Claims a stage's end, waiting while another fiber's operation holds it, until chan_release
- * wakes it: the wait on the busy word parks this fiber, so the holder (perhaps parked for credit
- * on this worker) can finish. */
+ * wakes it: the wait parks cooperatively on the scheduler (#270 slice 2). */
 static JaclChan *stage_claim(JaclVal end) {
   JaclChan *c = chan_of(end);
-  while (__vm_atomic_cas32(&c->busy, 0, 1) != 0) __vm_wait32(&c->busy, 1, -1);
+  while (__vm_atomic_cas32(&c->busy, 0, 1) != 0)
+    jacl_sched_wait_word(&c->busy, 1, 0);
   return c;
 }
 
@@ -626,12 +642,39 @@ static void pipe_pump(JaclPipe *p, int64_t timeout_ns) {
   }
 }
 
+/* Drains every stage's stderr to completion via the scheduler's notification when available
+ * (#270 slice 2: avoids blocking __vm_wait32 on P_BELL inside a fiber). Falls back to
+ * pipe_pump(p, -1) off a job fiber, without a notification, or when job control is pending. */
+static void pipe_drain_err(JaclPipe *p) {
+  if (!jacl_unir_note || jacl_unir_edge_post < 0 || !ctl_job()) {
+    pipe_pump(p, -1);
+    return;
+  }
+  for (;;) {
+    if (jacl_ctl_pending()) { pipe_pump(p, -1); return; }
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    pipe_pump(p, 0);
+    int live = 0, all = 1;
+    uint8_t armed[JACL_STAGES_MAX] = {0};
+    for (int32_t i = 0; i < p->spawned; i++) {
+      if (!p->errc[i] || unir_consumer_ended(p->errc[i])) continue;
+      live = 1;
+      int64_t a = unir_consumer_arm(p->errc[i]);
+      if (a == 1) armed[i] = 1; else all = 0;
+    }
+    if (!live) break;
+    if (all) (void)vat_await(seen, -1);
+    for (int32_t i = 0; i < p->spawned; i++)
+      if (armed[i] && p->errc[i]) (void)unir_consumer_disarm(p->errc[i]);
+  }
+}
+
 /* Waits for the stages to end and reaps them: their stderr to its end, then their statuses. */
 static void pipe_finish(JaclPipe *p) {
   if (p->done) return;
   /* Finish or close any remaining parent -> stage 0 stdin feed before blocking on stage joins. */
   if (p->inp) pipe_in_close(p, 0, 7 /* cancelled */);
-  pipe_pump(p, -1);
+  pipe_drain_err(p);
   for (int32_t i = 0; i < p->spawned; i++) {
     unir_vat *vat = vat_take();
     p->status[i] = unir_join(vat, p->child[i]);
@@ -643,6 +686,11 @@ static void pipe_finish(JaclPipe *p) {
   p->done = 1;
   /* Wake any fiber parked on the vat's single Post notification (#270). */
   vat_stir();
+  /* Workaround for theSherwood/temen#3469: unir_join parks on ChildExit and a concurrent child
+   * exit wake can leave the calling fiber in FiberSlotState::WakeReady while Running, causing
+   * the next cont.suspend/resume (e.g. `await`) on Cranelift to overwrite its resume arg with 0.
+   * One JACL_SCHED_CTL round-trip consumes any stale WakeReady once all children are reaped. */
+  if (ctl_job() && !jacl_ctl_pending()) (void)__vm_fiber_suspend(JACL_SCHED_CTL);
 }
 
 /* A finished pipeline's failure (pipefail: feeder encode error if any, else the first stage that
@@ -699,14 +747,57 @@ static int64_t pipe_read(JaclChan *c, JaclVal *err) {
       wait_ns = 0;
       continue;
     }
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
     if (!p->done && p->inp && pipe_in_pump(p)) wait_ns = 0;
-    int64_t s = p->done ? UNIR_EENDED : chan_unir_next(c, p->outc, wait_ns);
+    int can_arm = !p->done && c->armable && jacl_unir_note && ctl_job();
+    int64_t s = p->done ? UNIR_EENDED : chan_unir_next(c, p->outc, can_arm ? 0 : wait_ns);
     if (!p->done) {
       pipe_pump(p, 0);
       if (p->inp && pipe_in_pump(p)) wait_ns = 0;
     }
     if (s >= 0) return s;
     if (s == UNIR_ESTALLED) {
+      if (can_arm) {
+        /* Arm every active edge of this pipeline (stdout, all stages' stderr, stdin feeder) and
+         * sleep unboundedly on the scheduler's notification (#270 slice 2): zero polling. */
+        int all = 1;
+        uint8_t out_armed = 0, inp_armed = 0, src_armed = 0;
+        uint8_t err_armed[JACL_STAGES_MAX] = {0};
+        unir_consumer *src_c = 0;
+        int64_t a = unir_consumer_arm(p->outc);
+        if (a == 1) out_armed = 1; else all = 0;
+        for (int32_t i = 0; i < p->spawned; i++) {
+          if (!p->errc[i] || unir_consumer_ended(p->errc[i])) continue;
+          a = unir_consumer_arm(p->errc[i]);
+          if (a == 1) err_armed[i] = 1; else all = 0;
+        }
+        if (p->inp) {
+          if (p->in_has_pending || p->in_kind == PIPE_IN_STR || p->in_kind == PIPE_IN_FBUF) {
+            a = unir_producer_arm(p->inp);
+            if (a == 1) inp_armed = 1; else all = 0;
+          } else if (p->in_kind == PIPE_IN_CHAN && p->in_slot >= 0) {
+            JaclChan *src = chan_of(pipe_in_roots[p->in_slot]);
+            if (src && !src->closed) {
+              src_c = src->pipe ? pipe_of(src)->outc : (unir_consumer *)src->handle;
+              if (src_c && (src->armable || src->pipe)) {
+                a = unir_consumer_arm(src_c);
+                if (a == 1) src_armed = 1; else all = 0;
+              } else {
+                all = 0;
+              }
+            } else {
+              all = 0;
+            }
+          }
+        }
+        if (all) (void)vat_await(seen, -1);
+        if (src_armed && src_c) (void)unir_consumer_disarm(src_c);
+        if (inp_armed && p->inp) (void)unir_producer_disarm(p->inp);
+        for (int32_t i = 0; i < p->spawned; i++)
+          if (err_armed[i] && p->errc[i]) (void)unir_consumer_disarm(p->errc[i]);
+        if (out_armed && p->outc) (void)unir_consumer_disarm(p->outc);
+        continue;
+      }
       wait_ns = wait_ns == 0 ? JACL_STAGE_WAIT_MIN_NS
               : wait_ns < JACL_STAGE_WAIT_MAX_NS ? wait_ns * 2 : JACL_STAGE_WAIT_MAX_NS;
       continue;
@@ -834,19 +925,30 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
     JaclVal argv = jacl_vec_get_at(pay[0], jaclrt_i32(i));
     jacl_str_bytes(jacl_vec_get_at(argv, jaclrt_i32(0)), p->name[i], JACL_STAGE_NAME);
   }
-  /* The spawns and opens under the vat's lock; nothing here allocates on the heap. */
+  /* The spawns and opens under the vat's lock; nothing here allocates on the heap. Wire each
+   * stage's parent-facing edges + exit notification to this vat's scheduler notification (#270). */
   vat_take();
+  int64_t edge_post = vat_edge_post(vat);
+  int64_t end_post = vat_end_post(vat);
   if (has_input) p->inp = unir_producer_open(vat, in_edge, JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
   for (int32_t i = 0; i < n; i++) {
-    unir_grant g[4];
+    unir_grant g[8];
     uint32_t ng = 0;
     if (i > 0) g[ng++] = (unir_grant){"unir.stdin", 10, out[i - 1]};
-    else if (has_input) g[ng++] = (unir_grant){"unir.stdin", 10, in_edge};
+    else if (has_input) {
+      g[ng++] = (unir_grant){"unir.stdin", 10, in_edge};
+      if (edge_post >= 0) g[ng++] = (unir_grant){"unir.stdin.post", 15, edge_post};
+    }
     g[ng++] = (unir_grant){"unir.stdout", 11, out[i]};
+    if (i == n - 1 && edge_post >= 0) g[ng++] = (unir_grant){"unir.stdout.post", 16, edge_post};
     g[ng++] = (unir_grant){"unir.stderr", 11, err[i]};
+    if (edge_post >= 0) g[ng++] = (unir_grant){"unir.stderr.post", 16, edge_post};
     if (host >= 0) g[ng++] = (unir_grant){"stdout", 6, host};
-    p->child[i] = unir_spawn(vat, module[i], (const uint8_t *)fb_data(pay[2 + i]),
-                             (uint64_t)fb_outer(pay[2 + i]), g, ng, JACL_STAGE_FUEL);
+    p->child[i] = end_post >= 0
+        ? unir_spawn_watched(vat, module[i], (const uint8_t *)fb_data(pay[2 + i]),
+                             (uint64_t)fb_outer(pay[2 + i]), g, ng, JACL_STAGE_FUEL, end_post)
+        : unir_spawn(vat, module[i], (const uint8_t *)fb_data(pay[2 + i]),
+                     (uint64_t)fb_outer(pay[2 + i]), g, ng, JACL_STAGE_FUEL);
     p->errc[i] = p->child[i] >= 0 ? unir_consumer_open(vat, err[i], JACL_STAGE_FRAMES, JACL_UNIR_SLOT) : 0;
     if (p->child[i] < 0 || !p->errc[i]) break;
     p->spawned++;
@@ -854,6 +956,7 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
   if (p->spawned == n && (!has_input || p->inp)) {
     p->outc = unir_consumer_open(vat, out[n - 1], JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
     c->handle = p->outc;
+    if (p->outc && edge_post >= 0) c->armable = 1;
   }
   if (!p->outc) {
     /* The last stage that did start has no reader: cancel its stdout so it can finish. */

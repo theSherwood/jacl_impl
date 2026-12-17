@@ -39,11 +39,12 @@ typedef struct {
   void    *agree;      /* a CHAN_VALUES or CHAN_ADOPTED read end's agreement (unir spec §3), in the
                         * backend's heap */
   uint32_t entry;      /* a CHAN_ADOPTED read end: the catalog entry of the message in `tail` */
+  uint32_t armable;    /* 1 when peer is wired to signal our vat notification (#270 slice 2) */
   uint8_t  tail[];     /* read end: `max` bytes */
 } JaclChan;
 
-static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max);
-static int64_t chan_be_write(void *w, const uint8_t *p, uint32_t n);
+static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max, uint32_t *armable);
+static int64_t chan_be_write(JaclChan *c, const uint8_t *p, uint32_t n);
 /* A read end's next frame into its `tail`: its length, or a CHAN_BE_* failure. On a stage edge
  * the first read learns whether it carries bytes or values (`typed`). */
 static int64_t chan_be_read(JaclChan *c);
@@ -91,7 +92,7 @@ static JaclVal chan_end_ex(uint32_t end, void *h, uint32_t max, uint32_t extra) 
   JaclChan *c = (JaclChan *)jacl_obj_payload(o);
   c->end = end; c->busy = 0; c->closed = 0; c->max = max; c->handle = h;
   c->tail_off = 0; c->tail_len = 0; c->pipe = extra ? at : 0;
-  c->typed = CHAN_BYTES; c->agree = 0;
+  c->typed = CHAN_BYTES; c->agree = 0; c->entry = 0; c->armable = 0;
   if (extra) memset((uint8_t *)c + at, 0, extra);
   return jaclrt_from_ptr(JACL_TAG_STREAM, o);
 }
@@ -130,7 +131,7 @@ static void chan_release(JaclChan *c) {
   c->busy = 0;
 #else
   __vm_atomic_store32(&c->busy, 0);
-  (void)__vm_notify(&c->busy, 1);
+  jacl_sched_wake_word(&c->busy, 0);
 #endif
 }
 
@@ -138,7 +139,7 @@ static void chan_release(JaclChan *c) {
 static JaclVal chan_write_all(JaclChan *c, const uint8_t *p, uint32_t n) {
   for (uint32_t off = 0; off < n;) {
     uint32_t k = n - off < c->max ? n - off : c->max;
-    int64_t s = chan_be_write(c->handle, p + off, k);
+    int64_t s = chan_be_write(c, p + off, k);
     if (s == CHAN_BE_END) return chan_err("write: the reader closed the channel");
     if (s == CHAN_BE_SEVERED) return chan_severed(c->handle, CHAN_W);
     if (s < 0) return chan_err("write: channel failed");
@@ -152,11 +153,13 @@ JaclVal jacl_channel_n(JaclVal cap) {
   int32_t n = jaclrt_is_nil(cap) ? 16 : jaclrt_is_i32(cap) ? jaclrt_as_i32(cap) : -1;
   if (n < 1 || n > 1024) return chan_err("channel: capacity must be 1..1024 frames");
   void *w, *r;
-  uint32_t max;
-  if (!chan_be_open((uint32_t)n, &w, &r, &max)) return chan_err("channel: unavailable");
+  uint32_t max, armable = 0;
+  if (!chan_be_open((uint32_t)n, &w, &r, &max, &armable)) return chan_err("channel: unavailable");
   JACL_ROOTS_0();
   JaclVal wv = chan_end(CHAN_W, w, max);
   JaclVal rv = chan_end(CHAN_R, r, max);
+  chan_of(wv)->armable = armable;
+  chan_of(rv)->armable = armable;
   JaclVal res = jacl_vec_push(jacl_vec_push(jacl_vec_empty(), wv), rv);
   JACL_ROOTS_0_END();
   return res;
@@ -296,8 +299,8 @@ JaclVal jacl_chan_close(JaclVal ch) {
 #include "unir/transcript_unir.c"
 #include "unir/pipe_unir.c"
 #else
-static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max) { (void)cap; (void)w; (void)r; (void)max; return 0; }
-static int64_t chan_be_write(void *w, const uint8_t *p, uint32_t n) { (void)w; (void)p; (void)n; return CHAN_BE_FAILED; }
+static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max, uint32_t *armable) { (void)cap; (void)w; (void)r; (void)max; (void)armable; return 0; }
+static int64_t chan_be_write(JaclChan *c, const uint8_t *p, uint32_t n) { (void)c; (void)p; (void)n; return CHAN_BE_FAILED; }
 static int64_t chan_be_read(JaclChan *c) { (void)c; return CHAN_BE_FAILED; }
 static JaclVal chan_value(JaclChan *c) { (void)c; return chan_err("values: unavailable"); }
 static void    chan_be_close(void *h, uint32_t end) { (void)h; (void)end; }
