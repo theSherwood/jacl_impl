@@ -236,12 +236,25 @@ void __vm_vcpu_tls_set(long v);
 #define JACL_POOL_WORKERS      1            /* main = worker 0; cooperative single-thread default */
 #endif
 static int jacl_pool_workers = JACL_POOL_WORKERS;   /* this run's pool size, set by sched_init */
-/* How often an idle worker re-polls the fibers parked on it that its own wait would not see woken
- * (idle_ns): temen fires a parked fiber's deadline, and delivers its wake, at the resumer's poll. */
+/* Fallback tick ONLY when foreign/C-ABI blocking code transiently returns JACL_FIBER_PARKED
+ * into jacl_blocked_head; scheduler-owned waits (jacl_wait_head, #270 slice 2) never tick. */
 #define JACL_WAIT_NS           1000000L
 #define JACL_SCHED_PRIME       ((long)-1)   /* fiber-entry prime suspend value (see worker_loop) */
 #define JACL_SCHED_CTL         ((long)-2)   /* job-control point suspend value (jacl_ctl_point) */
+#define JACL_SCHED_WAIT        ((long)-3)   /* scheduler-owned wait suspend value (#270 slice 2) */
 #define JACL_LOOP_SLICE        (1 << 14)    /* loop headers a shell line runs between yields (jacl_loop_point) */
+
+/* Wait flags in jp(j)[25] while job j is registered on jacl_wait_head (#270 slice 2). */
+enum {
+  JACL_WAIT_TIMER  = 1,   /* wake when wait_deadline_ns expires (returns 2) */
+  JACL_WAIT_EVENT  = 2,   /* wake when jacl_unir_events != wait_seen, or cancel/suspend (returns 0) */
+  JACL_WAIT_CANCEL = 4,   /* wake on cancel (returns 0) */
+  JACL_WAIT_WORD   = 8,   /* wake when *(int32_t *)wait_word != wait_seen (returns 0) */
+  JACL_WAIT_ABS    = 16,  /* wait_deadline_ns is absolute jacl_clock_now_ns(), else relative rem ns */
+};
+
+/* clockcap.c: monotonic host time in ns when "clock" cap is granted, else -1 (#270 Option A). */
+static int64_t jacl_clock_now_ns(void);
 
 static int jacl_sched_self(void) {
   int w = (int)__vm_vcpu_tls_get();
@@ -364,20 +377,24 @@ static void mark_task_stacks(void) {
  *   i64@(p+16) stack ptr
  *   p[21] 1 once the job is cancelled: what a wait that a cancel ends waits on (jacl_cancel_word)
  *   p[24] job control (JACL_CTL_CANCEL / JACL_CTL_SUSPEND requested; JOB_HELD while on the suspended list)
- *   p[25] while parked waiting on the vat's notification, for how long in µs, -1 for as long as it
- *         takes (jacl_event_wait); else 0
+ *   p[25] wait_flags (JACL_WAIT_* bitmask while on jacl_wait_head; 0 otherwise, #270 slice 2)
  *   i64@(p+26) the job this one is parked on in an await (0 otherwise)
  *   i64@(p+28) with JOB_ENDS set, the value a cancelled job ends with (jacl_task_end)
  *   i64@(p+30) fuel_left: per-task REPL loop/call budget (-1 = unlimited; #216)
  *   p[32]      call_depth: REPL proc/closure call nesting depth (#217)
  *   p[33]      repl_unit: active 1-based repl_units slot for cancel cleanup
  *   i64@(p+34) mem_left: per-task allocation byte budget (-1 = unlimited; #217)
+ *   p[36]      wait_seen: observed jacl_unir_events or *wait_word value (#270 slice 2)
+ *   p[37]      reserved
+ *   i64@(p+38) wait_deadline_ns: absolute host ns (JACL_WAIT_ABS) or relative rem ns (-1 = none)
+ *   i64@(p+40) wait_word: int32_t * for JACL_WAIT_WORD (0 otherwise)
+ *   i64@(p+42) reserved
  * Conservative tracing keeps prime/closure, result, resume_arg, and the waiter chain alive;
- * fn/fiber/stack are out-of-heap small/addresses and are ignored. */
+ * fn/fiber/stack/wait_word/deadlines are out-of-heap small/addresses and are ignored. */
 enum { JACL_JOB_NEW = 0, JACL_JOB_DONE = 2 };
-#define JOB_PAYLOAD 144    /* p[18]=in_rq, p[19]=resuming, p[20]=owner worker; i64@22=ctx snapshot */
+#define JOB_PAYLOAD 176    /* p[18]=in_rq, p[19]=resuming, p[20]=owner worker; i64@22=ctx snapshot */
 #define JACL_REPL_MAX_DEPTH 256
-enum { JOB_HELD = 4, JOB_ENDS = 8 };   /* p[24] also holds JACL_CTL_CANCEL / JACL_CTL_SUSPEND (jaclrt.h) */
+enum { JOB_HELD = 4, JOB_ENDS = 8, JOB_CLEANUP = 16 };   /* p[24] also holds JACL_CTL_CANCEL / JACL_CTL_SUSPEND (jaclrt.h) */
 static inline int32_t *jp(JaclObj *j)              { return (int32_t *)jacl_obj_payload(j); }
 static inline long  job_get(JaclObj *j, int i)     { return *(int64_t *)(jp(j) + i); }
 static inline void  job_set(JaclObj *j, int i, long v) { *(int64_t *)(jp(j) + i) = v; }
@@ -394,6 +411,7 @@ static JaclObj *make_job(long fn, long prime, int is_root, int owner) {
   job_set(j, 22, (long)jacl_ctx_cur);   /* snapshot the spawner's $ctx (nil for the root) */
   p[24] = 0; p[25] = 0; job_set(j, 26, 0); job_set(j, 28, 0);
   job_set(j, 30, -1); p[32] = 0; p[33] = 0; job_set(j, 34, -1);
+  p[36] = 0; p[37] = 0; job_set(j, 38, -1); job_set(j, 40, 0); job_set(j, 42, 0);
   JACL_ROOTS_END();
   return j;
 }
@@ -429,11 +447,12 @@ static void *get_vcpu_stack(int slot) {
 }
 static int      jacl_pool_nthreads;
 static JaclObj *jacl_root_job;
-/* Per-worker list of VM-wait-parked fibers (jobs whose fiber reported JACL_FIBER_PARKED, e.g. a
- * `sleep`), linked through the job's own next-waiter slot (p[12], unused while VM-parked since
- * such a job is on no target's await chain). Re-polled by the OWNER worker (jobs are pinned) at
- * its idle cadence, so a parked fiber never busy-spins and never blocks its sibling jobs. */
+/* Per-worker list of VM-wait-parked fibers (fallback ONLY if foreign/C-ABI blocking code
+ * returns JACL_FIBER_PARKED); scheduler-owned waits live on jacl_wait_head below (#270 slice 2). */
 static JaclObj *jacl_blocked_head[JACL_SCHED_MAX_WORKERS];
+/* Scheduler-owned wait list (protected by slock, linked through p[12]): fibers suspended via
+ * JACL_SCHED_WAIT waiting on a deadline, the vat's notification / events, cancel, or a lock word. */
+static JaclObj *jacl_wait_head;
 /* Suspended jobs (JOB_HELD), linked through p[12] like the blocked list; `resume` re-queues one.
  * Pre-allocated terminal error values (rooted so OOM/fuel/depth aborts never allocate). */
 static JaclObj *jacl_suspended_head;
@@ -476,11 +495,13 @@ static JaclObj *rq_pop(int self) {           /* under slock — from THIS worker
 /* io.c: rings the host's stdin bell, so a `read-line` waiting on it looks again. */
 static void stdin_bell_ring(void);
 #ifdef JACL_UNIR
-/* chan_unir.c: the vat's notification, which an idle worker waits on when it can (#219). */
+/* chan_unir.c: the vat's notification, which the scheduler owns as sole waiter (#219, #270). */
+static int32_t jacl_unir_events;
 static void vat_wake(void);
 static void vat_events(void);
-static void vat_stir(void);
-static int vat_wait_idle(long ns);
+static void vat_stir_locked(void);
+static int  vat_wait_idle_ex(long ns);
+static int  vat_has_note(void);
 #endif
 /* Wakes the workers idle on jacl_pool_event. A worker reads the event before it looks for work
  * (worker_loop), so a wake that comes after it looked ends its wait. */
@@ -494,6 +515,111 @@ static void pool_wake(void) {
 #ifdef JACL_UNIR
   vat_wake();   /* a worker may be waiting on the vat's notification instead */
 #endif
+}
+
+/* Move every job waiting on JACL_WAIT_EVENT onto its owner's ready queue (under slock). */
+static int sched_wake_events_locked(void) {
+  int woke = 0;
+  JaclObj **at = &jacl_wait_head;
+  while (*at) {
+    JaclObj *j = *at;
+    if (jp(j)[25] & JACL_WAIT_EVENT) {
+      *at = (JaclObj *)job_get(j, 12);
+      job_set(j, 12, 0);
+      jp(j)[25] = 0;
+      job_set(j, 10, 0);
+      __vm_atomic_store32(&jp(j)[24], __vm_atomic_load32(&jp(j)[24]) | JOB_CLEANUP);
+      rq_push(j);
+      woke = 1;
+    } else {
+      at = (JaclObj **)(jp(j) + 12);
+    }
+  }
+  return woke;
+}
+
+static void jacl_sched_wake_events(void) {
+  slock();
+  (void)sched_wake_events_locked();
+  sunlock();
+}
+
+/* Wakes 1 (all == 0) or all (all != 0) fibers waiting on `*word`, plus any bare __vm_wait32. */
+static void jacl_sched_wake_word(int32_t *word, int all) {
+  int woke = 0;
+  slock();
+  JaclObj **at = &jacl_wait_head;
+  while (*at) {
+    JaclObj *j = *at;
+    if ((jp(j)[25] & JACL_WAIT_WORD) && job_get(j, 40) == (long)(uintptr_t)word) {
+      *at = (JaclObj *)job_get(j, 12);
+      job_set(j, 12, 0);
+      jp(j)[25] = 0;
+      job_set(j, 40, 0);
+      job_set(j, 10, 0);
+      rq_push(j);
+      woke = 1;
+      if (!all) break;
+    } else {
+      at = (JaclObj **)(jp(j) + 12);
+    }
+  }
+  sunlock();
+  if (woke) pool_wake();
+  (void)__vm_notify(word, all ? (1 << 30) : 1);
+}
+
+/* Advances timers on jacl_wait_head (under slock):
+ *  - JACL_WAIT_ABS timers (clock cap granted) compare against exact jacl_clock_now_ns().
+ *  - Relative timers (!JACL_WAIT_ABS, Option A fallback when clock is ungranted) belong to
+ *    their owner worker `self` and deduct `elapsed_ns` when `self`'s timed idle_wait expired.
+ * Expired jobs are unlinked and pushed to their ready queue with resume_arg = 2 (timed out).
+ * Writes the earliest remaining ns for `self` into `*out_min_ns` (-1 if none), and returns 1
+ * if any job was woken. */
+static int sched_poll_timers_locked(int self, long elapsed_ns, long *out_min_ns) {
+  int woke = 0;
+  long min_ns = -1;
+  int64_t now = -2;   /* lazily probed only if an absolute timer is present */
+  JaclObj **at = &jacl_wait_head;
+  while (*at) {
+    JaclObj *j = *at;
+    int wf = jp(j)[25];
+    if (!(wf & JACL_WAIT_TIMER)) {
+      at = (JaclObj **)(jp(j) + 12);
+      continue;
+    }
+    int64_t rem = -1;
+    if (wf & JACL_WAIT_ABS) {
+      if (now == -2) now = jacl_clock_now_ns();
+      rem = now >= 0 ? job_get(j, 38) - now : 0;
+    } else if (jp(j)[20] == self) {
+      rem = job_get(j, 38);
+      if (elapsed_ns > 0) {
+        rem = rem > elapsed_ns ? rem - elapsed_ns : 0;
+        job_set(j, 38, rem);
+      }
+    } else {
+      /* Relative timer owned by another worker: leave for its owner to advance. */
+      at = (JaclObj **)(jp(j) + 12);
+      continue;
+    }
+    if (rem <= 0) {
+      *at = (JaclObj *)job_get(j, 12);
+      job_set(j, 12, 0);
+      jp(j)[25] = 0;
+      job_set(j, 38, -1);
+      job_set(j, 10, 2);   /* timed out */
+      if (wf & JACL_WAIT_EVENT)
+        __vm_atomic_store32(&jp(j)[24], __vm_atomic_load32(&jp(j)[24]) | JOB_CLEANUP);
+      rq_push(j);
+      woke = 1;
+    } else {
+      if (min_ns < 0 || rem < min_ns) min_ns = (long)rem;
+      at = (JaclObj **)(jp(j) + 12);
+    }
+  }
+  if (out_min_ns) *out_min_ns = min_ns;
+  return woke;
 }
 
 /* Complete a job (under slock): publish result, mark DONE, move its waiters to the ready
@@ -514,7 +640,7 @@ static void complete_job(JaclObj *j, long v) {
   }
   if (jp(j)[1]) __vm_atomic_store32(&jacl_pool_shutdown, 1);   /* root done → shut the pool */
 #ifdef JACL_UNIR
-  vat_stir();   /* a fiber waiting for a service's next event sees a task end: a shell reaps (#219) */
+  vat_stir_locked();  /* wake event-waiters under slock; caller calls pool_wake() after sunlock */
 #endif
 }
 
@@ -551,6 +677,12 @@ static void job_cancel_now(JaclObj *j) {
  * awaited result on resume. Under slock. */
 static int job_ctl_take(JaclObj *j) {
   int f = __vm_atomic_load32(&jp(j)[24]);
+  if (f & JOB_CLEANUP) {
+    /* Woken from JACL_WAIT_EVENT: resume once so the fiber disarms any armed Unir ends and
+     * releases channel busy flags before acting on cancel/suspend at jacl_ctl_point(). */
+    __vm_atomic_store32(&jp(j)[24], f & ~JOB_CLEANUP);
+    return 0;
+  }
   if (f & JACL_CTL_CANCEL) { job_cancel_now(j); return 1; }
   if (!(f & JACL_CTL_SUSPEND)) return 0;
   __vm_atomic_store32(&jp(j)[24], f | JOB_HELD);
@@ -612,16 +744,18 @@ static int resume_job(JaclObj *j, long *out) {
 /* ---- worker loop ---- */
 
 /* Apply a NON-parked `resume_job` outcome (oc != 3) under slock: complete, re-queue a primed
- * fiber, or park on an awaited job. Split out of worker_loop so the blocked-fiber re-poll sweep
- * shares the exact same handling. Wakes the pool if it produced newly-ready work. */
+ * fiber, park on an awaited job, or register a scheduler-owned wait (#270 slice 2). Wakes the
+ * pool only when it produced newly-ready work or shutdown (never on a clean park). */
 static void finish_job_outcome(JaclObj *job, int oc, long out) {
   JACL_ROOTS_1(out);
+  int need_wake = 0;
   slock();
   if (oc == 2) {
     /* a concurrent claim already owns this job's fiber — nothing to do here */
   } else if (oc == 0) {
     release_task_stack((void *)job_get(job, 16));
     complete_job(job, out);
+    need_wake = 1;
   } else if (out == JACL_SCHED_PRIME) {
     /* Fiber-entry prime: the codegen emits one `suspend(-1)` at a fiber entry so the fiber
      * completes a full suspend->loop->resume round-trip before its body runs. Without it, a
@@ -629,18 +763,64 @@ static void finish_job_outcome(JaclObj *job, int oc, long out) {
      * the top when the bare scheduler loop re-resumes it. Re-queue immediately with nil. */
     job_set(job, 10, (long)JACL_NIL);
     rq_push(job);
+    need_wake = 1;
   } else if (out == JACL_SCHED_CTL) {
     /* A job-control point: end or hold the job, or, if the request was withdrawn, run on. */
     job_set(job, 10, (long)JACL_NIL);
-    if (!job_ctl_take(job)) rq_push(job);
+    if (!job_ctl_take(job)) { rq_push(job); need_wake = 1; }
+    else if (__vm_atomic_load32(&jp(job)[0]) == JACL_JOB_DONE) need_wake = 1;
+  } else if (out == JACL_SCHED_WAIT) {
+    /* Scheduler-owned wait (#270 slice 2): re-check every wake condition under slock before
+     * linking onto jacl_wait_head so no wakeup can be lost between the fiber's check and park. */
+    int wf = jp(job)[25];
+    int ctl = __vm_atomic_load32(&jp(job)[24]);
+    int wake_now = 0;
+    long wake_arg = 0;
+    if ((wf & (JACL_WAIT_EVENT | JACL_WAIT_CANCEL)) && (ctl & JACL_CTL_CANCEL)) {
+      wake_now = 1;
+    } else if ((wf & JACL_WAIT_EVENT) && (ctl & JACL_CTL_SUSPEND)) {
+      wake_now = 1;
+#ifdef JACL_UNIR
+    } else if ((wf & JACL_WAIT_EVENT) && __vm_atomic_load32(&jacl_unir_events) != jp(job)[36]) {
+      wake_now = 1;
+#endif
+    } else if ((wf & JACL_WAIT_WORD) &&
+               __vm_atomic_load32((int32_t *)(uintptr_t)job_get(job, 40)) != jp(job)[36]) {
+      wake_now = 1;
+    } else if (wf & JACL_WAIT_TIMER) {
+      if (wf & JACL_WAIT_ABS) {
+        int64_t now = jacl_clock_now_ns();
+        if (now < 0 || job_get(job, 38) <= now) { wake_now = 1; wake_arg = 2; }
+      } else if (job_get(job, 38) <= 0) {
+        wake_now = 1; wake_arg = 2;
+      }
+    }
+    if (wake_now) {
+      jp(job)[25] = 0;
+      job_set(job, 38, -1);
+      job_set(job, 40, 0);
+      job_set(job, 10, wake_arg);
+      if (wf & JACL_WAIT_EVENT)
+        __vm_atomic_store32(&jp(job)[24], __vm_atomic_load32(&jp(job)[24]) | JOB_CLEANUP);
+      rq_push(job);
+      need_wake = 1;
+    } else {
+      job_set(job, 12, (long)jacl_wait_head);
+      jacl_wait_head = job;
+      /* If a worker on another vCPU owns a timer or another worker is idle with a longer
+       * timeout, wake it only when multiple workers exist and this job has a timer. */
+      if (jacl_pool_nthreads && (wf & JACL_WAIT_TIMER)) need_wake = 1;
+    }
   } else {
     JaclObj *target = (JaclObj *)out;
     if (__vm_atomic_load32(&jp(job)[24]) & JACL_CTL_CANCEL) {
       job_cancel_now(job);                       /* an await is a job-control point */
+      need_wake = 1;
     } else if (target == job || __vm_atomic_load32(&jp(target)[0]) == JACL_JOB_DONE) {
       /* self-cycle, or target already finished: re-run us with the result (nil for a cycle) */
       job_set(job, 10, (target == job) ? (long)JACL_NIL : job_get(target, 8));
       rq_push(job);
+      need_wake = 1;
     } else {
       job_set(job, 12, job_get(target, 14));    /* park job on target's waiter list */
       job_set(target, 14, (long)job);
@@ -649,18 +829,14 @@ static void finish_job_outcome(JaclObj *job, int oc, long out) {
   }
   sunlock();
   JACL_ROOTS_END();
-  pool_wake();                                   /* newly-ready jobs / shutdown */
+  if (need_wake) pool_wake();                    /* newly-ready jobs / shutdown */
 }
 
-/* Re-poll this worker's VM-wait-parked fibers once each (§3.6 5a: the poll fires a passed
- * deadline / delivers a notify). Fibers that progress leave the list and are handled normally;
- * still-parked ones stay linked in place. Walked in place so the whole list stays GC-reachable
- * from `jacl_blocked_head` across a resume's safepoints. Returns 1 if any fiber progressed. */
+/* Re-poll this worker's VM-wait-parked fibers once each (fallback only for foreign/C-ABI blocking
+ * calls that return JACL_FIBER_PARKED; scheduler-owned waits never land on jacl_blocked_head). */
 static int repoll_blocked(int self) {
 #ifdef JACL_UNIR
-  /* What came for them while this worker ran: a job that computes never lets it wait on the
-   * notification, and the fibers parked for a service's event would not see it (#218). */
-  (void)vat_wait_idle(0);
+  (void)vat_wait_idle_ex(0);
 #endif
   int progressed = 0;
   JaclObj *prev = 0, *job = jacl_blocked_head[self];
@@ -684,31 +860,17 @@ static int repoll_blocked(int self) {
   return progressed;
 }
 
-/* How long this idle worker may wait before it re-polls the fibers parked on it: a tick, unless
- * each of them waits on the vat's notification (jacl_event_wait), which wakes the worker itself
- * (#219). Then until the first of their timeouts, or as long as it takes (-1). */
-static long idle_ns(int self) {
-  long ns = -1;
-  for (JaclObj *b = jacl_blocked_head[self]; b; b = (JaclObj *)job_get(b, 12)) {
-    long us = jp(b)[25];
-    if (!us) return JACL_WAIT_NS;
-    if (us > 0 && (ns < 0 || us * 1000 < ns)) ns = us * 1000;
-  }
-  return ns;
-}
-
 /* An idle worker's wait, up to `ns` (negative: as long as it takes): on the vat's notification
- * when it can, which a service's event or this runtime's own signal ends at once (#219); else for
- * a pool wake past `ev`, the event the worker read before it looked for work. Whatever it must
- * answer wakes it: work, shutdown and a collection (pool_wake), and a parked fiber's wake. A pool
- * wake since `ev` ends it before it waits at all: its signal on the notification may have been
- * taken by the look that re-polled the fibers (repoll_blocked). */
-static void idle_wait(long ns, int ev) {
-  if (__vm_atomic_load32(&jacl_pool_event) != ev) return;
+ * when it can, which an event or this runtime's own signal ends at once (#219, #270); else for
+ * a pool wake past `ev`, the event the worker read before it looked for work. Returns 1 iff
+ * the wait expired by timeout (`ns >= 0` elapsed with no event), else 0. */
+static int idle_wait(long ns, int ev) {
+  if (__vm_atomic_load32(&jacl_pool_event) != ev) return 0;
 #ifdef JACL_UNIR
-  if (vat_wait_idle(ns)) return;
+  int vr = vat_wait_idle_ex(ns);
+  if (vr) return vr == 2;
 #endif
-  __vm_wait32(&jacl_pool_event, ev, ns);
+  return __vm_wait32(&jacl_pool_event, ev, ns) == 2;
 }
 
 static void worker_loop(int is_main) {
@@ -724,37 +886,64 @@ static void worker_loop(int is_main) {
     sunlock();
     if (taken) pool_wake();                       /* a cancelled job's waiters are ready */
     if (!job) {
-      /* No ready job. Drive any VM-wait-parked fibers (e.g. sleepers) by re-polling them; if a
-       * whole sweep made no progress, idle (idle_ns: a JACL_WAIT_NS tick lets wall-clock advance
-       * toward their deadlines) before sweeping again — a cooperative wait, never a busy spin. */
+      long min_ns = -1;
+      if (jacl_wait_head) {
+        slock();
+        int woke = sched_poll_timers_locked(self, 0, &min_ns);
+        sunlock();
+        if (woke) { pool_wake(); continue; }
+      }
       if (jacl_blocked_head[self]) {
         int progressed = repoll_blocked(self);
         if (is_main && __vm_atomic_load32(&jp(jacl_root_job)[0]) == JACL_JOB_DONE) break;
         if (__vm_atomic_load32(&jacl_pool_shutdown)) break;
         if (!progressed && jacl_blocked_head[self]) {
-          long ns = idle_ns(self);
+          long ns = (min_ns >= 0 && min_ns < JACL_WAIT_NS) ? min_ns : JACL_WAIT_NS;
           jacl_running_job[self] = 0;             /* idle: hold no root */
-          idle_wait(ns, ev);
+          int timed_out = idle_wait(ns, ev);
+          if (timed_out && ns > 0 && jacl_wait_head) {
+            slock();
+            int woke = sched_poll_timers_locked(self, ns, 0);
+            sunlock();
+            if (woke) pool_wake();
+          }
         }
         continue;
       }
       if (__vm_atomic_load32(&jacl_pool_shutdown)) break;
       jacl_running_job[self] = 0;                 /* idle: hold no root */
-      idle_wait(-1, ev);
+      int timed_out = idle_wait(min_ns, ev);
+      if (timed_out && min_ns > 0 && jacl_wait_head) {
+        slock();
+        int woke = sched_poll_timers_locked(self, min_ns, 0);
+        sunlock();
+        if (woke) pool_wake();
+      }
       continue;
     }
     long out;
-    int oc = resume_job(job, &out);               /* 0=returned, 1=await, 2=skip, 3=VM-wait-parked */
-    if (oc == 3) {                                /* sleep etc.: defer to the blocked-fiber list */
+    int oc = resume_job(job, &out);               /* 0=returned, 1=await/wait/ctl, 2=skip, 3=VM-park */
+    if (oc == 3) {                                /* foreign/C-ABI VM wait: fallback list */
       slock();
       job_set(job, 12, (long)jacl_blocked_head[self]);
       jacl_blocked_head[self] = job;
       sunlock();
     } else {
       finish_job_outcome(job, oc, out);
-      /* A job-control point may only have yielded the job's slice (jacl_loop_point): re-poll the
-       * parked fibers before it runs again, or a job that never parks starves them (#218). */
-      if (oc == 1 && out == JACL_SCHED_CTL && jacl_blocked_head[self]) repoll_blocked(self);
+      /* A job-control point may only have yielded the job's slice (jacl_loop_point): drain the
+       * notification and check timers/parked fibers so a compute loop never starves them (#218). */
+      if (oc == 1 && out == JACL_SCHED_CTL) {
+#ifdef JACL_UNIR
+        if (jacl_wait_head) (void)vat_wait_idle_ex(0);
+#endif
+        if (jacl_wait_head) {
+          slock();
+          int woke = sched_poll_timers_locked(self, 0, 0);
+          sunlock();
+          if (woke) pool_wake();
+        }
+        if (jacl_blocked_head[self]) repoll_blocked(self);
+      }
     }
     if (is_main && __vm_atomic_load32(&jp(jacl_root_job)[0]) == JACL_JOB_DONE) break;
   }
@@ -810,6 +999,7 @@ static void sched_init(void) {
   jacl_pool_workers = nw < 1 ? 1 : nw > JACL_SCHED_MAX_WORKERS ? JACL_SCHED_MAX_WORKERS : (int)nw;
   jacl_sched_lock = 0; jacl_pool_event = 0; jacl_pool_shutdown = 0;
   jacl_pool_started = 0; jacl_pool_nthreads = 0; jacl_owner_rr = 0;
+  jacl_wait_head = 0; jacl_suspended_head = 0;
   for (int w = 0; w < JACL_SCHED_MAX_WORKERS; w++) { jacl_rq_head[w] = 0; jacl_rq_count[w] = 0; jacl_running_job[w] = 0; jacl_blocked_head[w] = 0; }
 }
 
@@ -842,6 +1032,8 @@ void jacl_sched_mark_roots(void) {
       jacl_gc_mark(jaclrt_from_ptr(JACL_TAG_STREAM, b));   /* VM-wait-parked fibers awaiting re-poll */
   }
   if (jacl_root_job) jacl_gc_mark(jaclrt_from_ptr(JACL_TAG_STREAM, jacl_root_job));
+  for (JaclObj *b = jacl_wait_head; b; b = (JaclObj *)job_get(b, 12))
+    jacl_gc_mark(jaclrt_from_ptr(JACL_TAG_STREAM, b));     /* scheduler-owned waits (#270 slice 2) */
   for (JaclObj *b = jacl_suspended_head; b; b = (JaclObj *)job_get(b, 12))
     jacl_gc_mark(jaclrt_from_ptr(JACL_TAG_STREAM, b));
   jacl_gc_mark(jacl_cancelled_err);
@@ -940,14 +1132,68 @@ static JaclObj *ctl_job(void) {
   return here - base < sz ? j : 0;
 }
 
-#ifdef JACL_UNIR
-/* #219 — the running job is about to park waiting on the vat's notification, for `us` µs (-1:
- * as long as it takes), or is back from it (0): its worker, idle, waits on the notification for
- * it rather than re-polling it in ticks (idle_ns). Off a job's own fiber nothing is marked, and
- * the fiber is re-polled in ticks. */
-static void jacl_event_wait(int32_t us) {
+/* Scheduler-owned wait primitives (#270 slice 2): fibers register a deadline, event sequence, or
+ * lock word on their job and suspend via JACL_SCHED_WAIT instead of parking on __vm_wait32. The
+ * worker loop sleeps once on the vat's notification (or pool event) until an event or the earliest
+ * deadline, with zero repoll_blocked / 1 ms ticks. */
+static int64_t sched_add_ns(int64_t now, long delta) {
+  return delta > (int64_t)(INT64_MAX - now) ? INT64_MAX : now + (int64_t)delta;
+}
+
+static int jacl_sched_wait_timer(long timeout_ns) {
   JaclObj *j = ctl_job();
-  if (j) jp(j)[25] = us;
+  if (!j) return 0;
+  if (timeout_ns <= 0 || (__vm_atomic_load32(&jp(j)[24]) & JACL_CTL_CANCEL)) return 1;
+  int64_t now = jacl_clock_now_ns();
+#ifdef JACL_UNIR
+  /* Option A: when "clock" is not granted and a Unir notification is active, continuous external
+   * badges (e.g. a streaming pipeline) can wake idle_wait before a relative timeout expires.
+   * Fall back to TEMEN's kernel-timed wait on the cancel word in that unendowed case; with
+   * "clock" granted, JACL_WAIT_ABS handles every timer on the scheduler with zero ticks. */
+  if (now < 0 && vat_has_note()) return 0;
+#endif
+  int wf = JACL_WAIT_TIMER | JACL_WAIT_CANCEL;
+  int64_t dl = (int64_t)timeout_ns;
+  if (now >= 0) { wf |= JACL_WAIT_ABS; dl = sched_add_ns(now, timeout_ns); }
+  jp(j)[25] = wf;
+  jp(j)[36] = 0;
+  job_set(j, 38, dl);
+  job_set(j, 40, 0);
+  (void)__vm_fiber_suspend(JACL_SCHED_WAIT);
+  return 1;
+}
+
+static void jacl_sched_wait_word(int32_t *word, int32_t expected, int cancellable) {
+  JaclObj *j = ctl_job();
+  if (!j) { (void)__vm_wait32(word, expected, -1); return; }
+  jp(j)[25] = JACL_WAIT_WORD | (cancellable ? JACL_WAIT_CANCEL : 0);
+  jp(j)[36] = expected;
+  job_set(j, 38, -1);
+  job_set(j, 40, (long)(uintptr_t)word);
+  (void)__vm_fiber_suspend(JACL_SCHED_WAIT);
+}
+
+#ifdef JACL_UNIR
+/* Waits on the scheduler until jacl_unir_events moves from `seen`, a job-control request arrives,
+ * or `timeout_ns` passes (<0: unbounded). Returns 0 if woken, 2 if timed out, or -1 off a job
+ * fiber (caller falls back to __vm_wait32). */
+static int jacl_sched_wait_event(int32_t seen, long timeout_ns) {
+  JaclObj *j = ctl_job();
+  if (!j) return -1;
+  if (timeout_ns == 0) return __vm_atomic_load32(&jacl_unir_events) != seen ? 0 : 2;
+  int wf = JACL_WAIT_EVENT;
+  int64_t dl = -1;
+  if (timeout_ns > 0) {
+    int64_t now = jacl_clock_now_ns();
+    wf |= JACL_WAIT_TIMER;
+    if (now >= 0) { wf |= JACL_WAIT_ABS; dl = sched_add_ns(now, timeout_ns); }
+    else dl = (int64_t)timeout_ns;
+  }
+  jp(j)[25] = wf;
+  jp(j)[36] = seen;
+  job_set(j, 38, dl);
+  job_set(j, 40, 0);
+  return (int)__vm_fiber_suspend(JACL_SCHED_WAIT);
 }
 #endif
 
@@ -1111,9 +1357,22 @@ static JaclVal job_request(JaclVal fut, int bit) {
   if (live) {
     int f = __vm_atomic_load32(&jp(j)[24]);
     if (bit == JACL_CTL_SUSPEND) {
-      __vm_atomic_store32(&jp(j)[24], f | JACL_CTL_SUSPEND);
+      int nf = f | JACL_CTL_SUSPEND;
+      if (jp(j)[25] & JACL_WAIT_EVENT) {         /* event waiter: wake to disarm and suspend */
+        list_unlink(&jacl_wait_head, j);
+        jp(j)[25] = 0;
+        job_set(j, 38, -1);
+        job_set(j, 40, 0);
+        job_set(j, 10, 0);
+        nf |= JOB_CLEANUP;
+        __vm_atomic_store32(&jp(j)[24], nf);
+        rq_push(j);
+      } else {
+        __vm_atomic_store32(&jp(j)[24], nf);
+      }
     } else if (bit == JACL_CTL_CANCEL) {
-      __vm_atomic_store32(&jp(j)[24], f | JACL_CTL_CANCEL);
+      int nf = f | JACL_CTL_CANCEL;
+      __vm_atomic_store32(&jp(j)[24], nf);
       JaclObj *target = (JaclObj *)job_get(j, 26);
       if (f & JOB_HELD) {                        /* suspended: end it where it waits */
         list_unlink(&jacl_suspended_head, j);
@@ -1122,6 +1381,17 @@ static JaclVal job_request(JaclVal fut, int bit) {
         list_unlink((JaclObj **)(jp(target) + 14), j);
         job_set(j, 26, 0);
         job_cancel_now(j);
+      } else if (jp(j)[25] & (JACL_WAIT_EVENT | JACL_WAIT_CANCEL)) {
+        /* scheduler waiter: wake (with JOB_CLEANUP if event-armed) so it disarms and exits */
+        int wf = jp(j)[25];
+        list_unlink(&jacl_wait_head, j);
+        jp(j)[25] = 0;
+        job_set(j, 38, -1);
+        job_set(j, 40, 0);
+        job_set(j, 10, 0);
+        if (wf & JACL_WAIT_EVENT)
+          __vm_atomic_store32(&jp(j)[24], nf | JOB_CLEANUP);
+        rq_push(j);
       }
     } else {                                     /* resume */
       __vm_atomic_store32(&jp(j)[24], f & ~(JACL_CTL_SUSPEND | JOB_HELD));

@@ -312,26 +312,29 @@ static int32_t jacl_job_stirs;
 
 /* job-wait's wait, `left` ns (negative: no bound): JACL_TRUE once a home, a region or a service
  * has something, or a task wrote or ended; JACL_FALSE once `left` passed. Each wake looks again,
- * so one meant for another fiber (another service's event) waits on. A bounded park is at most a
- * slice (JACL_UNIR_SLICE_NS), as `service-event`'s is. */
+ * so one meant for another fiber (another service's event) waits on. Uses exact host deadlines
+ * when "clock" is granted (#270 slice 2, Option A). */
 static JaclVal job_wait(int64_t left) {
   uint8_t armed[JOB_ENDS] = {0};
+  JaclWaitBudget bud = vat_budget_begin((long)left);
   for (;;) {
     int32_t seen = __vm_atomic_load32(&jacl_unir_events);
     if (__vm_atomic_load32(&jacl_unir_stirs) != jacl_job_stirs) return JACL_TRUE;
+    long rem = vat_budget_rem(&bud);
     unir_vat *vat = vat_take();
     int all = vat ? job_arm(vat, armed) : 0;
-    if (!all || !left) job_disarm(vat, armed);
+    if (!all || !rem) job_disarm(vat, armed);
     vat_give();
     if (!all) return JACL_TRUE;
-    if (!left) return JACL_FALSE;
-    long ns = left < 0 ? -1 : left > JACL_UNIR_SLICE_NS ? JACL_UNIR_SLICE_NS : (long)left;
-    int w = vat_await(seen, ns, ns < 0 ? -1 : (int32_t)(ns / 1000 + 1));
+    if (!rem) return JACL_FALSE;
+    long ns = rem < 0 ? -1
+            : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+    int w = vat_await(seen, ns);
+    vat_budget_after(&bud, w, ns);
     vat = vat_take();
     job_disarm(vat, armed);
     vat_give();
     jacl_ctl_point();   /* a waiting job can be cancelled or suspended */
-    if (w == 2 && left > 0) left = left > ns ? left - ns : 0;
   }
 }
 
@@ -339,7 +342,7 @@ static JaclVal job_wait(int64_t left) {
 JaclVal jacl_job_wait(JaclVal nsv) {
   int64_t left = 0;
   if (!jacl_int_val_checked(nsv, &left)) return chan_err("job-wait: NS is not an integer");
-  if (!jacl_unir_note)
+  if (!jacl_unir_note_named)
     return chan_err("job-wait: no home, region or service waits on the vat's notification");
   JaclVal r = job_wait(left);
   /* What the program sees next starts here: it looks at what it holds after this returns. */

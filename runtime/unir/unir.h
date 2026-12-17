@@ -152,6 +152,12 @@ uint32_t unir_producer_ended(const unir_producer *p);
 /* Observes the consumer without writing and returns `unir_producer_ended`: how a producer with
  * nothing to write learns that its reader cancelled or severed (job control). */
 uint32_t unir_producer_poll(unir_producer *p);
+/* Arms `p` for a wait on a notification (§16, #740): 1 if it armed, 0 if credit/space or end is
+ * already ready (do not wait), or an edge error. unir_producer_disarm before its next use. */
+int64_t unir_producer_arm(unir_producer *p);
+int64_t unir_producer_disarm(unir_producer *p);
+/* Wires `p` to signal `post` (a post-only notification badge capability) when waking its consumer. */
+int64_t unir_producer_wake_via(unir_producer *p, int64_t post);
 void unir_producer_free(unir_producer *p);
 
 /* Maps the edge region `cap`, attaches as its consumer, and grants the first credit. */
@@ -171,6 +177,12 @@ int64_t unir_consumer_suspend(unir_consumer *c);
 int64_t unir_consumer_resume(unir_consumer *c);
 int64_t unir_consumer_sever(unir_consumer *c, uint32_t cause);
 uint32_t unir_consumer_ended(const unir_consumer *c);
+/* Arms `c` for a wait on a notification (§16, #740): 1 if it armed, 0 if a frame or end is
+ * already ready (do not wait), or an edge error. unir_consumer_disarm before its next use. */
+int64_t unir_consumer_arm(unir_consumer *c);
+int64_t unir_consumer_disarm(unir_consumer *c);
+/* Wires `c` to signal `post` (a post-only notification badge capability) when waking its producer. */
+int64_t unir_consumer_wake_via(unir_consumer *c, int64_t post);
 void unir_consumer_free(unir_consumer *c);
 
 /* Typed edges (unir spec §3, issues #41, #43), over a schema: unir_store.h's `unir_schema`. */
@@ -203,17 +215,28 @@ unir_schema *unir_agreement_schema(const unir_agreement *a);
  * received on it (decision 99; #417). Returns 0, or -1 if `a` is NULL. */
 int64_t unir_agreement_from_ancestor(unir_agreement *a);
 
-/* Notifications (unir spec §16, decision 56; issue #208). unir_notification_open: the
- * notification the vat was endowed with under `name`, mapped, for the vat's life; NULL if there is
- * none. A session's activator gives its shell one (`n`), which its pane's events signal
- * while the pane is armed (unir_service_arm). unir_notification_wait takes the badges signalled
- * since the last wait into `*badges` (if not NULL), waiting up to `timeout_ns` (negative: as long
- * as it takes) while there are none: 0 only once the timeout has passed (unir decision #432.2).
- * It returns 0 or UNIR_ESUBSTRATE. A wait takes every
- * badge, so a notification has one waiter at a time. unir_notification_signal signals `badge`
- * (nonzero, else UNIR_EINVALID), waking the waiter: how a vat's own tasks wake the one waiting.
- * Neither takes the vat, as an end's operations do not: a runtime waits while its tasks use it. */
+/* Notifications (unir spec §16, decision 56; issue #208, #740).
+ * Reserved badges signalled by unir itself (mirroring `unir-ns`): callers minting their own
+ * internal wake badges should choose bits disjoint from these. */
+#define UNIR_EDGE_BADGE 0x0000000000000001ULL
+#define UNIR_END_BADGE  0x4000000000000000ULL
+#define UNIR_NS_BADGE   0x8000000000000000ULL
+
+/* unir_notification_open: the notification the vat was endowed with under `name`, mapped, for the
+ * vat's life; NULL if there is none. unir_notification_create: creates and maps a fresh
+ * notification owned by `vat` (for vats without an endowed `n`). unir_notification_cap: `n`'s
+ * capability index. unir_notification_badge: mints a post-only capability signalling `badge`
+ * (nonzero) on `n`. unir_notification_wait takes the badges signalled since the last wait into
+ * `*badges` (if not NULL), waiting up to `timeout_ns` (negative: as long as it takes) while there
+ * are none: 0 only once the timeout has passed (unir decision #432.2). It returns 0 or
+ * UNIR_ESUBSTRATE. A wait takes every badge, so a notification has one waiter at a time.
+ * unir_notification_signal signals `badge` (nonzero, else UNIR_EINVALID), waking the waiter: how a
+ * vat's own tasks wake the one waiting. Wait and signal take no vat, as an end's operations do
+ * not: a runtime waits while its tasks use it. */
 unir_notification *unir_notification_open(unir_vat *vat, const char *name, uint64_t name_len);
+unir_notification *unir_notification_create(unir_vat *vat);
+int64_t unir_notification_cap(const unir_notification *n);
+int64_t unir_notification_badge(unir_vat *vat, const unir_notification *n, uint64_t badge);
 int64_t unir_notification_wait(unir_notification *n, int64_t timeout_ns, uint64_t *badges);
 int64_t unir_notification_signal(unir_notification *n, uint64_t badge);
 

@@ -508,3 +508,104 @@ fn single_threaded_runtime_admits_whole_program_wasm_emit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// jacl_impl#270 slice 2: scheduler-owned timers (Option A: exact `JACL_WAIT_ABS` when "clock"
+/// is granted, relative subtraction otherwise) and notification-armed `[channel]` read/write
+/// waits, including immediate cancellation of both without wedging the channel's `busy` flag.
+#[test]
+fn scheduler_owned_timers_and_armable_channel_waits() {
+    let dir = std::env::temp_dir().join(format!("jacl_sched_waits_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let prog = dir.join("sched_waits.jacl");
+    std::fs::write(
+        &prog,
+        r#"# mode: concurrent
+proc main {} {
+  # 1. Three concurrent timers complete in deadline order (0.01 < 0.04 < 0.08).
+  def order [atom [vec]]
+  def t_slow [spawn { sleep 0.08; swap $order [\ vec-push $it "slow"]; 0 }]
+  def t_fast [spawn { sleep 0.01; swap $order [\ vec-push $it "fast"]; 0 }]
+  def t_mid  [spawn { sleep 0.04; swap $order [\ vec-push $it "mid"];  0 }]
+  await $t_slow
+  await $t_fast
+  await $t_mid
+  def got [deref $order]
+  assert [== $got [vec "fast" "mid" "slow"]]
+
+  # 2. Cancel wakes a long scheduler-owned sleep, a blocked armable channel read, and a
+  #    blocked armable channel write at once, leaving the channel ends usable afterwards.
+  def {w1, r1} [channel 2]
+  def {w2, r2} [channel 1]
+  write $w2 "fill"
+  def f_sleep [spawn { sleep 30; 0 }]
+  def f_read  [spawn { read $r1 16 }]
+  def f_write [spawn { write $w2 "blocked" }]
+  sleep 0.01
+  assert [cancel $f_sleep]
+  assert [cancel $f_read]
+  assert [cancel $f_write]
+  assert [== [error-val [await $f_sleep]] "cancelled"]
+  assert [== [error-val [await $f_read]] "cancelled"]
+  assert [== [error-val [await $f_write]] "cancelled"]
+
+  # Channel ends must not be wedged after cancelling a blocked reader/writer.
+  write $w1 "ok"
+  def b1 [read $r1 16]
+  assert [== [buf-string $b1] "ok"]
+  def b2 [read $r2 16]
+  assert [== [buf-string $b2] "fill"]
+  close $w1
+  close $r1
+  close $w2
+  close $r2
+  print "sched-waits ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write sched_waits.jacl");
+
+    let clock_cap = || {
+        host_cap(|_, _, _| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as i64)
+        })
+    };
+
+    // Case A: with "clock" capability granted (JACL_WAIT_ABS exact deadlines).
+    let t0 = std::time::Instant::now();
+    let (ret_clk, out_clk) = run_jacl_with_caps(&prog, &[("clock", clock_cap())]);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(30),
+        "with-clock run took {:?} (cancel failed to wake 30s sleep?)",
+        t0.elapsed()
+    );
+    assert_eq!(
+        ret_clk & 0xFFFFFFFF,
+        0,
+        "with-clock returned 0x{:016x}, stdout={out_clk:?}",
+        ret_clk as u64
+    );
+    assert_eq!(out_clk.trim(), "sched-waits ok");
+
+    // Case B: without "clock" capability (Option A relative timeout fallback).
+    let t1 = std::time::Instant::now();
+    let (ret_noclk, out_noclk) = run_jacl_with_caps(&prog, &[]);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(30),
+        "no-clock run took {:?} (cancel failed to wake 30s sleep?)",
+        t1.elapsed()
+    );
+    assert_eq!(
+        ret_noclk & 0xFFFFFFFF,
+        0,
+        "no-clock returned 0x{:016x}, stdout={out_noclk:?}",
+        ret_noclk as u64
+    );
+    assert_eq!(out_noclk.trim(), "sched-waits ok");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

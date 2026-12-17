@@ -897,14 +897,15 @@ JaclVal jacl_box_cas(JaclVal b, JaclVal cur, JaclVal nv) {
 #endif
 }
 JaclVal jacl_is_box_v(JaclVal v) { return jaclrt_bool(jaclrt_type_index(v) == 0x0B); }
-/* [sleep S] — S seconds (i32 or f32): one wait to the deadline, on the running task's cancel word
- * (sched.c), so a cancel ends it at once. A suspend holds the task at the job-control point after
- * it, so the sleep keeps its deadline. The wait parks the fiber, not its worker, which answers
- * stop-the-world requests meanwhile. */
+/* [sleep S] — S seconds (i32 or f32): one scheduler-owned wait to the deadline (#270 slice 2),
+ * woken immediately on cancel. A suspend holds the task at the job-control point after it, so the
+ * sleep keeps its deadline. Off a job fiber (non-concurrent main or generator), falls back to a
+ * direct __vm_wait32 on the cancel word. */
 #ifndef JACL_SINGLE_THREADED
 int __vm_wait32(void *p, int expected, long timeout_ns);
+static int jacl_sched_wait_timer(long timeout_ns);
 #endif
-/* A word nothing moves, for a wait that only its timeout ends (io.c's poll of stdin). */
+/* A word nothing moves, for a bare non-fiber timed wait fallback. */
 static int32_t jacl_sleep_word;
 
 /* ---- `[timeout D { body }]` — a cooperative deadline over a body's sleeping ----
@@ -950,8 +951,10 @@ JaclVal jacl_sleep(JaclVal secs) {
 #ifndef JACL_SINGLE_THREADED
   if (total > 0) {
     jacl_ctl_point();                            /* stopped or cancelled before it sleeps */
-    int32_t *cancelled = jacl_cancel_word();
-    if (!__vm_atomic_load32(cancelled)) (void)__vm_wait32(cancelled, 0, total);
+    if (!jacl_sched_wait_timer(total)) {
+      int32_t *cancelled = jacl_cancel_word();
+      if (!__vm_atomic_load32(cancelled)) (void)__vm_wait32(cancelled, 0, total);
+    }
     jacl_ctl_point();                            /* ... or while it slept */
   }
 #else
