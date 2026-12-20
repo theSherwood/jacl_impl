@@ -148,24 +148,45 @@ fn cmd_run(args: &[String]) -> ! {
         .into_iter()
         .collect();
 
-    // Stage 4 PIC path (#334): compile only the user program and dynamically link against cached
-    // `libjaclrt_core` when running a pure-core script without host fs/exec grants or `--static`.
-    let uses_unir = jacl_runtime_harness::program_uses_unir(&program);
+    // Stage 4 PIC path (#334, #352, #353): compile only the user program and dynamically link
+    // against persistent CodeDir v5 cached `libtemen_gc` + (`unir_cabi` +) `libjaclrt*`. Only
+    // `--static` and programs importing the `t_*` extern test catalog use the static escape hatch.
     let has_extern_cat = program.imports.iter().any(|i| i.name.starts_with("t_"));
-    let can_pic = !force_static
-        && !uses_unir
-        && !has_extern_cat
-        && matches!(grant, FsGrant::None)
-        && exec_allow.is_none();
+    let can_pic = !force_static && !has_extern_cat;
     if force_pic || can_pic {
         let engine = if bytecode || interp {
             jacl_runtime_harness::pic::PicEngine::Bytecode
         } else {
             jacl_runtime_harness::pic::PicEngine::Cranelift
         };
-        let mut cache = jacl_runtime_harness::pic::PicLibraryCache::new();
+        let fs_handler = match &grant {
+            FsGrant::None => None,
+            FsGrant::Root(dir) => {
+                std::fs::create_dir_all(dir.join("tmp"))
+                    .unwrap_or_else(|e| die(&format!("--fs-root {}: {e}", dir.display())));
+                Some(temen_run::fs::host_fs_cap_handler(dir.clone()))
+            }
+            FsGrant::Image(file) => {
+                let bytes = std::fs::read(file)
+                    .unwrap_or_else(|e| die(&format!("--fs-image {}: {e}", file.display())));
+                let (files, dirs) = temen_run::fs::decode_image(&bytes)
+                    .unwrap_or_else(|e| die(&format!("--fs-image {}: {e}", file.display())));
+                Some(temen_fs::MemFsHandle::seeded(&files, &dirs).cap_handler())
+            }
+        };
+        let exec_handler = exec_allow.as_ref().map(|allow| {
+            let refs: Vec<&str> = allow.iter().map(String::as_str).collect();
+            temen_run::exec::host_exec_cap_handler(&refs)
+        });
+        let mut cache = jacl_runtime_harness::pic::PicLibraryCache::open_default();
+        let opts = jacl_runtime_harness::pic::PicRunOpts {
+            env: env_vars,
+            fs_handler,
+            exec_handler,
+            ..Default::default()
+        };
         let res = cache
-            .run_jacl_program(engine, &prog.to_string_lossy(), program, Vec::new(), env_vars)
+            .run_jacl_program_with_opts(engine, &prog.to_string_lossy(), program, opts)
             .unwrap_or_else(|e| die(&format!("pic run: {e:?}")));
         use std::io::Write;
         std::io::stdout().write_all(&res.stdout).ok();

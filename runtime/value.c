@@ -144,6 +144,14 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
       jv_put_le(e, at, jv_Value_Text, 1);
       jv_bytes(e, u, (const uint8_t *)str_data(v), str_obj(v)->len);
       return;
+    case 0x0B: {                                                        /* [box [Buf n u8]] (Type System v2) */
+      JaclVal inner = jacl_box_get(v);
+      if (jaclrt_type_index(inner) == 0x1E && fb_ndims(inner) == 1 && fb_code(inner) <= 1) {
+        jv_put(e, inner, at, depth);
+        return;
+      }
+      break;
+    }
     case 0x1E:                                                          /* [Buf n u8] */
       if (fb_ndims(v) == 1 && fb_code(v) <= 1) {
         jv_put_le(e, at, jv_Value_Bytes, 1);

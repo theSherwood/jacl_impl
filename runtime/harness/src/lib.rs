@@ -275,7 +275,10 @@ pub fn open_disk_code_cache() -> temen_run::JitCodeCache {
     CACHE
         .get_or_init(|| {
             let dir = harness_cache_dir().join("codedir");
-            temen_run::JitCodeCache::kept_in(&dir).unwrap_or_else(|_| temen_run::JitCodeCache::new())
+            temen_run::JitCodeCache::kept_in(&dir)
+                .unwrap_or_else(|_| temen_run::JitCodeCache::new())
+                .with_lazy(true)
+                .with_freezable(false)
         })
         .clone()
 }
@@ -596,43 +599,74 @@ pub(crate) fn clone_translated(t: &temen_llvm::Translated) -> temen_llvm::Transl
     }
 }
 
+pub(crate) fn translated_from_unit_wire(bytes: &[u8]) -> temen_llvm::Translated {
+    let module = temen_encode::decode_unit(bytes).expect("decode cached .temeno unit");
+    let exports = module.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
+    temen_llvm::Translated {
+        module,
+        entry_sp: 0,
+        exports,
+        data_symbols: Vec::new(),
+    }
+}
+
+pub(crate) fn load_or_build_unit_cache_wire(
+    key: &str,
+    build: impl FnOnce() -> temen_llvm::Translated,
+) -> std::sync::Arc<[u8]> {
+    let dir = harness_cache_dir();
+    let path = dir.join(format!("{key}.temeno"));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if temen_encode::scan_unit(&bytes).is_ok() {
+            return std::sync::Arc::from(bytes);
+        }
+    }
+    let t = build();
+    let encoded = temen_encode::encode_unit(&t.module);
+    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &encoded).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    std::sync::Arc::from(encoded)
+}
+
 pub(crate) fn load_or_build_unit_cache(
     key: &str,
     build: impl FnOnce() -> temen_llvm::Translated,
 ) -> temen_llvm::Translated {
-    let dir = harness_cache_dir();
-    let path = dir.join(format!("{key}.temeno"));
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(module) = temen_encode::decode_unit(&bytes) {
-            let exports = module.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
-            return temen_llvm::Translated {
-                module,
-                entry_sp: 0,
-                exports,
-                data_symbols: Vec::new(),
-            };
-        }
-    }
-    let t = build();
-    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
-    let encoded = temen_encode::encode_unit(&t.module);
-    if std::fs::write(&tmp, encoded).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-    t
+    let wire = load_or_build_unit_cache_wire(key, build);
+    translated_from_unit_wire(&wire)
 }
 
-pub fn translate_runtime() -> temen_llvm::Translated {
-    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
-    clone_translated(CACHE.get_or_init(|| {
+/// Raw `.temeno` wire bytes of the vendored `unir_cabi` unit (`runtime/unir/unir_cabi.temeno`)
+/// for zero-AST Stage 4 PIC replay (`#352`, `#353`).
+pub fn unir_cabi_wire() -> std::sync::Arc<[u8]> {
+    static WIRE: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(WIRE.get_or_init(|| {
+        let path = format!("{RUNTIME_DIR}/unir/unir_cabi.temeno");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        std::sync::Arc::from(bytes)
+    }))
+}
+
+/// Raw `.temeno` wire bytes of the Unir-enabled JACL runtime (`jaclrt`), cached on disk by source
+/// fingerprint for zero-AST Stage 4 PIC replay (`#352`, `#353`).
+pub fn runtime_wire() -> std::sync::Arc<[u8]> {
+    static WIRE: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(WIRE.get_or_init(|| {
         let rt_dir = std::path::Path::new(RUNTIME_DIR);
         let unir_dir = rt_dir.join("unir");
         let gc_asset = rt_dir.join("../vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
         let fp = fingerprint_inputs("jaclrt_unir_v2", &[rt_dir, &unir_dir], &[&gc_asset]);
-        load_or_build_unit_cache(&format!("jaclrt_unir_{fp}"), || {
+        load_or_build_unit_cache_wire(&format!("jaclrt_unir_{fp}"), || {
             translate_runtime_with(&["JACL_LINK_LIBTEMEN_GC"])
         })
     }))
+}
+
+pub fn translate_runtime() -> temen_llvm::Translated {
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    clone_translated(CACHE.get_or_init(|| translated_from_unit_wire(&runtime_wire())))
 }
 
 fn compile_core_unit(defines: &[&str]) -> temen_llvm::Translated {
@@ -657,18 +691,25 @@ fn compile_core_unit(defines: &[&str]) -> temen_llvm::Translated {
     t
 }
 
+/// Raw `.temeno` wire bytes of the pure-core JACL runtime (`jaclrt_core`), cached on disk by
+/// source fingerprint for zero-AST Stage 4 PIC replay (`#352`, `#353`).
+pub fn runtime_core_wire() -> std::sync::Arc<[u8]> {
+    static WIRE: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(WIRE.get_or_init(|| {
+        let rt_dir = std::path::Path::new(RUNTIME_DIR);
+        let gc_asset = rt_dir.join("../vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
+        let fp = fingerprint_inputs("jaclrt_core_v2", &[rt_dir], &[&gc_asset]);
+        load_or_build_unit_cache_wire(&format!("jaclrt_core_{fp}"), || {
+            compile_core_unit(&["JACL_LINK_LIBTEMEN_GC"])
+        })
+    }))
+}
+
 /// Translate the pure-core JACL runtime (`runtime/jaclrt.c` **without** `-DJACL_UNIR`, linked
 /// against TEMEN's `libtemen_gc`) as a link unit (`jacl_impl#250`, `#241`, `#339`).
 pub fn translate_runtime_core() -> temen_llvm::Translated {
     static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
-    clone_translated(CACHE.get_or_init(|| {
-        let rt_dir = std::path::Path::new(RUNTIME_DIR);
-        let gc_asset = rt_dir.join("../vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
-        let fp = fingerprint_inputs("jaclrt_core_v2", &[rt_dir], &[&gc_asset]);
-        load_or_build_unit_cache(&format!("jaclrt_core_{fp}"), || {
-            compile_core_unit(&["JACL_LINK_LIBTEMEN_GC"])
-        })
-    }))
+    clone_translated(CACHE.get_or_init(|| translated_from_unit_wire(&runtime_core_wire())))
 }
 
 /// Translate the single-threaded pure-core JACL runtime (`-DJACL_SINGLE_THREADED`, zero atomics,

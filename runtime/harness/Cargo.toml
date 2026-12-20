@@ -32,3 +32,4 @@ temen-run      = { path = "../../vendor/temen/crates/temen-run" }
 temen-encode   = { path = "../../vendor/temen/crates/temen-encode" }
 temen-opt      = { path = "../../vendor/temen/crates/temen-opt" }
 temen-wasm-jit = { path = "../../vendor/temen/crates/temen-wasm-jit" }
+temen-fs       = { path = "../../vendor/temen/crates/temen-fs" }

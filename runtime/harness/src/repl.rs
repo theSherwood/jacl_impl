@@ -139,7 +139,15 @@ pub fn translate_shell_runtime_with_exports(extra_exports: &[&str]) -> temen_llv
     let codegen = format!("{ROOT}/codegen");
 
     let rt = out("rt.ll");
-    let rt_flags = ["-DNDEBUG", "-DJACL_UNIR", "-DJACL_REPL", "-I", &runtime].map(String::from);
+    let rt_flags = [
+        "-DNDEBUG",
+        "-DJACL_UNIR",
+        "-DJACL_REPL",
+        "-DJACL_LINK_LIBTEMEN_GC",
+        "-I",
+        &runtime,
+    ]
+    .map(String::from);
     clang(
         &format!("{codegen}/selfhost/repl/repl_rt.c"),
         &rt,
@@ -225,11 +233,11 @@ pub fn translate_shell_runtime_with_exports(extra_exports: &[&str]) -> temen_llv
     t
 }
 
-/// The REPL-enabled runtime (jaclrt + Unir + compiler + REPL bridge), translated once per source
-/// fingerprint and cached both in-process and on disk (`#241`, `#249`).
-pub fn translate_shell_runtime() -> temen_llvm::Translated {
-    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
-    crate::clone_translated(CACHE.get_or_init(|| {
+/// Raw `.temeno` wire bytes of the REPL-enabled runtime (jaclrt + Unir + compiler + REPL bridge),
+/// cached on disk by source fingerprint for zero-AST Stage 4 PIC replay (`#352`, `#353`).
+pub fn shell_runtime_wire() -> std::sync::Arc<[u8]> {
+    static WIRE: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(WIRE.get_or_init(|| {
         let root = Path::new(ROOT);
         let rt = root.join("runtime");
         let unir = rt.join("unir");
@@ -238,14 +246,24 @@ pub fn translate_shell_runtime() -> temen_llvm::Translated {
         let repl_dir = cg.join("selfhost/repl");
         let staging_dir = cg.join("selfhost/macro_staging");
         let emit = cg.join("tests/emit_jacl.c");
+        let gc_asset = root.join("vendor/temen/crates/temen-runtime/assets/libtemen_gc.temeno");
         let fp = crate::fingerprint_inputs(
-            "jaclrt_repl_v1",
+            "jaclrt_repl_v2",
             &[&rt, &unir, &src, &cg, &repl_dir, &staging_dir],
-            &[&emit],
+            &[&emit, &gc_asset],
         );
-        crate::load_or_build_unit_cache(&format!("jaclrt_repl_{fp}"), || {
+        crate::load_or_build_unit_cache_wire(&format!("jaclrt_repl_{fp}"), || {
             translate_shell_runtime_with_exports(&[])
         })
+    }))
+}
+
+/// The REPL-enabled runtime (jaclrt + Unir + compiler + REPL bridge), translated once per source
+/// fingerprint and cached both in-process and on disk (`#241`, `#249`).
+pub fn translate_shell_runtime() -> temen_llvm::Translated {
+    static CACHE: std::sync::OnceLock<temen_llvm::Translated> = std::sync::OnceLock::new();
+    crate::clone_translated(CACHE.get_or_init(|| {
+        crate::translated_from_unit_wire(&shell_runtime_wire())
     }))
 }
 

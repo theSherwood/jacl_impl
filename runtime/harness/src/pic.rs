@@ -1,16 +1,24 @@
-//! Stage 4 compile-once PIC shared library cache for JACL guests (`jacl_impl#304`, `temen#3192`).
+//! Stage 4 compile-once PIC shared library cache for JACL guests (`jacl_impl#304`, `#352`, `#353`).
 //!
-//! Compiles shared runtime/library `LinkUnit`s (`libjaclrt`, `libtemen_alloc`, `libunir_core`,
-//! `libunir_fs`, `libunir_ui`) **once** per engine into domain-independent PIC [`CompiledLibrary`]
-//! artifacts and dynamically links guest modules against them via per-domain GOTs so executable
-//! code pages are shared (`CompiledLibrary::shares_code`) with zero per-domain recompilation.
+//! Compiles shared runtime/library `.temeno` units (`libtemen_alloc`, `libtemen_gc`,
+//! `libjaclrt_core`, `libjaclrt`, `libjaclrt_repl`, `unir_cabi`) **once** per engine into
+//! domain-independent PIC [`CompiledLibrary`] artifacts — backed by temen's persistent on-disk
+//! `CodeDir v5` and zero-AST wire PIC replay (`temen#3458`, `#3470`, `#3478`) — and dynamically
+//! links guest modules against them via per-domain GOTs so executable code pages are shared
+//! (`CompiledLibrary::shares_code`) with zero per-domain recompilation.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use temen_ir::{LinkUnit, Module};
+use temen_ir::{cap_id, LinkUnit, Module};
 use temen_runtime::{
-    compile_library_bytecode, compile_library_cranelift, link_libraries, link_libraries_closed,
-    BuildError, CompiledLibrary, LibraryLinkError, LinkedProgram,
+    compile_library_bytecode, compile_library_cranelift_with_opts,
+    compile_library_from_wire_bytecode, compile_library_from_wire_cranelift_with_opts,
+    link_libraries, link_libraries_closed, BuildError, CapHandler, CapRouter, CodeDir,
+    CompiledLibrary, GrantKind, InitialGrant, JitGrantConfig, LibraryCompileOpts,
+    LibraryLinkError, LinkedProgram, RunConfig, RunMode, StdPowerbox, LIBTEMEN_ALLOC_BYTES,
+    LIBTEMEN_GC_BYTES,
 };
 
 /// Execution engine used when compiling Stage 4 PIC libraries.
@@ -20,6 +28,56 @@ pub enum PicEngine {
     Cranelift,
     /// Portable bytecode PIC code (`CompiledLibrary::Bytecode`).
     Bytecode,
+}
+
+/// Runtime library stack dynamically linked behind a JACL guest program (`#353`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PicRuntimeProfile {
+    /// Automatically select `Unir` if the program imports `unir_*` symbols, else `Core`.
+    #[default]
+    Auto,
+    /// Pure language core (`libtemen_gc` + `libjaclrt_core`).
+    Core,
+    /// Unir-layered runtime (`libtemen_gc` + `unir_cabi` + `libjaclrt`).
+    Unir,
+    /// REPL/shell runtime (`libtemen_gc` + `unir_cabi` + `libjaclrt_repl` + §22 `Jit`).
+    Repl,
+}
+
+/// Options for running a JACL program dynamically linked against Stage 4 PIC libraries (`#353`).
+pub struct PicRunOpts {
+    pub stdin: Vec<u8>,
+    pub env: Vec<Vec<u8>>,
+    pub profile: PicRuntimeProfile,
+    /// Optional confined filesystem capability (`fs` grant, e.g. `host_fs_cap_handler` or `MemFsHandle::cap_handler`).
+    pub fs_handler: Option<Arc<dyn CapHandler>>,
+    /// Optional allowlisted subprocess capability (`exec` grant, e.g. `host_exec_cap_handler`).
+    pub exec_handler: Option<Arc<dyn CapHandler>>,
+    /// Additional named host capability handlers routed on `cap_id::GUEST_IMPL_BASE`.
+    pub host_caps: Vec<(String, Arc<dyn CapHandler>)>,
+    /// Additional non-host [`InitialGrant`]s (e.g. `Instantiator`, `LinkedProgram`, `BudgetLimits`).
+    pub extra_grants: Vec<InitialGrant>,
+    /// Optional §22 `Jit` dispatch-table reservation (`log2` slots). Defaults to `Some(10)` for
+    /// `PicRuntimeProfile::Repl` and `None` otherwise.
+    pub jit_table_log2: Option<u8>,
+    /// Execution mode (default: `RunMode::Cooperative`).
+    pub mode: RunMode,
+}
+
+impl Default for PicRunOpts {
+    fn default() -> Self {
+        Self {
+            stdin: Vec::new(),
+            env: Vec::new(),
+            profile: PicRuntimeProfile::Auto,
+            fs_handler: None,
+            exec_handler: None,
+            host_caps: Vec::new(),
+            extra_grants: Vec::new(),
+            jit_table_log2: None,
+            mode: RunMode::Cooperative,
+        }
+    }
 }
 
 /// Errors raised while compiling or dynamically linking Stage 4 PIC libraries.
@@ -64,11 +122,20 @@ pub const LIB_TEMEN_ALLOC: &str = "libtemen_alloc";
 /// Canonical Stage 4 PIC library name for Temen's shared non-moving GC (`temen#3427`).
 pub const LIB_TEMEN_GC: &str = "libtemen_gc";
 
+/// Canonical Stage 4 PIC library name for the Unir C ABI (`unir_cabi.temeno`).
+pub const LIB_UNIR_CABI: &str = "unir_cabi";
+
 /// Canonical Stage 4 PIC library name for the JACL runtime (`jacl_impl#250`).
 pub const LIB_JACLRT: &str = "libjaclrt";
 
 /// Canonical Stage 4 PIC library name for the pure-core JACL runtime (`jacl_impl#241`, `#334`).
 pub const LIB_JACLRT_CORE: &str = "libjaclrt_core";
+
+/// Canonical Stage 4 PIC library name for the REPL/shell JACL runtime (`jacl_impl#353`).
+pub const LIB_JACLRT_REPL: &str = "libjaclrt_repl";
+
+/// Default §22 `Jit` dispatch-table reservation (`2^10 = 1024` slots) for Stage 4 PIC REPL vats.
+pub const PIC_REPL_JIT_TABLE_LOG2: u8 = 10;
 
 /// Output captured from running a JACL program dynamically linked against Stage 4 PIC `libjaclrt`.
 #[derive(Debug)]
@@ -80,23 +147,97 @@ pub struct PicRunOutput {
     pub fault_addr: Option<u64>,
 }
 
-/// Host-side compile-once cache of Stage 4 PIC [`CompiledLibrary`] artifacts keyed by name.
-#[derive(Default)]
+/// Host-side compile-once cache of Stage 4 PIC [`CompiledLibrary`] artifacts keyed by name,
+/// optionally backed by temen's persistent on-disk `CodeDir v5` (`#352`, `temen#3458`, `#3470`).
 pub struct PicLibraryCache {
     cranelift: BTreeMap<String, CompiledLibrary>,
     bytecode: BTreeMap<String, CompiledLibrary>,
+    code_dir: Option<CodeDir>,
+    lazy: bool,
+    freezable: bool,
     compiles: u64,
+    disk_replays: u64,
+}
+
+impl Default for PicLibraryCache {
+    fn default() -> Self {
+        Self {
+            cranelift: BTreeMap::new(),
+            bytecode: BTreeMap::new(),
+            code_dir: None,
+            lazy: false,
+            freezable: true,
+            compiles: 0,
+            disk_replays: 0,
+        }
+    }
 }
 
 impl PicLibraryCache {
-    /// Creates an empty PIC library cache.
+    /// Creates an empty in-memory PIC library cache.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Total number of compilations performed (cache hits do not increment this counter).
+    /// Creates a PIC library cache backed by temen's persistent on-disk `CodeDir v5` (`#352`) so
+    /// validated Cranelift PIC machine code replays across processes with zero recompilation.
+    pub fn kept_in(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let code_dir = CodeDir::open(dir)?;
+        Ok(Self {
+            code_dir: Some(code_dir),
+            lazy: true,
+            freezable: false,
+            ..Self::default()
+        })
+    }
+
+    /// Opens the default persistent `CodeDir v5` under `harness_cache_dir()/codedir` (lazy,
+    /// non-freezable), falling back to an in-memory cache if the directory cannot be opened.
+    pub fn open_default() -> Self {
+        let dir = crate::harness_cache_dir().join("codedir");
+        Self::kept_in(dir).unwrap_or_else(|_| Self::new().with_lazy(true).with_freezable(false))
+    }
+
+    /// Enables or disables lazy per-function Cranelift compilation and sparse `CodeDir` persistence.
+    pub fn with_lazy(mut self, lazy: bool) -> Self {
+        self.lazy = lazy;
+        self
+    }
+
+    /// Enables or disables §12 freeze stubs at safepoints (`false` cuts code size ~3×).
+    pub fn with_freezable(mut self, freezable: bool) -> Self {
+        self.freezable = freezable;
+        self
+    }
+
+    /// Total number of compilations performed (in-process cache hits and `CodeDir` disk replays do
+    /// not increment this counter).
     pub fn compile_count(&self) -> u64 {
         self.compiles
+    }
+
+    /// Total number of Cranelift PIC libraries replayed from the persistent on-disk `CodeDir v5`.
+    pub fn disk_replay_count(&self) -> u64 {
+        self.disk_replays
+    }
+
+    /// Persists any newly lazily-compiled functions across cached Cranelift libraries into the
+    /// on-disk `CodeDir v5`. No-op when not disk-backed or eager.
+    pub fn flush_code_dir(&self) {
+        if self.code_dir.is_none() {
+            return;
+        }
+        for lib in self.cranelift.values() {
+            lib.flush_code_dir();
+        }
+    }
+
+    fn cranelift_opts(&self) -> LibraryCompileOpts<'_> {
+        LibraryCompileOpts {
+            lazy: self.lazy,
+            freezable: self.freezable,
+            code_dir: self.code_dir.as_ref(),
+        }
     }
 
     /// Compiles `unit` once for `(engine, name)` or returns the cached shared [`CompiledLibrary`].
@@ -107,80 +248,160 @@ impl PicLibraryCache {
         unit: &LinkUnit,
     ) -> Result<CompiledLibrary, PicError> {
         let map = match engine {
-            PicEngine::Cranelift => &mut self.cranelift,
-            PicEngine::Bytecode => &mut self.bytecode,
+            PicEngine::Cranelift => &self.cranelift,
+            PicEngine::Bytecode => &self.bytecode,
         };
         if let Some(lib) = map.get(name) {
             return Ok(lib.clone());
         }
         let compiled = match engine {
-            PicEngine::Cranelift => compile_library_cranelift(unit)?,
+            PicEngine::Cranelift => compile_library_cranelift_with_opts(unit, self.cranelift_opts())?,
             PicEngine::Bytecode => compile_library_bytecode(unit)?,
         };
-        self.compiles += 1;
+        self.record_and_insert(engine, name, compiled)
+    }
+
+    /// Compiles a wire-encoded `.temeno` unit once for `(engine, name)` without upfront AST
+    /// decoding or IR re-encoding, replaying validated Cranelift PIC machine code directly from
+    /// `CodeDir v5` on warm runs (`#352`, `temen#3470`).
+    pub fn get_or_compile_wire(
+        &mut self,
+        engine: PicEngine,
+        name: &str,
+        wire: Arc<[u8]>,
+    ) -> Result<CompiledLibrary, PicError> {
+        let map = match engine {
+            PicEngine::Cranelift => &self.cranelift,
+            PicEngine::Bytecode => &self.bytecode,
+        };
+        if let Some(lib) = map.get(name) {
+            return Ok(lib.clone());
+        }
+        let compiled = match engine {
+            PicEngine::Cranelift => {
+                compile_library_from_wire_cranelift_with_opts(wire, self.cranelift_opts())?
+            }
+            PicEngine::Bytecode => compile_library_from_wire_bytecode(wire)?,
+        };
+        self.record_and_insert(engine, name, compiled)
+    }
+
+    fn record_and_insert(
+        &mut self,
+        engine: PicEngine,
+        name: &str,
+        compiled: CompiledLibrary,
+    ) -> Result<CompiledLibrary, PicError> {
+        if compiled.replayed_from_code_dir() {
+            self.disk_replays += 1;
+        } else {
+            self.compiles += 1;
+        }
+        let map = match engine {
+            PicEngine::Cranelift => &mut self.cranelift,
+            PicEngine::Bytecode => &mut self.bytecode,
+        };
         map.insert(name.to_string(), compiled.clone());
         Ok(compiled)
     }
 
     /// Compiles Temen's embedded Stage 4 PIC allocator (`libtemen_alloc`, `temen#3271`) once per
-    /// engine and returns the cached shared [`CompiledLibrary`].
+    /// engine via zero-AST wire replay and returns the cached shared [`CompiledLibrary`].
     pub fn get_or_compile_alloc(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
-        let unit = temen_runtime::alloc_library_unit();
-        self.get_or_compile(engine, LIB_TEMEN_ALLOC, unit)
+        self.get_or_compile_wire(engine, LIB_TEMEN_ALLOC, Arc::from(LIBTEMEN_ALLOC_BYTES))
     }
 
-    /// Compiles Temen's embedded Stage 4 PIC GC (`libtemen_gc`, `temen#3427`) once per engine
-    /// and returns the cached shared [`CompiledLibrary`].
+    /// Compiles Temen's embedded Stage 4 PIC GC (`libtemen_gc`, `temen#3427`) once per engine via
+    /// zero-AST wire replay and returns the cached shared [`CompiledLibrary`].
     pub fn get_or_compile_gc(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
-        let unit = temen_runtime::gc_library_unit();
-        self.get_or_compile(engine, LIB_TEMEN_GC, unit)
+        self.get_or_compile_wire(engine, LIB_TEMEN_GC, Arc::from(LIBTEMEN_GC_BYTES))
     }
 
-    /// Compiles the translated JACL runtime (`libjaclrt`) once per engine into a domain-independent
-    /// Stage 4 PIC [`CompiledLibrary`] shared across guest domains (`jacl_impl#250`).
+    /// Compiles the vendored Unir C ABI (`unir_cabi.temeno`) once per engine via zero-AST wire
+    /// replay (`#353`).
+    pub fn get_or_compile_unir_cabi(
+        &mut self,
+        engine: PicEngine,
+    ) -> Result<CompiledLibrary, PicError> {
+        self.get_or_compile_wire(engine, LIB_UNIR_CABI, crate::unir_cabi_wire())
+    }
+
+    /// Compiles the Unir-layered JACL runtime (`libjaclrt`) once per engine via zero-AST wire
+    /// replay (`jacl_impl#250`, `#352`, `#353`).
     pub fn get_or_compile_jaclrt(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
-        let rt = crate::translate_runtime();
-        let unit = LinkUnit {
-            module: rt.module,
-            exports: rt.exports,
-            data_exports: Vec::new(),
-        };
-        self.get_or_compile(engine, LIB_JACLRT, &unit)
+        self.get_or_compile_wire(engine, LIB_JACLRT, crate::runtime_wire())
     }
 
-    /// Compiles the pure-core JACL runtime (without `JACL_UNIR` / `unir_cabi`) once per engine
-    /// into a Stage 4 PIC [`CompiledLibrary`] shared across guest domains (`#241`, `#334`).
+    /// Compiles the pure-core JACL runtime (`libjaclrt_core`, without `JACL_UNIR`) once per engine
+    /// via zero-AST wire replay (`#241`, `#334`, `#352`).
     pub fn get_or_compile_jaclrt_core(
         &mut self,
         engine: PicEngine,
     ) -> Result<CompiledLibrary, PicError> {
-        let rt = crate::translate_runtime_core();
-        let unit = LinkUnit {
-            module: rt.module,
-            exports: rt.exports,
-            data_exports: Vec::new(),
-        };
-        self.get_or_compile(engine, LIB_JACLRT_CORE, &unit)
+        self.get_or_compile_wire(engine, LIB_JACLRT_CORE, crate::runtime_core_wire())
     }
 
-    /// Compiles only the user JACL `program`, dynamically links it against the cached Stage 4 PIC
-    /// `libtemen_gc` + `libjaclrt_core` (with zero runtime/GC recompilation across calls), and
-    /// runs `__jacl_entry` with standard powerbox I/O and `AddressSpace` grants (`#334`, `#339`).
-    pub fn run_jacl_program(
+    /// Compiles the REPL/shell JACL runtime (`libjaclrt_repl`: jaclrt + Unir + compiler + REPL
+    /// bridge) once per engine via zero-AST wire replay (`#353`).
+    pub fn get_or_compile_jaclrt_repl(
         &mut self,
         engine: PicEngine,
-        program_name: &str,
+    ) -> Result<CompiledLibrary, PicError> {
+        self.get_or_compile_wire(engine, LIB_JACLRT_REPL, crate::repl::shell_runtime_wire())
+    }
+
+    /// Resolves `PicRuntimeProfile::Auto` against `program`'s imports.
+    pub fn resolve_profile(profile: PicRuntimeProfile, program: &Module) -> PicRuntimeProfile {
+        match profile {
+            PicRuntimeProfile::Auto => {
+                if crate::program_uses_unir(program) {
+                    PicRuntimeProfile::Unir
+                } else {
+                    PicRuntimeProfile::Core
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Compiles only the user JACL `program` and dynamically links it against the cached Stage 4
+    /// PIC runtime libraries (`libtemen_gc` + optional `unir_cabi` + `libjaclrt*`), returning a
+    /// [`LinkedProgram`] ready to run directly (`run_linked`) or grant as a child vat via
+    /// `HostCap::linked_program` (`#353`, `temen#3471`).
+    pub fn link_jacl_program(
+        &mut self,
+        engine: PicEngine,
         mut program: Module,
-        stdin: Vec<u8>,
-        env: Vec<Vec<u8>>,
-    ) -> Result<PicRunOutput, PicError> {
+        profile: PicRuntimeProfile,
+    ) -> Result<LinkedProgram, PicError> {
+        let profile = Self::resolve_profile(profile, &program);
         let gc_lib = self.get_or_compile_gc(engine)?;
-        let jaclrt = self.get_or_compile_jaclrt_core(engine)?;
-        // `pic_link` only adds `POWERBOX_STACK_RESERVE` above `entry_sp` when a library uses
-        // `data.top`; JACL passes `sp` explicitly into `__jacl_entry`, so ensure the window is
-        // at least one power-of-two larger than `jaclrt`'s static data (min 4 MiB) to leave
-        // headroom for the upward-growing data stack above `entry_sp`.
-        let min_log2 = jaclrt.memory_size_log2().unwrap_or(20).saturating_add(1).max(22);
+        let (unir_lib, jaclrt) = match profile {
+            PicRuntimeProfile::Core => (None, self.get_or_compile_jaclrt_core(engine)?),
+            PicRuntimeProfile::Unir => (
+                Some(self.get_or_compile_unir_cabi(engine)?),
+                self.get_or_compile_jaclrt(engine)?,
+            ),
+            PicRuntimeProfile::Repl => (
+                Some(self.get_or_compile_unir_cabi(engine)?),
+                self.get_or_compile_jaclrt_repl(engine)?,
+            ),
+            PicRuntimeProfile::Auto => unreachable!("resolved above"),
+        };
+
+        // Ensure the linked window has headroom above all static data segments for the upward-
+        // growing data stack above `entry_sp` (and for REPL compiler buffers when `Repl`).
+        let base_min = if profile == PicRuntimeProfile::Repl {
+            26
+        } else {
+            22
+        };
+        let rt_log2 = jaclrt.memory_size_log2().unwrap_or(20);
+        let unir_log2 = unir_lib
+            .as_ref()
+            .and_then(|u| u.memory_size_log2())
+            .unwrap_or(0);
+        let min_log2 = rt_log2.max(unir_log2).saturating_add(1).max(base_min);
         match &mut program.memory {
             Some(m) => m.size_log2 = m.size_log2.max(min_log2),
             None => {
@@ -189,27 +410,56 @@ impl PicLibraryCache {
                 });
             }
         }
+
         let prog_unit = LinkUnit {
             module: program,
             exports: vec![("__jacl_entry".to_string(), 0)],
             data_exports: Vec::new(),
         };
         let prog_lib = match engine {
-            PicEngine::Cranelift => compile_library_cranelift(&prog_unit)?,
+            PicEngine::Cranelift => {
+                compile_library_cranelift_with_opts(&prog_unit, self.cranelift_opts())?
+            }
             PicEngine::Bytecode => compile_library_bytecode(&prog_unit)?,
         };
-        let _ = program_name;
-        // Put `gc_lib` and `jaclrt` first so `prog_lib`'s local offset-0 data segments are rebased
-        // well clear of the `[0, POWERBOX_NULL_GUARD)` unmapped guard.
-        let linked = link_libraries(&[gc_lib, jaclrt, prog_lib], Some("__jacl_entry"))?;
 
-        let pb = temen_runtime::StdPowerbox::new(stdin);
-        let args_blob = (!env.is_empty()).then(|| {
-            let env_refs: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
+        // Put `gc_lib`, optional `unir_cabi`, and `jaclrt*` before `prog_lib` so `prog_lib`'s
+        // local offset-0 data segments are rebased clear of `[0, POWERBOX_NULL_GUARD)`.
+        let mut libs = Vec::with_capacity(4);
+        libs.push(gc_lib);
+        if let Some(u) = unir_lib {
+            libs.push(u);
+        }
+        libs.push(jaclrt);
+        libs.push(prog_lib);
+        Ok(link_libraries(&libs, Some("__jacl_entry"))?)
+    }
+
+    /// Compiles only the user JACL `program`, dynamically links it against the cached Stage 4 PIC
+    /// runtime stack selected by `opts.profile`, wires explicit capability grants (`fs`, `exec`,
+    /// custom host caps, `Jit`, etc.), runs `__jacl_entry`, and flushes newly compiled lazy
+    /// functions to `CodeDir v5` (`#352`, `#353`).
+    pub fn run_jacl_program_with_opts(
+        &mut self,
+        engine: PicEngine,
+        _program_name: &str,
+        program: Module,
+        opts: PicRunOpts,
+    ) -> Result<PicRunOutput, PicError> {
+        let profile = Self::resolve_profile(opts.profile, &program);
+        let linked = self.link_jacl_program(engine, program, profile)?;
+
+        let pb = StdPowerbox::new(opts.stdin);
+        let args_blob = (!opts.env.is_empty()).then(|| {
+            let env_refs: Vec<&[u8]> = opts.env.iter().map(Vec::as_slice).collect();
             temen_ir::write_args_blob(&[], &env_refs)
         });
-        let mut cfg = temen_runtime::RunConfig {
-            mode: temen_runtime::RunMode::Cooperative,
+        let jit_log2 = opts.jit_table_log2.or_else(|| {
+            (profile == PicRuntimeProfile::Repl).then_some(PIC_REPL_JIT_TABLE_LOG2)
+        });
+
+        let mut cfg = RunConfig {
+            mode: opts.mode,
             limits: temen_kernel::Limits {
                 fuel: u64::MAX,
                 mem: 512 * 1024 * 1024,
@@ -218,11 +468,51 @@ impl PicLibraryCache {
             },
             reserved_size_log2: Some(temen_ir::default_reserved_log2()),
             args_blob,
-            ..temen_runtime::RunConfig::default()
+            ..RunConfig::default()
         };
+
+        let mut router = CapRouter::new();
+        let mut next_inner: i32 = 1;
+        let mut add_host_cap = |name: String, handler: Arc<dyn CapHandler>| {
+            let inner = next_inner;
+            next_inner += 1;
+            router.route_handle(cap_id::GUEST_IMPL_BASE, inner, handler);
+            cfg.initial_grants.push(InitialGrant {
+                name,
+                kind: GrantKind::Host {
+                    type_id: cap_id::GUEST_IMPL_BASE,
+                    inner_handle: inner,
+                },
+            });
+        };
+        if let Some(fs) = opts.fs_handler {
+            add_host_cap("fs".to_string(), fs);
+        }
+        if let Some(exec) = opts.exec_handler {
+            add_host_cap("exec".to_string(), exec);
+        }
+        for (name, handler) in opts.host_caps {
+            add_host_cap(name, handler);
+        }
+        if next_inner > 1 {
+            cfg.caps = Arc::new(router);
+        }
+        cfg.initial_grants.extend(opts.extra_grants);
+        if let Some(log2) = jit_log2 {
+            cfg.jit_table_log2 = cfg.jit_table_log2.max(log2);
+            if !cfg.initial_grants.iter().any(|g| g.name == "jit") {
+                cfg.initial_grants.push(InitialGrant {
+                    name: "jit".to_string(),
+                    kind: GrantKind::Jit(JitGrantConfig::new(log2)),
+                });
+            }
+        }
         pb.configure_run(&mut cfg);
+
         let sp = linked.entry_sp() as i64;
         let out = temen_runtime::run_linked(&linked, &[sp], cfg);
+        self.flush_code_dir();
+
         Ok(PicRunOutput {
             stdout: pb.take_stdout(),
             stderr: pb.take_stderr(),
@@ -230,6 +520,29 @@ impl PicLibraryCache {
             exit_code: pb.exit_code(),
             fault_addr: out.fault_addr,
         })
+    }
+
+    /// Compiles only the user JACL `program`, dynamically links it against the cached Stage 4 PIC
+    /// `libtemen_gc` + `libjaclrt*` (with zero runtime/GC recompilation across calls), and
+    /// runs `__jacl_entry` with standard powerbox I/O and `AddressSpace` grants (`#334`, `#339`).
+    pub fn run_jacl_program(
+        &mut self,
+        engine: PicEngine,
+        program_name: &str,
+        program: Module,
+        stdin: Vec<u8>,
+        env: Vec<Vec<u8>>,
+    ) -> Result<PicRunOutput, PicError> {
+        self.run_jacl_program_with_opts(
+            engine,
+            program_name,
+            program,
+            PicRunOpts {
+                stdin,
+                env,
+                ..PicRunOpts::default()
+            },
+        )
     }
 
     /// Dynamically links `program` against cached `libs` (closed: all imports must resolve).
