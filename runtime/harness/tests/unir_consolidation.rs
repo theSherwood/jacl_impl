@@ -608,4 +608,315 @@ main
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// jacl_impl#352: persistent `CodeDir v5` + zero-AST wire PIC replay across fresh `PicLibraryCache`
+/// instances compiles `libtemen_gc` + `libjaclrt_core` on a cold cache and replays both from disk
+/// with zero runtime compilations on a warm cache.
+#[test]
+fn pic_codedir_v5_persists_and_replays_across_caches() {
+    let dir = std::env::temp_dir().join(format!("jacl_pic_codedir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let codedir = dir.join("codedir");
+    let p1 = dir.join("p1.jacl");
+    std::fs::write(&p1, "print [* 6 7]\n").expect("write p1");
+    let m1 = emit_program(&p1).expect("emit p1");
+
+    // 1. Cold cache: compiles & flushes lazily compiled runtime functions to CodeDir v5.
+    {
+        let mut cold = PicLibraryCache::kept_in(&codedir).expect("open cold CodeDir");
+        let out = cold
+            .run_jacl_program(PicEngine::Cranelift, "p1", m1.clone(), Vec::new(), Vec::new())
+            .expect("cold pic run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+        assert_eq!(cold.compile_count(), 2, "cold run compiles gc + jaclrt_core");
+    }
+
+    // 2. Fresh cache over the same CodeDir: replays both runtime libraries from disk.
+    {
+        let mut warm = PicLibraryCache::kept_in(&codedir).expect("open warm CodeDir");
+        let out = warm
+            .run_jacl_program(PicEngine::Cranelift, "p1", m1, Vec::new(), Vec::new())
+            .expect("warm pic run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+        assert_eq!(
+            warm.disk_replay_count(),
+            2,
+            "warm cache must replay libtemen_gc + libjaclrt_core from CodeDir v5"
+        );
+        assert_eq!(
+            warm.compile_count(),
+            0,
+            "warm cache must not recompile cached PIC libraries"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// jacl_impl#353: Stage 4 PIC runs programs with explicit `fs` (`host_fs` and `MemFsHandle`) and
+/// `exec` (`host_exec`) capability grants while sharing compiled `libtemen_gc` + `libjaclrt_core`.
+#[test]
+fn pic_fs_and_exec_grants_share_code_across_domains() {
+    use jacl_runtime_harness::pic::PicRunOpts;
+
+    let dir = std::env::temp_dir().join(format!("jacl_pic_caps_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fs_root = dir.join("root");
+    std::fs::create_dir_all(fs_root.join("tmp")).expect("mkdir fs_root");
+    std::fs::write(fs_root.join("hello.txt"), "from-host-fs").expect("write hello.txt");
+
+    let p_fs = dir.join("fs_test.jacl");
+    std::fs::write(&p_fs, "print [read-file \"/hello.txt\"]\n").expect("write fs_test.jacl");
+    let p_exec = dir.join("exec_test.jacl");
+    std::fs::write(&p_exec, "print [!echo -n \"pic-exec-ok\"]\n").expect("write exec_test.jacl");
+
+    let m_fs = emit_program(&p_fs).expect("emit fs_test");
+    let m_exec = emit_program(&p_exec).expect("emit exec_test");
+
+    for engine in [PicEngine::Cranelift, PicEngine::Bytecode] {
+        let mut cache = PicLibraryCache::new();
+        let o1 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "fs_host",
+                m_fs.clone(),
+                PicRunOpts {
+                    fs_handler: Some(temen_run::fs::host_fs_cap_handler(fs_root.clone())),
+                    ..Default::default()
+                },
+            )
+            .expect("pic run host_fs");
+        assert_eq!(
+            String::from_utf8_lossy(&o1.stdout),
+            "from-host-fs\n",
+            "{engine:?} host_fs exit={:?} stderr={}",
+            o1.exit,
+            String::from_utf8_lossy(&o1.stderr)
+        );
+        assert_eq!(cache.compile_count(), 2);
+
+        let mem_fs = temen_fs::MemFsHandle::seeded(
+            &[("hello.txt".to_string(), b"from-mem-fs".to_vec())],
+            &["tmp".to_string()],
+        );
+        let o2 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "fs_mem",
+                m_fs.clone(),
+                PicRunOpts {
+                    fs_handler: Some(mem_fs.cap_handler()),
+                    ..Default::default()
+                },
+            )
+            .expect("pic run mem_fs");
+        assert_eq!(String::from_utf8_lossy(&o2.stdout), "from-mem-fs\n");
+        assert_eq!(
+            cache.compile_count(),
+            2,
+            "{engine:?}: host_fs + mem_fs must reuse cached libtemen_gc + libjaclrt_core"
+        );
+
+        let o3 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "exec1",
+                m_exec.clone(),
+                PicRunOpts {
+                    exec_handler: Some(temen_run::exec::host_exec_cap_handler(&["echo"])),
+                    ..Default::default()
+                },
+            )
+            .expect("pic run exec1");
+        assert_eq!(
+            String::from_utf8_lossy(&o3.stdout),
+            "pic-exec-ok\n",
+            "{engine:?} exec1 exit={:?} stderr={}",
+            o3.exit,
+            String::from_utf8_lossy(&o3.stderr)
+        );
+        // `jacl_exec` routes through `unir_cabi`, so Auto promotes to the Unir profile
+        // (reusing cached `libtemen_gc` and compiling `unir_cabi` + `libjaclrt` once).
+        assert_eq!(cache.compile_count(), 4);
+
+        let o4 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "exec2",
+                m_exec.clone(),
+                PicRunOpts {
+                    exec_handler: Some(temen_run::exec::host_exec_cap_handler(&["echo"])),
+                    ..Default::default()
+                },
+            )
+            .expect("pic run exec2");
+        assert_eq!(String::from_utf8_lossy(&o4.stdout), "pic-exec-ok\n");
+        assert_eq!(
+            cache.compile_count(),
+            4,
+            "{engine:?}: second exec domain must reuse cached libtemen_gc + unir_cabi + libjaclrt"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// jacl_impl#353: Unir-profile Stage 4 PIC dynamically links `libtemen_gc` + `unir_cabi` +
+/// `libjaclrt` once and shares executable code pages across isolated domains.
+#[test]
+fn pic_unir_profile_shares_code_across_domains() {
+    use jacl_runtime_harness::pic::{PicRunOpts, PicRuntimeProfile};
+
+    let dir = std::env::temp_dir().join(format!("jacl_pic_unir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p1 = dir.join("u1.jacl");
+    let p2 = dir.join("u2.jacl");
+    std::fs::write(
+        &p1,
+        "def {w, r} [channel 4]\nwrite $w \"unir-pic\"\nprint [buf-string [read $r 16]]\n",
+    )
+    .expect("write u1");
+    std::fs::write(
+        &p2,
+        "def {w, r} [channel 4]\nwrite $w \"domain-2\"\nprint [buf-string [read $r 16]]\n",
+    )
+    .expect("write u2");
+
+    let m1 = emit_program(&p1).expect("emit u1");
+    let m2 = emit_program(&p2).expect("emit u2");
+
+    for engine in [PicEngine::Cranelift, PicEngine::Bytecode] {
+        let mut cache = PicLibraryCache::new();
+        let o1 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "u1",
+                m1.clone(),
+                PicRunOpts {
+                    profile: PicRuntimeProfile::Unir,
+                    ..Default::default()
+                },
+            )
+            .expect("pic unir u1");
+        assert_eq!(
+            String::from_utf8_lossy(&o1.stdout),
+            "unir-pic\n",
+            "{engine:?} u1 exit={:?} stderr={}",
+            o1.exit,
+            String::from_utf8_lossy(&o1.stderr)
+        );
+        assert_eq!(
+            cache.compile_count(),
+            3,
+            "{engine:?}: compiles libtemen_gc + unir_cabi + libjaclrt once"
+        );
+
+        let o2 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "u2",
+                m2.clone(),
+                PicRunOpts {
+                    profile: PicRuntimeProfile::Unir,
+                    ..Default::default()
+                },
+            )
+            .expect("pic unir u2");
+        assert_eq!(String::from_utf8_lossy(&o2.stdout), "domain-2\n");
+        assert_eq!(
+            cache.compile_count(),
+            3,
+            "{engine:?}: second Unir domain reuses cached PIC libraries"
+        );
+        let l1 = cache.get_or_compile_jaclrt(engine).expect("jaclrt");
+        let l2 = cache.get_or_compile_jaclrt(engine).expect("jaclrt");
+        assert!(l1.shares_code(&l2), "{engine:?}: libjaclrt must share code");
+        let u1 = cache.get_or_compile_unir_cabi(engine).expect("unir_cabi");
+        let u2 = cache.get_or_compile_unir_cabi(engine).expect("unir_cabi");
+        assert!(u1.shares_code(&u2), "{engine:?}: unir_cabi must share code");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// jacl_impl#353 + temen#3471: REPL/shell vats run as Stage 4 PIC (`libtemen_gc` + `unir_cabi` +
+/// `libjaclrt_repl` + §22 `Jit`), executing `repl-eval` dynamically while sharing runtime code
+/// pages across isolated REPL domains.
+#[test]
+fn pic_repl_vat_runs_repl_eval_and_shares_code() {
+    use jacl_runtime_harness::pic::{PicRunOpts, PicRuntimeProfile};
+
+    let dir = std::env::temp_dir().join(format!("jacl_pic_repl_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p1 = dir.join("r1.jacl");
+    let p2 = dir.join("r2.jacl");
+    std::fs::write(
+        &p1,
+        "repl-eval \"def base 10\"\nprint [repl-eval \"+ \\x24base 32\"]\n",
+    )
+    .expect("write r1");
+    std::fs::write(
+        &p2,
+        "repl-eval \"proc sq {x} { * \\x24x \\x24x }\"\nprint [repl-eval \"sq 9\"]\n",
+    )
+    .expect("write r2");
+
+    let m1 = emit_program(&p1).expect("emit r1");
+    let m2 = emit_program(&p2).expect("emit r2");
+
+    for engine in [PicEngine::Cranelift, PicEngine::Bytecode] {
+        let mut cache = PicLibraryCache::new();
+        let o1 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "r1",
+                m1.clone(),
+                PicRunOpts {
+                    profile: PicRuntimeProfile::Repl,
+                    ..Default::default()
+                },
+            )
+            .expect("pic repl r1");
+        assert_eq!(
+            String::from_utf8_lossy(&o1.stdout),
+            "42\n",
+            "{engine:?} repl r1 exit={:?} stderr={}",
+            o1.exit,
+            String::from_utf8_lossy(&o1.stderr)
+        );
+        assert_eq!(cache.compile_count(), 3);
+
+        let o2 = cache
+            .run_jacl_program_with_opts(
+                engine,
+                "r2",
+                m2.clone(),
+                PicRunOpts {
+                    profile: PicRuntimeProfile::Repl,
+                    ..Default::default()
+                },
+            )
+            .expect("pic repl r2");
+        assert_eq!(
+            String::from_utf8_lossy(&o2.stdout),
+            "81\n",
+            "{engine:?} repl r2 exit={:?} stderr={}",
+            o2.exit,
+            String::from_utf8_lossy(&o2.stderr)
+        );
+        assert_eq!(
+            cache.compile_count(),
+            3,
+            "{engine:?}: second REPL vat reuses cached libtemen_gc + unir_cabi + libjaclrt_repl"
+        );
+        let r1 = cache.get_or_compile_jaclrt_repl(engine).expect("repl");
+        let r2 = cache.get_or_compile_jaclrt_repl(engine).expect("repl");
+        assert!(r1.shares_code(&r2), "{engine:?}: libjaclrt_repl must share code");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

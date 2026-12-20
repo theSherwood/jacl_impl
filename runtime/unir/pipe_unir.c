@@ -686,11 +686,6 @@ static void pipe_finish(JaclPipe *p) {
   p->done = 1;
   /* Wake any fiber parked on the vat's single Post notification (#270). */
   vat_stir();
-  /* Workaround for theSherwood/temen#3469: unir_join parks on ChildExit and a concurrent child
-   * exit wake can leave the calling fiber in FiberSlotState::WakeReady while Running, causing
-   * the next cont.suspend/resume (e.g. `await`) on Cranelift to overwrite its resume arg with 0.
-   * One JACL_SCHED_CTL round-trip consumes any stale WakeReady once all children are reaped. */
-  if (ctl_job() && !jacl_ctl_pending()) (void)__vm_fiber_suspend(JACL_SCHED_CTL);
 }
 
 /* A finished pipeline's failure (pipefail: feeder encode error if any, else the first stage that
