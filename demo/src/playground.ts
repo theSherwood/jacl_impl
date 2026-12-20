@@ -182,6 +182,7 @@ let temenFrontend: JaclFrontend | null = null;   // in-browser lexer+parser+code
 let temenCompiler: Uint8Array | null = null;      // jacl_compiler.temen — the self-hosted frontend (stages macros)
 let temenWarmCompiler: Uint8Array | null = null;  // jacl_compiler_snapshot.temen — two-phase warm card (tierup mode)
 let temenRuntime: Uint8Array | null = null;       // jaclrt.temen — linked against per live run
+let temenRuntimeSt: Uint8Array | null = null;     // jaclrt_st.temen — single-threaded wasm-tier runtime (#354)
 let temenStagingRt: Uint8Array | null = null;     // jaclrt_staging.temeno — links macro-body modules (jacl_emit staging)
 /** The example currently loaded verbatim in the editor (cleared once the user edits it). */
 let currentExample: Example | null = null;
@@ -203,7 +204,13 @@ async function ensureTemen(): Promise<TemenJaclRunner | null> {
  * `defmacro`s in-guest via the §22 Jit cap — the macro-capable path) or, if that asset isn't shipped,
  * the Emscripten `jacl_emit.wasm` ({@link JaclFrontend}, no in-browser macro expansion).
  */
-type Live = { compiler: Uint8Array | null; warmCompiler: Uint8Array | null; frontend: JaclFrontend | null; runtime: Uint8Array };
+type Live = {
+  compiler: Uint8Array | null;
+  warmCompiler: Uint8Array | null;
+  frontend: JaclFrontend | null;
+  runtime: Uint8Array;
+  runtimeSt: Uint8Array | null;
+};
 
 /** One in-flight `ensureLive` — the startup pre-load and a Run clicked before it lands share it
  *  instead of each fetching every asset again (they used to: `jaclrt.temen` and `jacl_emit.wasm`
@@ -211,8 +218,14 @@ type Live = { compiler: Uint8Array | null; warmCompiler: Uint8Array | null; fron
 let livePromise: Promise<Live | null> | null = null;
 
 async function ensureLive(): Promise<Live | null> {
-  if (temenRuntime && temenCompiler && temenWarmCompiler && temenStagingRt && temenFrontend) {
-    return { compiler: temenCompiler, warmCompiler: temenWarmCompiler, frontend: temenFrontend, runtime: temenRuntime };
+  if (temenRuntime && temenRuntimeSt && temenCompiler && temenWarmCompiler && temenStagingRt && temenFrontend) {
+    return {
+      compiler: temenCompiler,
+      warmCompiler: temenWarmCompiler,
+      frontend: temenFrontend,
+      runtime: temenRuntime,
+      runtimeSt: temenRuntimeSt,
+    };
   }
   if (!livePromise) livePromise = loadLive().finally(() => { livePromise = null; });
   return livePromise;
@@ -242,6 +255,7 @@ async function loadLive(): Promise<Live | null> {
     // - jaclrt_staging.temeno: the staging runtime (jaclrt + syn_rt glue) that lets jacl_emit.wasm stage
     //   macros — it codegens each macro body and runs it on the cdylib against this module.
     // - jaclrt.temen: the runtime every live program links against (required).
+    // - jaclrt_st.temen: single-threaded core runtime for whole-program wasm-tier execution (#354).
     // - jacl_emit.wasm (`JaclFrontend.create`): the Emscripten frontend; its staging callback reads
     //   `temenStagingRt` at CALL time, so instantiating it needn't wait for that fetch.
     const stageRun = (mod: Uint8Array, arg: Uint8Array) =>
@@ -252,20 +266,28 @@ async function loadLive(): Promise<Live | null> {
         : typeof createJaclEmit === "function"
           ? JaclFrontend.create(stageRun).catch(() => null) // jacl_emit.wasm not shipped
           : Promise.resolve(null);
-    const [compiler, warmCompiler, stagingRt, runtime, frontend] = await Promise.all([
+    const [compiler, warmCompiler, stagingRt, runtime, runtimeSt, frontend] = await Promise.all([
       temenCompiler ? Promise.resolve(temenCompiler) : fetchBytes("temen/cards/jacl_compiler.temen"),
       temenWarmCompiler ? Promise.resolve(temenWarmCompiler) : fetchBytes("temen/cards/jacl_compiler_snapshot.temen"),
       temenStagingRt ? Promise.resolve(temenStagingRt) : fetchBytes("temen/cards/jaclrt_staging.temeno"),
       temenRuntime ? Promise.resolve(temenRuntime) : fetchBytes("temen/jaclrt.temen"),
+      temenRuntimeSt ? Promise.resolve(temenRuntimeSt) : fetchBytes("temen/cards/jaclrt_st.temen"),
       frontendP,
     ]);
     temenCompiler = compiler;
     temenWarmCompiler = warmCompiler;
     temenStagingRt = stagingRt;
+    temenRuntimeSt = runtimeSt;
     temenFrontend = frontend;
     if (!runtime) return null;
     temenRuntime = runtime;
-    return { compiler: temenCompiler, warmCompiler: temenWarmCompiler, frontend: temenFrontend, runtime: temenRuntime };
+    return {
+      compiler: temenCompiler,
+      warmCompiler: temenWarmCompiler,
+      frontend: temenFrontend,
+      runtime: temenRuntime,
+      runtimeSt: temenRuntimeSt,
+    };
   } catch {
     return null;
   }
@@ -375,6 +397,7 @@ interface RunTiming {
   cached?: boolean;
   precompiled?: boolean; // ran a shipped .temen (unedited example) — no live compile at all
   workers?: number; // ran on the parallel Worker driver with this many pool workers
+  wasmTier?: boolean; // ran on single-threaded jaclrt_st.temen via cooperative wasm-JIT tier (#354)
 }
 
 function displayResult(result: RunResult, timing: RunTiming) {
@@ -401,7 +424,7 @@ function displayResult(result: RunResult, timing: RunTiming) {
   const total = (timing.compileMs ?? 0) + (timing.runMs ?? 0);
   const modeTag =
     (timing.precompiled ? " [precompiled]" : timing.mode ? ` [${MODE_LABEL[timing.mode]}]` : "") +
-    (timing.workers ? ` [${timing.workers} workers]` : "");
+    (timing.workers ? ` [${timing.workers} workers]` : timing.wasmTier ? " [wasm-tier]" : "");
   const breakdown =
     parts.join(" · ") + (parts.length > 1 ? ` · total ${total.toFixed(0)}ms` : "") + modeTag;
 
@@ -495,6 +518,9 @@ function ensureWorkers(): Promise<WorkerDriver | null> {
  * word in a comment or string) only costs that start-up.
  */
 const STARTS_THE_POOL = /\b(spawn|parallel|race)\b/;
+/** Features that require fibers, futexes, or worker threads (and thus the threaded `jaclrt.temen`). */
+const NEEDS_CONCURRENT_RT =
+  /#\s*mode:\s*concurrent|\b(spawn|parallel|race|sleep|chan|chan-send|chan-recv|chan-close|select|yield|Stream|cancel|suspend|resume)\b/;
 
 /** Run the current source on the TEMEN backend: a precompiled example verbatim, else compile+link live. */
 async function runOnTemen(source: string) {
@@ -545,14 +571,26 @@ async function runOnTemen(source: string) {
     const compileMs = cached ? 0 : performance.now() - tCompile;
     const tRun = performance.now();
     let result: RunResult;
+    let wasmTier = false;
     if (workers) {
       // Link here (the single-threaded engine holds the resident runtime), run on the Workers.
       const linked = runner.linkEncode(ir, live.runtime);
       result = linked instanceof Uint8Array ? await workers.run(linked) : { output: "", error: linked.error, isError: true };
+    } else if (live.runtimeSt && !NEEDS_CONCURRENT_RT.test(source)) {
+      // Pure single-threaded program: link against jaclrt_st.temen (zero atomics/futexes/fibers)
+      // and execute on temen's cooperative wasm-JIT tier (#354), falling back to threaded jaclrt.
+      const linked = runner.linkEncode(ir, live.runtimeSt);
+      if (linked instanceof Uint8Array) {
+        const out = await runner.runTemenJit(linked, undefined, `jacl-st:${cacheKey}`);
+        result = out.result;
+        wasmTier = out.wasmTier;
+      } else {
+        result = runner.linkRun(ir, live.runtime);
+      }
     } else {
       result = runner.linkRun(ir, live.runtime);
     }
-    displayResult(result, { compileMs, runMs: performance.now() - tRun, mode: ran, cached, workers: workers?.workers });
+    displayResult(result, { compileMs, runMs: performance.now() - tRun, mode: ran, cached, workers: workers?.workers, wasmTier });
   } catch (e) {
     output.textContent = "";
     const span = document.createElement("span");

@@ -498,8 +498,11 @@ JaclVal jacl_mux_accept(JaclVal mv, JaclVal wait) {
     vat_give();
     if (pumped > 0) vat_events();
     if (sid != 0) break;
+    if (!rem) {
+      if (pumped < 0 && pumped != UNIR_EENDED) fail = pumped;
+      break;
+    }
     if (pumped < 0) { fail = pumped; break; }
-    if (!rem) break;
     if (armed > 0 || !woken) {
       long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
               : rem < 0 ? -1
