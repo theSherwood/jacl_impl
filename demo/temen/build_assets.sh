@@ -89,6 +89,14 @@ if [ -f "$ROOT/runtime/build/jaclrt_staging.temeno" ]; then
   cp "$ROOT/runtime/build/jaclrt_staging.temeno" "$DIR/cards/jaclrt_staging.temeno"
   echo "  -> demo/temen/cards/jaclrt_staging.temeno ($(wc -c < "$DIR/cards/jaclrt_staging.temeno") bytes; jacl_emit macro staging)"
 fi
+# Single-threaded pure core runtime (-DJACL_SINGLE_THREADED, zero atomics/futexes/fibers, #345/#354):
+# shipped under temen/cards/ so pages.yml packages it automatically and playground.ts can run
+# non-concurrent programs on the cooperative wasm-tier JIT.
+if [ -f "$ROOT/runtime/build/jaclrt_st.temen" ]; then
+  mkdir -p "$DIR/cards"
+  cp "$ROOT/runtime/build/jaclrt_st.temen" "$DIR/cards/jaclrt_st.temen"
+  echo "  -> demo/temen/cards/jaclrt_st.temen ($(wc -c < "$DIR/cards/jaclrt_st.temen") bytes; single-threaded wasm-tier runtime)"
+fi
 
 # --- 1c. frontend (jacl_emit.wasm): the LLVM-free lexer+parser+codegen, for live editing ----------
 # Requires the Emscripten SDK on PATH. Skipped (fail-soft) if emcc is absent — the playground then
@@ -167,6 +175,12 @@ echo "  -> demo/temen/cards/manifest.json ($(wc -c < "$OUT/manifest.json") bytes
 if [ -f "$OUT/jacl_compiler.temen" ]; then
   echo "Gate: concurrent run path (concurrent_run.mjs)…"
   node "$DIR/concurrent_run.mjs" "$DEMO/wasm/temen_browser.wasm" "$OUT/jacl_compiler.temen" "$DEMO/temen/jaclrt.temen"
+fi
+
+# Regression gate: single-threaded wasm-tier run path (#354 / #345).
+if [ -f "$OUT/jacl_compiler.temen" ] && [ -f "$OUT/jaclrt_st.temen" ]; then
+  echo "Gate: single-threaded wasm-tier run path (st_wasm_tier_gate.mjs)…"
+  node "$DIR/st_wasm_tier_gate.mjs" "$DEMO/wasm/temen_browser.wasm" "$OUT/jacl_compiler.temen" "$OUT/jaclrt_st.temen"
 fi
 
 # Regression gate: jacl_emit.wasm must stage a user `defmacro` on TEMEN (not silently fall back to the

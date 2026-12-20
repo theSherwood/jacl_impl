@@ -26,7 +26,7 @@
 // @ts-ignore — vendored JS engine glue, no bundled type declarations.
 import { instantiateEngine } from "../../vendor/temen/browser/engine-imports.mjs";
 // @ts-ignore — vendored JS engine glue, no bundled type declarations.
-import { runWarmCoop } from "../../vendor/temen/browser/web/wasmjit-module.js";
+import { runJitModule, runWarmCoop } from "../../vendor/temen/browser/web/wasmjit-module.js";
 
 /** The subset of the temen-browser cdylib exports this runner touches. */
 interface TemenBrowserExports {
@@ -460,6 +460,43 @@ export class TemenJaclRunner {
     const stderr = this.readCapture(this.ex.temen_stderr_ptr(), this.ex.temen_stderr_len());
     if (status !== STATUS.OK) return { error: stderr ? `${statusMessage(status)}: ${stderr}` : statusMessage(status) };
     return this.compilerOutput();
+  }
+
+  /**
+   * Run a linked `.temen` module on temen's cooperative **wasm-JIT tier** (`runJitModule`,
+   * jacl_impl#354), falling back cleanly to {@link runTemen} if the tier declines. Intended for
+   * programs linked against `jaclrt_st.temen` (zero atomics/futexes/fibers → whole-program emit).
+   */
+  runTemenJit(
+    card: Uint8Array,
+    stdin?: Uint8Array,
+    cacheKey?: string,
+  ): Promise<{ result: RunResult; wasmTier: boolean }> {
+    const run = this.coopQueue.then(() => this.runTemenJitNow(card, stdin, cacheKey));
+    this.coopQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async runTemenJitNow(
+    card: Uint8Array,
+    stdin?: Uint8Array,
+    cacheKey?: string,
+  ): Promise<{ result: RunResult; wasmTier: boolean }> {
+    const ex = this.ex;
+    const inBytes = stdin ?? new Uint8Array(0);
+    try {
+      await runJitModule(ex, ex.memory, card, inBytes, cacheKey, 0);
+    } catch {
+      return { result: this.runTemen(card, stdin), wasmTier: false };
+    }
+    const status = ex.temen_status();
+    const stdout = this.readCapture(ex.temen_stdout_ptr(), ex.temen_stdout_len());
+    const stderr = this.readCapture(ex.temen_stderr_ptr(), ex.temen_stderr_len());
+    if (status !== STATUS.OK) {
+      const detail = stderr ? `${statusMessage(status)}: ${stderr}` : statusMessage(status);
+      return { result: { output: stdout, error: detail, isError: true }, wasmTier: true };
+    }
+    return { result: { output: stdout + stderr, error: null, isError: false }, wasmTier: true };
   }
 
   /** Tear down the warm session and free its owned window. */
