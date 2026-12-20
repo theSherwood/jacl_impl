@@ -11,11 +11,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# Grant GITHUB_TOKEN the permissions required for Pages deployment.
+# Grant GITHUB_TOKEN the permissions required for Pages deployment and deploy-failure alerts (#134).
 permissions:
   contents: read
   pages: write
   id-token: write
+  issues: write
 
 # Allow one concurrent deployment; don't cancel an in-progress one.
 concurrency:
@@ -111,3 +112,37 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  # #134 option 3: make a red post-merge Pages deploy impossible to miss. On failure on `main`,
+  # open (or comment on) a dedicated tracking issue; on the next green deploy on `main`, close it.
+  notify-deploy-status:
+    name: Report Pages deploy status (#134)
+    needs: [build, deploy]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      COMMIT_SHA: ${{ github.sha }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      DEPLOY_RESULT: ${{ needs.deploy.result }}
+    steps:
+      - name: Open/update alert issue on failure or close on recovery
+        run: |
+          TITLE="Pages deploy failing on main"
+          EXISTING=$(gh issue list --state open --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n1)
+          if [ "$BUILD_RESULT" = "failure" ] || [ "$DEPLOY_RESULT" = "failure" ]; then
+            BODY="Pages deploy failed on \`main\` (\`${COMMIT_SHA:0:7}\`): build=${BUILD_RESULT}, deploy=${DEPLOY_RESULT}.
+
+Run: ${RUN_URL}
+
+Filed automatically by \`pages.yml\` (#134) so failed post-merge deploys cannot go unnoticed."
+            if [ -n "$EXISTING" ]; then
+              gh issue comment "$EXISTING" --body "$BODY"
+            else
+              gh issue create --title "$TITLE" --body "$BODY"
+            fi
+          elif [ "$BUILD_RESULT" = "success" ] && [ "$DEPLOY_RESULT" = "success" ] && [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "Pages deploy recovered on \`main\` (\`${COMMIT_SHA:0:7}\`): ${RUN_URL}"
+          fi
