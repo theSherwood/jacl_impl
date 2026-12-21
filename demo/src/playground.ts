@@ -680,6 +680,7 @@ async function loadExamples() {
     const tour = examples.find((ex) => ex.name === "tour");
     if (tour && getSource(view) === DEFAULT_CODE) {
       setSource(view, tour.code);
+      currentExample = tour;
     }
   } catch {
     searchInput.placeholder = "Examples unavailable";
