@@ -6,6 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git build-essential gcc libffi-dev pkg-config \
       clang-18 llvm-18-dev libclang-18-dev mold lld nodejs npm \
+      unzip python3 xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 # Install rustup (no default toolchain; jobs pin exact toolchain via dtolnay/rust-toolchain).
