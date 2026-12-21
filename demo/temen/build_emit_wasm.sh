@@ -40,8 +40,8 @@ $EMCC \
   -o "$OUT/jacl_emit.js" \
   -s MODULARIZE=1 \
   -s EXPORT_NAME="createJaclEmit" \
-  -s EXPORTED_FUNCTIONS="['_jacl_emit_ir','_jacl_install_temen_stage_hook','_malloc','_free']" \
-  -s EXPORTED_RUNTIME_METHODS="['ccall','cwrap','UTF8ToString','stringToUTF8','lengthBytesUTF8']" \
+  -s EXPORTED_FUNCTIONS="['_jacl_emit_ir','_jacl_emit_obj','_jacl_install_temen_stage_hook','_malloc','_free']" \
+  -s EXPORTED_RUNTIME_METHODS="['ccall','cwrap','UTF8ToString','stringToUTF8','lengthBytesUTF8','HEAPU8','HEAPU32']" \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s INITIAL_MEMORY=16777216 \
   -s STACK_SIZE=1048576 \

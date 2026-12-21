@@ -79,9 +79,10 @@ fn main() {
     };
 
     eprintln!("emit_temen: translating runtime + catalog…");
-    let rt = if jacl_runtime_harness::program_uses_unir(&program) {
-        jacl_runtime_harness::translate_runtime()
-    } else if jacl_runtime_harness::program_uses_concurrency(&program) {
+    // Browser cards run on temen_browser.wasm (no Unir host), so link against core / single-threaded
+    // runtime directly — avoids pulling in 1.2 MB of unir_cabi (which has data_funcrefs and disables
+    // stub_unreachable_funcs, quadrupling tour.temen from ~385 KB to ~1.5 MB).
+    let rt = if jacl_runtime_harness::program_uses_concurrency(&program) {
         jacl_runtime_harness::translate_runtime_core()
     } else {
         jacl_runtime_harness::translate_runtime_single_threaded()

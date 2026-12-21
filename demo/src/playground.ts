@@ -98,8 +98,24 @@ function loadCompileMode(): CompileMode {
   return v === "guest" || v === "emit" ? v : "tierup";
 }
 let compileMode: CompileMode = loadCompileMode();
-// Memoize compiled IR by (mode, source) so re-running unchanged source skips the compile entirely.
+// Memoize compiled IR by (mode, source) and linked `.temen` bytes by (cacheKey, runtime) so
+// re-running unchanged source skips both compilation and linking.
 const irCache = new Map<string, { ir: string | Uint8Array; ran: CompileMode }>();
+const linkedCache = new Map<string, Uint8Array>();
+// Cache fetched precompiled `.temen` cards in memory so repeat unedited Runs pay 0ms network I/O.
+const cardCache = new Map<string, Promise<Uint8Array>>();
+function fetchCard(path: string): Promise<Uint8Array> {
+  let p = cardCache.get(path);
+  if (!p) {
+    p = fetch(`temen/${path}`).then((r) => {
+      if (!r.ok) throw new Error(`fetch temen/${path}: ${r.status}`);
+      return r.arrayBuffer();
+    }).then((buf) => new Uint8Array(buf));
+    p.catch(() => cardCache.delete(path));
+    cardCache.set(path, p);
+  }
+  return p;
+}
 
 // --- Editor construction ---
 function buildEditor(initial: string): EditorView {
@@ -345,8 +361,10 @@ function prewarmLive(runner: TemenJaclRunner, live: Live): void {
     }
   };
   const via = mode === "tierup" && live.warmCompiler ? viaTierup : mode === "guest" ? viaGuest : viaEmit;
-  for (let i = 0; i < PREWARM_PASSES; i++) passes.push(pass(via));
-  if (mode !== "guest") passes.push(pass(viaGuest)); // the macro fallback path, once
+  // `tierup` compiles & caches both the compiler module and its batched bounce-shim bundle on the
+  // very first pass; running 1 pass avoids blocking an early user Run behind redundant queue work.
+  const nPasses = mode === "tierup" && live.warmCompiler ? 1 : PREWARM_PASSES;
+  for (let i = 0; i < nPasses; i++) passes.push(pass(via));
   const next = () => { const f = passes.shift(); if (f) void f().then(() => idle(next)); };
   idle(next);
 }
@@ -364,6 +382,11 @@ async function initTemen(): Promise<void> {
     setStatus("Ready", "ok");
     runBtn.disabled = false;
     output.innerHTML = '<span class="placeholder">Press Run or Ctrl+Enter to execute</span>';
+    // Prefetch the default `tour` card and pre-boot the Worker driver in parallel so the very
+    // first Run skips both the tour.temen fetch and the 5.6 MB threads-wasm compile (#361).
+    const tourCard = temenManifest?.find((e) => e.name === "tour");
+    if (tourCard) void fetchCard(tourCard.temen).catch(() => {});
+    void ensureWorkers();
     void ensureLive().then((live) => live && prewarmLive(runner, live));
   } else {
     setStatus("WASM load failed", "error");
@@ -534,8 +557,8 @@ async function runOnTemen(source: string) {
     // Fast path: an *unedited* precompiled example runs its shipped .temen directly.
     const entry = temenEntryForCurrentSource(source);
     if (entry) {
+      const bytes = await fetchCard(entry.temen);
       const tRun = performance.now();
-      const bytes = new Uint8Array(await (await fetch(`temen/${entry.temen}`)).arrayBuffer());
       const result = workers ? await workers.run(bytes) : runner.runTemen(bytes);
       displayResult(result, { runMs: performance.now() - tRun, precompiled: true, workers: workers?.workers });
       return;
@@ -574,12 +597,22 @@ async function runOnTemen(source: string) {
     let wasmTier = false;
     if (workers) {
       // Link here (the single-threaded engine holds the resident runtime), run on the Workers.
-      const linked = runner.linkEncode(ir, live.runtime);
+      const linkKey = `par\0${cacheKey}`;
+      let linked: Uint8Array | { error: string } | undefined = linkedCache.get(linkKey);
+      if (!linked) {
+        linked = runner.linkEncode(ir, live.runtime);
+        if (linked instanceof Uint8Array) linkedCache.set(linkKey, linked);
+      }
       result = linked instanceof Uint8Array ? await workers.run(linked) : { output: "", error: linked.error, isError: true };
     } else if (live.runtimeSt && !NEEDS_CONCURRENT_RT.test(source)) {
       // Pure single-threaded program: link against jaclrt_st.temen (zero atomics/futexes/fibers)
       // and execute on temen's cooperative wasm-JIT tier (#354), falling back to threaded jaclrt.
-      const linked = runner.linkEncode(ir, live.runtimeSt);
+      const linkKey = `st\0${cacheKey}`;
+      let linked: Uint8Array | { error: string } | undefined = linkedCache.get(linkKey);
+      if (!linked) {
+        linked = runner.linkEncode(ir, live.runtimeSt);
+        if (linked instanceof Uint8Array) linkedCache.set(linkKey, linked);
+      }
       if (linked instanceof Uint8Array) {
         const out = await runner.runTemenJit(linked, undefined, `jacl-st:${cacheKey}`);
         result = out.result;
@@ -588,7 +621,13 @@ async function runOnTemen(source: string) {
         result = runner.linkRun(ir, live.runtime);
       }
     } else {
-      result = runner.linkRun(ir, live.runtime);
+      const linkKey = `mt\0${cacheKey}`;
+      let linked: Uint8Array | { error: string } | undefined = linkedCache.get(linkKey);
+      if (!linked) {
+        linked = runner.linkEncode(ir, live.runtime);
+        if (linked instanceof Uint8Array) linkedCache.set(linkKey, linked);
+      }
+      result = linked instanceof Uint8Array ? runner.runTemen(linked) : runner.linkRun(ir, live.runtime);
     }
     displayResult(result, { compileMs, runMs: performance.now() - tRun, mode: ran, cached, workers: workers?.workers, wasmTier });
   } catch (e) {

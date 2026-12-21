@@ -30,7 +30,7 @@ extern void jacl_install_temen_stage_hook(void) __attribute__((weak));
 
 /* Read all of stdin into a growable buffer (NUL-terminated); returns the buffer (caller frees). */
 static char *read_stdin(void) {
-  size_t cap = 1u << 20, len = 0;
+  size_t cap = 64u << 10, len = 0;
   char *src = (char *)malloc(cap);
   if (!src) return NULL;
   for (;;) {
