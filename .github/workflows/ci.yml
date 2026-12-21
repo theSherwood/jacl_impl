@@ -189,11 +189,17 @@ jobs:
         with:
           node-version: 20
 
+      - name: Ensure emsdk prerequisites (unzip, python3, xz)
+        run: |
+          if ! command -v unzip >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+            apt-get update && apt-get install -y --no-install-recommends unzip python3 xz-utils
+          fi
+
       - name: Setup Emscripten (for stage_gate.mjs — #134)
         uses: mymindstorm/setup-emsdk@v14
         with:
           version: latest
-          actions-cache-folder: emsdk-cache
+          no-cache: true
 
       # temen-llvm is its OWN workspace (its own Cargo.lock and target/), so leaving it out
       # meant the LLVM-bindings crate — the slowest thing in the job by far — was never cached

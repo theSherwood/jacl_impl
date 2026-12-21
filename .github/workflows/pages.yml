@@ -133,11 +133,8 @@ jobs:
           TITLE="Pages deploy failing on main"
           EXISTING=$(gh issue list --state open --search "in:title \"${TITLE}\"" --json number,title --jq ".[] | select(.title == \"${TITLE}\") | .number" | head -n1)
           if [ "$BUILD_RESULT" = "failure" ] || [ "$DEPLOY_RESULT" = "failure" ]; then
-            BODY="Pages deploy failed on \`main\` (\`${COMMIT_SHA:0:7}\`): build=${BUILD_RESULT}, deploy=${DEPLOY_RESULT}.
-
-Run: ${RUN_URL}
-
-Filed automatically by \`pages.yml\` (#134) so failed post-merge deploys cannot go unnoticed."
+            BODY=$(printf 'Pages deploy failed on `main` (`%s`): build=%s, deploy=%s.\n\nRun: %s\n\nFiled automatically by `pages.yml` (#134) so failed post-merge deploys cannot go unnoticed.\n' \
+              "${COMMIT_SHA:0:7}" "$BUILD_RESULT" "$DEPLOY_RESULT" "$RUN_URL")
             if [ -n "$EXISTING" ]; then
               gh issue comment "$EXISTING" --body "$BODY"
             else
