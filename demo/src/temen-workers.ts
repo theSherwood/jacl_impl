@@ -21,13 +21,20 @@ interface Engine {
   memory: WebAssembly.Memory;
 }
 
+/** Callable runner returned by `par.makeRunner(engine)`. */
+interface ParRunner {
+  (
+    guest: Uint8Array,
+    opts: { onramp: boolean; env: string[]; stdin?: Uint8Array | null; winSize: number; tierup?: boolean },
+  ): Promise<{ value: bigint | null; exit: number | null; started: number; reused?: number }>;
+  isBroken?: () => boolean;
+  close?: () => void;
+}
+
 /** What temen's `par.js` exports (the subset used here). */
 interface ParModule {
   loadEngine(prev?: Engine | null): Promise<Engine>;
-  makeRunner(engine: Engine): (
-    guest: Uint8Array,
-    opts: { onramp: boolean; env: string[]; stdin?: Uint8Array | null; winSize: number },
-  ) => Promise<{ value: bigint | null; exit: number | null; started: number }>;
+  makeRunner(engine: Engine): ParRunner;
   readParStdout(engine: Engine): string;
   readParStderr(engine: Engine): string;
 }
@@ -47,13 +54,20 @@ function declaredWindow(module: Uint8Array): number {
 }
 
 export class WorkerDriver {
+  private engine: Engine;
+  private runner: ParRunner;
+  private queue: Promise<unknown> = Promise.resolve();
+
   private constructor(
     private readonly par: ParModule,
-    /** The first engine: its compiled module is reused for every run's fresh one. */
+    /** First loaded engine: its compiled WebAssembly.Module is reused if we ever rotate after a broken pool. */
     private readonly compiled: Engine,
     /** How many pool workers a run asks for. */
     readonly workers: number,
-  ) {}
+  ) {
+    this.engine = compiled;
+    this.runner = par.makeRunner(compiled);
+  }
 
   /**
    * Load temen's Worker orchestration and threads engine from `base` (the `temen-web/` directory), or
@@ -73,14 +87,25 @@ export class WorkerDriver {
   }
 
   /** Run a linked `.temen` (a precompiled card, or {@link TemenJaclRunner.linkEncode}'s output). */
-  async run(module: Uint8Array, stdin?: Uint8Array): Promise<RunResult> {
-    // A fresh engine per run (~0.5 ms: the compiled module is reused): a run never frees what it
-    // allocates in the shared memory — the 64 MiB window, every vCPU's stack — so reusing one engine
-    // would grow it by that much on every Run. The previous run's memory goes with its Workers.
-    const engine = await this.par.loadEngine(this.compiled);
+  run(module: Uint8Array, stdin?: Uint8Array): Promise<RunResult> {
+    const next = this.queue.then(() => this.runNow(module, stdin));
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  private async runNow(module: Uint8Array, stdin?: Uint8Array): Promise<RunResult> {
+    // Reuse the healthy engine across runs (temen#2444 + temen#3499): `X2Run` drops its window at
+    // run end, `par.js` frees its staging buffers via `temen_par_dealloc`, and keeping the same
+    // `WebAssembly.Memory` keeps both the warm Worker pool (<1 ms dispatch) and `LAST_PROGRAM`
+    // decode/compile cache alive. Rotate only if a torn-down run poisoned the pool (`isBroken()`).
+    if (this.runner.isBroken?.()) {
+      this.engine = await this.par.loadEngine(this.compiled);
+      this.runner = this.par.makeRunner(this.engine);
+    }
+    const engine = this.engine;
     let exit: number | null;
     try {
-      ({ exit } = await this.par.makeRunner(engine)(module, {
+      ({ exit } = await this.runner(module, {
         onramp: true,
         env: [`JACL_WORKERS=${this.workers}`],
         stdin: stdin ?? null,

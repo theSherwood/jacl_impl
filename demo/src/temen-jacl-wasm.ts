@@ -521,7 +521,11 @@ interface JaclEmitModule {
   cwrap(name: string, ret: string, args: string[]): (...a: unknown[]) => number;
   ccall(name: string, ret: string | null, argTypes: string[], args: unknown[]): unknown;
   UTF8ToString(ptr: number): string;
+  _malloc(bytes: number): number;
   _free(ptr: number): void;
+  _jacl_emit_obj?: (srcPtr: number, outLenPtr: number) => number;
+  HEAPU8?: Uint8Array;
+  HEAPU32?: Uint32Array;
   /** Set by us: the macro-body staging callback the `jacl_temen_stage` JS-library import calls. */
   temenStageRun?: (moduleBytes: Uint8Array, argWire: Uint8Array) => Uint8Array | null;
 }
@@ -530,17 +534,23 @@ interface JaclEmitModule {
 export type MacroStageRun = (moduleBytes: Uint8Array, argWire: Uint8Array) => Uint8Array | null;
 
 /** Frontend output: either the TEMEN IR text, or a compile diagnostic (syntax/type/codegen error). */
-/** A successful compile is a binary TEMEN object from the self-hosted card, or temen-text from the
- *  Emscripten frontend; {@link TemenJaclRunner.linkRun} takes either (the engine sniffs by magic). */
+/** A successful compile is a binary TEMEN object from the self-hosted card or `jacl_emit_obj`, or
+ *  temen-text from the fallback `jacl_emit_ir`; {@link TemenJaclRunner.linkRun} sniffs by magic. */
 export type EmitResult = { ir: string | Uint8Array } | { error: string };
 
 export class JaclFrontend {
-  private readonly emit: (src: string) => number;
+  private readonly emitText: (src: string) => number;
+  private readonly emitObj: ((src: string, outLenPtr: number) => number) | null;
   private readonly mod: JaclEmitModule;
 
   private constructor(mod: JaclEmitModule) {
     this.mod = mod;
-    this.emit = (src: string) => mod.cwrap("jacl_emit_ir", "number", ["string"])(src);
+    this.emitText = (src: string) => mod.cwrap("jacl_emit_ir", "number", ["string"])(src);
+    this.emitObj =
+      typeof mod._jacl_emit_obj === "function" && mod.HEAPU8 && mod.HEAPU32
+        ? (src: string, outLenPtr: number) =>
+            mod.cwrap("jacl_emit_obj", "number", ["string", "number"])(src, outLenPtr)
+        : null;
   }
 
   /**
@@ -558,12 +568,29 @@ export class JaclFrontend {
     return new JaclFrontend(mod);
   }
 
-  /** Compile a single JACL source string to TEMEN IR text, or return its compile diagnostic. */
+  /** Compile a single JACL source string to a binary TEMEN object (or text fallback), or return its compile diagnostic. */
   emitIr(source: string): EmitResult {
-    const ptr = this.emit(source);
+    const MARK = "%%ERROR%%\n";
+    if (this.emitObj && this.mod.HEAPU8 && this.mod.HEAPU32) {
+      const lenPtr = this.mod._malloc(4);
+      const ptr = this.emitObj(source, lenPtr);
+      const n = this.mod.HEAPU32[lenPtr >>> 2];
+      this.mod._free(lenPtr);
+      if (!ptr) return { error: "compiler produced no output" };
+      const bytes = this.mod.HEAPU8.slice(ptr, ptr + n);
+      this.mod._free(ptr);
+      if (bytes.length >= MARK.length - 1) {
+        const head = new TextDecoder().decode(bytes.subarray(0, MARK.length));
+        if (head.startsWith("%%ERROR%%")) {
+          return { error: new TextDecoder().decode(bytes).slice(MARK.length) };
+        }
+      }
+      if (bytes.length === 0) return { error: "compiler produced no output" };
+      return { ir: bytes };
+    }
+    const ptr = this.emitText(source);
     const out = this.mod.UTF8ToString(ptr);
     this.mod._free(ptr);
-    const MARK = "%%ERROR%%\n";
     if (out.startsWith(MARK)) return { error: out.slice(MARK.length) };
     return { ir: out };
   }
