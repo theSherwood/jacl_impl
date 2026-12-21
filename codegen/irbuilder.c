@@ -806,12 +806,6 @@ static void out_idxs(Out *o, const IrVal *idxs, int n) {
   out_uleb(o, (uint64_t)n);
   for (int i = 0; i < n; i++) out_uleb(o, idxs[i]);
 }
-/* Length-prefixed string (temen-encode `write_str`). */
-static void out_str_bin(Out *o, const char *s) {
-  size_t n = strlen(s);
-  out_uleb(o, n);
-  out_raw(o, s, n);
-}
 
 /* The import + type sections `temen_text::parse_module` interns from name-inline
  * `call.sym "name" (sig) v<h> (args)` — reconstructed here so the binary references the
@@ -1040,11 +1034,50 @@ static void enc_func(Out *o, const IrFunc *f, ImportTable *tab) {
   }
 }
 
+/* Wire v20 (temen#3472): interned module symbol table (imports + exports), written once after
+ * the memory descriptor so section headers reference compact SymId ulebs. */
+typedef struct {
+  const char **names;
+  size_t *lens;
+  int n, cap;
+  size_t total_bytes;
+  uint32_t ix[IRB_INTERN_CAP]; /* hash -> sym index + 1 */
+} SymTab;
+
+static uint32_t sym_intern(SymTab *s, const char *name) {
+  size_t len = strlen(name);
+  uint32_t mask = IRB_INTERN_CAP - 1, h = 0;
+  int hashed = (uint32_t)s->n * 4u < IRB_INTERN_CAP * 3u;
+  if (hashed) {
+    for (h = irb_hash_bytes(2166136261u, name, len) & mask;; h = (h + 1) & mask) {
+      uint32_t slot = s->ix[h];
+      if (!slot) break;
+      if (s->lens[slot - 1] == len && !memcmp(s->names[slot - 1], name, len)) return slot - 1;
+    }
+  } else {
+    for (int i = 0; i < s->n; i++)
+      if (s->lens[i] == len && !memcmp(s->names[i], name, len)) return (uint32_t)i;
+  }
+  if (s->n == s->cap) {
+    s->cap = s->cap ? s->cap * 2 : 8;
+    s->names = realloc(s->names, (size_t)s->cap * sizeof(const char *));
+    s->lens = realloc(s->lens, (size_t)s->cap * sizeof(size_t));
+    if (!s->names || !s->lens) { fprintf(stderr, "irbuilder: out of memory\n"); abort(); }
+  }
+  s->names[s->n] = name;
+  s->lens[s->n] = len;
+  s->total_bytes += len;
+  if (hashed) s->ix[h] = (uint32_t)s->n + 1;
+  return (uint32_t)s->n++;
+}
+
 uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
-  /* Pre-pass: build the import/type tables (first-encounter order) before writing the
-   * sections, since they precede the funcs on the wire but are discovered from call sites. */
+  /* Pre-pass: build the import/type tables (first-encounter order) and track object-dialect
+   * HeaderPicFacts flags (`temen_ir::pic_flag`: bit 0 = USES_REF_FUNC, bit 2 = USES_FIBERS,
+   * bit 4 = USES_DATA_SELF) before writing sections. */
   ImportTable tab; memset(&tab, 0, sizeof tab);
   int has_data_self = 0;
+  uint8_t pic_flags = 0;
   for (int fi = 0; fi < m->nfuncs; fi++) {
     IrFunc *f = m->funcs[fi];
     for (int bi = 0; bi < f->nblocks; bi++) {
@@ -1060,35 +1093,27 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
           intern_type(&tab, in->sig_params, in->sig_np, in->sig_results, in->sig_nr);
         } else if (in->kind == K_DATA_SELF) {
           has_data_self = 1;
+          pic_flags |= (uint8_t)(1u << 4); /* temen_ir::pic_flag::USES_DATA_SELF */
+        } else if (in->kind == K_REF_FUNC) {
+          pic_flags |= (uint8_t)(1u << 0); /* temen_ir::pic_flag::USES_REF_FUNC */
+        } else if (in->kind == K_SUSPEND) {
+          pic_flags |= (uint8_t)(1u << 2); /* temen_ir::pic_flag::USES_FIBERS */
         }
       }
     }
   }
 
+  /* v20 (temen#3472): intern all import and export names into the module symbol table. */
+  SymTab stab; memset(&stab, 0, sizeof stab);
+  for (int i = 0; i < tab.nimports; i++) sym_intern(&stab, tab.imports[i].name);
+  for (int i = 0; i < m->nexports; i++) sym_intern(&stab, m->exports[i].name);
+
   Out o = {0};
   /* Unified TEMEN container header (WIRE.md), 16 bytes little-endian:
    *   [0..8)  MAGIC   = "TEMEN\0\0\0"
    *   [8..10) kind    : u16   — 0 = KIND_MODULE (runnable), 1 = KIND_OBJECT (pre-link unit)
-   *   [10..12) version: u16   = 16 (v16 gives the integer binary and compare ops' one-byte
-   *                              opcodes to their immediate forms, and writes an op of two values
-   *                              as its family's opcode and then the op, temen#2585: see
-   *                              `enc_inst`. v15 gives `thread.join` two results, `(status, value)`,
-   *                              temen#2667; irb emits no `thread.join`, so its streams are as v14's.
-   *                              v14 gives each block header a parent in a dominator tree and a
-   *                              capture list, temen#2454; irb's blocks are block-local, so every
-   *                              parent is the entry and no block captures: see `enc_func`.
-   *                              v13 added a data-image funcref-slot section after the data
-   *                              segments, in both dialects; JACL bakes no funcref into data, so it
-   *                              is empty. v13 also lets the shadow-arena flag be `2`, a non-default
-   *                              stride; we declare no arena. v12 added thread-local templates to the
-   *                              object dialect: a template section after `data.funcref`, and a
-   *                              `tls` flag byte on `data.self`/`data.sym`, `data.ptr` entries and
-   *                              data exports. JACL has no thread-locals: an empty section and a 0
-   *                              flag on each `data.self`.
-   *                              v11 added a module-declared shadow-arena flag to the memory
-   *                              descriptor, INVARIANTS.md #16; JACL declares no arena, so we emit
-   *                              the absent flag. v10 added a per-offer impl-export policy byte we
-   *                              never set.)
+   *   [10..12) version: u16   = 20 (v20, temen#3472: flat interned SymTable right after memory +
+   *                              verified object-only HeaderPicFacts right before funcs).
    *   [12..16) flags  : u32   = 0 (reserved; a set bit fails closed on decode)
    * The object dialect (a pre-link unit carrying `data.self` link-form addresses, decoded by
    * `decode_unit`) is now the header `kind`, not a payload flag byte. Emit KIND_OBJECT only when the
@@ -1099,13 +1124,17 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   static const uint8_t magic[8] = {'T', 'E', 'M', 'E', 'N', 0, 0, 0};
   out_raw(&o, magic, 8);
   out_u8(&o, has_data_self ? 0x01 : 0x00); out_u8(&o, 0x00); /* kind:u16 LE (0=module, 1=object) */
-  out_u8(&o, 19); out_u8(&o, 0x00);                          /* version:u16 LE = 19 */
+  out_u8(&o, 20); out_u8(&o, 0x00);                          /* version:u16 LE = 20 */
   out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); /* flags:u32 LE = 0 */
-  /* Memory descriptor: presence flag, then size_log2, then the v11 shadow-arena flag (and, if
-   * set, its `[base, end)` as two ulebs). JACL's GC owns its heap placement and declares no
-   * durable shadow arena, so the flag is always absent. */
+  /* Memory descriptor: presence flag, then size_log2, then reserved 0 byte (shadow-arena retired
+   * in temen#3319). */
   if (m->has_memory) { out_u8(&o, 1); out_u8(&o, m->mem_log2); out_u8(&o, 0); }
   else out_u8(&o, 0);
+  /* v20 SymTable: nsyms, total_bytes, lens[0..nsyms], contiguous symbol bytes. */
+  out_uleb(&o, (uint64_t)stab.n);
+  out_uleb(&o, (uint64_t)stab.total_bytes);
+  for (int i = 0; i < stab.n; i++) out_uleb(&o, (uint64_t)stab.lens[i]);
+  for (int i = 0; i < stab.n; i++) out_raw(&o, stab.names[i], stab.lens[i]);
   /* Data segments: count, then each `readonly` flag (irb data is always `ro`), offset,
    * length-prefixed bytes. */
   out_uleb(&o, (uint64_t)m->ndata);
@@ -1129,18 +1158,18 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   /* Object-only thread-local template section (v12), after `data.funcref`: none — JACL declares
    * no thread-locals. Omitted for a runnable module. */
   if (has_data_self) out_uleb(&o, 0);
-  /* Import section: name, shape tag (0=func) + type index, mode byte (0=required). */
+  /* Import section (v20): SymId, shape tag (0=func) + type index, mode byte (0=required). */
   out_uleb(&o, (uint64_t)tab.nimports);
   for (int i = 0; i < tab.nimports; i++) {
-    out_str_bin(&o, tab.imports[i].name);
+    out_uleb(&o, sym_intern(&stab, tab.imports[i].name));
     out_u8(&o, 0);
     out_uleb(&o, tab.imports[i].type_idx);
     out_u8(&o, 0);
   }
-  /* Export section: each export's name and function index (a program's `__jacl_entry`). */
+  /* Export section (v20): SymId and function index (a program's `__jacl_entry`). */
   out_uleb(&o, (uint64_t)m->nexports);
   for (int i = 0; i < m->nexports; i++) {
-    out_str_bin(&o, m->exports[i].name);
+    out_uleb(&o, sym_intern(&stab, m->exports[i].name));
     out_uleb(&o, (uint64_t)m->exports[i].func);
   }
   /* Object-only data-export section (v9), written only in the object dialect: none. */
@@ -1154,6 +1183,17 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   }
   /* Impl-export section: none. */
   out_uleb(&o, 0);
+  /* v20 (temen#3472): object-only `HeaderPicFacts` right before function bodies. `irb` emits no
+   * `data.sym`, `ref.sym`, or `data.top`, and `intern_import` discovers `call.sym` indices
+   * sequentially 0..tab.nimports in first-encounter order. */
+  if (has_data_self) {
+    out_u8(&o, pic_flags);
+    out_u8(&o, 0); /* uses_data_top = false */
+    out_uleb(&o, 0); /* data_syms = [] */
+    out_uleb(&o, 0); /* ref_syms = [] */
+    out_uleb(&o, (uint64_t)tab.nimports);
+    for (int i = 0; i < tab.nimports; i++) out_uleb(&o, (uint64_t)i);
+  }
   /* Functions. v17 (temen#2596): each body after its length in bytes, so temen finds every body
    * without decoding the ones before it. The length goes in four bytes, a padded uleb128 temen
    * reads as any other, kept before the body and filled in once it is written. */
@@ -1171,6 +1211,8 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   for (int i = 0; i < tab.ntypes; i++) { free(tab.types[i].params); free(tab.types[i].results); }
   free(tab.types);
   free(tab.imports);
+  free(stab.names);
+  free(stab.lens);
 
   if (!o.buf) { o.buf = xmalloc(1); }
   *out_len = o.len;
