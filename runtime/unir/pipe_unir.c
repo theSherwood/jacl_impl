@@ -849,6 +849,52 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
   if (n < 1 || n > JACL_STAGES_MAX) return pipe_err("1..16 stages", JACL_NIL, JACL_NIL);
   unir_vat *vat = vat_take();
   vat_give();
+  if (n == 1 && !has_input) {
+    JaclVal argv0 = jacl_vec_get_at(stages, jaclrt_i32(0));
+    JaclVal name0 = jacl_vec_get_at(argv0, jaclrt_i32(0));
+    if (jaclrt_is_string(name0)) {
+      uint32_t nl = jacl_str_len(name0);
+      if (nl < JACL_STAGE_NAME) {
+        char tb[4 + JACL_STAGE_NAME] = "tui.";
+        jacl_str_bytes(name0, tb + 4, JACL_STAGE_NAME);
+        int64_t tmod = UNIR_ENOCAP;
+        if (vat) {
+          vat_take();
+          tb[3] = '.';
+          tmod = unir_endowed(vat, tb, 4 + nl);
+          if (tmod < 0) {
+            tb[3] = '/';
+            tmod = unir_endowed(vat, tb, 4 + nl);
+          }
+          vat_give();
+        }
+        if (tmod >= 0) {
+          /* Full-screen job granted under `tui.<name>` (#363, theSherwood/nisaba#54). */
+          int32_t argc = jaclrt_as_i32(jacl_len(argv0));
+          char ab[1024];
+          uint32_t al = 0;
+          for (int32_t k = 1; k < argc; k++) {
+            JaclVal a = jacl_vec_get_at(argv0, jaclrt_i32(k));
+            if (k > 1 && al < sizeof(ab) - 1) ab[al++] = ' ';
+            if (jaclrt_is_string(a)) {
+              uint32_t sl = jacl_str_len(a);
+              if (al + sl >= sizeof(ab)) sl = (uint32_t)(sizeof(ab) - 1 - al);
+              jacl_str_bytes(a, ab + al, sl + 1);
+              al += sl;
+            }
+          }
+          ab[al] = '\0';
+          JACL_KEEP(tk, 4);
+          tk[0] = jacl_str_new(tb, 4 + nl);
+          tk[1] = jacl_str_new(ab, al);
+          tk[2] = jacl_int_result(100000000000LL);
+          tk[3] = jacl_int_result(1073741824LL);
+          JaclVal res = full_screen_job("full-screen", tk[0], tk[1], tk[2], tk[3], 0);
+          JACL_KEEP_RETURN(tk, res);
+        }
+      }
+    }
+  }
   int64_t module[JACL_STAGES_MAX], out[JACL_STAGES_MAX], err[JACL_STAGES_MAX];
   int64_t in_edge = -1;
   char nb[4 + JACL_STAGE_NAME] = "bin.";
