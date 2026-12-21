@@ -880,17 +880,19 @@ static int64_t job_region_named(JaclVal s, const unir_schema *grid) {
   return r < 0 ? r : 0;
 }
 
-/* The shell's desk for its jobs' sessions with the store (theSherwood/unir#374, unir#624), opened
- * on first use if the shell holds one, under the vat's lock. */
+/* The shell's desks for its jobs' sessions with the store and mount (theSherwood/unir#374,
+ * unir#624), opened on first use if the shell holds them, under the vat's lock. */
 static unir_jobs *jacl_unir_store_jobs;
+static unir_jobs *jacl_unir_mount_jobs;
 
 /* The line's full-screen job (theSherwood/unir#369): IMAGE run with ARGS in a region the shell's
  * jobs session gives it, granted FUEL and MEMORY. The terminal shows the region over the whole
  * display while it runs, the keys typed go to it, and each screen it reports replaces the last in
  * the job's live grid block. The legacy adapter (`adapter`) is passed the program's terminal; a
- * job that draws its own region, the clock if the shell holds one, and a session with the store
- * as `store` if the shell holds a desk for them (`store-jobs`). Both are passed this vat's output.
- * Its exit status, or an error naming `what`. Cancelled, it kills the job first. */
+ * job that draws its own region, the clock, entropy, optional libc/clipboard caps if the shell
+ * holds them, and sessions with the store (`store`) and mount (`mount`) if the shell holds desks
+ * for them (`store-jobs`, `mount-jobs`). Both are passed this vat's output. Its exit status, or an
+ * error naming `what`. Cancelled, it kills the job first. */
 static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, JaclVal fuel,
                                JaclVal memory, int adapter) {
   int64_t f, m;
@@ -903,7 +905,7 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
   uint32_t id = named->job;   /* the region's id: the job's number */
   static unir_schema *grid;
   if (!grid) grid = unir_schema_grid();
-  char ab[256];
+  char ab[1024];
   int64_t al = transcript_str(args, ab, sizeof ab), module;
   int32_t cap = (int32_t)JACL_SCREEN;
   JACL_KEEP(keep, 3);
@@ -916,9 +918,9 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
   int64_t st = 0;
   if (!jacl_unir_jobs) jacl_unir_jobs = unir_jobs_open(vat, "jobs", 4, &st);
   unir_jobs *jobs = jacl_unir_jobs;
-  unir_grant g[3];
+  unir_grant g[7];
   uint64_t gn = 0;
-  unir_job_session session[1];
+  unir_job_session session[2];
   uint64_t sn = 0;
   if (jobs) {
     job_pass(vat, "stdout", 6, g, &gn);
@@ -928,9 +930,16 @@ static JaclVal full_screen_job(const char *what, JaclVal image, JaclVal args, Ja
     } else {
       job_pass(vat, "clock", 5, g, &gn);
       job_pass(vat, "entropy", 7, g, &gn);
+      job_pass(vat, "stdin", 5, g, &gn);
+      job_pass(vat, "stderr", 6, g, &gn);
+      job_pass(vat, "exit", 4, g, &gn);
+      job_pass(vat, "clipboard", 9, g, &gn);
       if (!jacl_unir_store_jobs) jacl_unir_store_jobs = unir_jobs_open(vat, "store-jobs", 10, &st);
       if (jacl_unir_store_jobs)
         session[sn++] = (unir_job_session){jacl_unir_store_jobs, "store", 5, 0, 0};
+      if (!jacl_unir_mount_jobs) jacl_unir_mount_jobs = unir_jobs_open(vat, "mount-jobs", 10, &st);
+      if (jacl_unir_mount_jobs)
+        session[sn++] = (unir_job_session){jacl_unir_mount_jobs, "mount", 5, 0, 0};
     }
   }
   /* It holds the vat until the activator has answered and the job is spawned. */

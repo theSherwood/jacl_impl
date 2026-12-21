@@ -1987,8 +1987,9 @@ static JaclVal jacl_caps_collect(int bins_only) {
     uint32_t klen = name_len;
     if (bins_only) {
       if (name_len <= 4u) continue;
-      if (!(name[0] == 'b' && name[1] == 'i' && name[2] == 'n' && (name[3] == '.' || name[3] == '/')))
-        continue;
+      int is_bin = name[0] == 'b' && name[1] == 'i' && name[2] == 'n' && (name[3] == '.' || name[3] == '/');
+      int is_tui = name[0] == 't' && name[1] == 'u' && name[2] == 'i' && (name[3] == '.' || name[3] == '/');
+      if (!is_bin && !is_tui) continue;
       key = name + 4;
       klen = name_len - 4u;
     }

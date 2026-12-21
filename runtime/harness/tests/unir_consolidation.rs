@@ -52,19 +52,28 @@ proc main {} {
   def bs [bins]
   assert [map-has $cs "bin.ls"]
   assert [map-has $cs "bin/grep"]
+  assert [map-has $cs "tui.nisaba"]
   assert [map-has $cs "device/battery"]
   assert [map-has $cs "ui/cells"]
 
   assert [map-has $bs "ls"]
   assert [map-has $bs "grep"]
+  assert [map-has $bs "nisaba"]
   assert [not [map-has $bs "battery"]]
 
   def ls_cap [map-get $bs "ls"]
   def grep_cap [map-get $bs "grep"]
+  def tui_cap [map-get $bs "nisaba"]
   assert [== [map-get $ls_cap "__cap"] $true]
   assert [== [cap-label $ls_cap] "bin.ls"]
   assert [== [cap-label $grep_cap] "bin/grep"]
+  assert [== [cap-label $tui_cap] "tui.nisaba"]
   assert [== [cap-label [map-get $ls_cap "handle"]] "bin.ls"]
+
+  ## Single-stage `!nisaba` dispatches to full_screen_job when `tui.nisaba` is granted (#363).
+  def r [!nisaba "foo.txt"]
+  assert [error? $r]
+  assert [== [to-string [error-val $r]] "full-screen: only in a job"]
 
   print "caps-reflect ok"
   0
@@ -76,6 +85,7 @@ main
     let caps = [
         ("bin.ls", host_cap(|_, _, _| 0)),
         ("bin/grep", host_cap(|_, _, _| 0)),
+        ("tui.nisaba", host_cap(|_, _, _| 0)),
         ("device/battery", host_cap(|_, _, _| 85)),
         ("ui/cells", host_cap(|_, _, _| 0)),
     ];
