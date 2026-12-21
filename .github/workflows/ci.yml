@@ -189,6 +189,12 @@ jobs:
         with:
           node-version: 20
 
+      - name: Setup Emscripten (for stage_gate.mjs — #134)
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+          actions-cache-folder: emsdk-cache
+
       # temen-llvm is its OWN workspace (its own Cargo.lock and target/), so leaving it out
       # meant the LLVM-bindings crate — the slowest thing in the job by far — was never cached
       # and was rebuilt every run. That is what made "Build the self-hosted compiler card"
@@ -204,11 +210,11 @@ jobs:
 
       # This job exists because of jacl #134: the playground's gates only ran in pages.yml,
       # which is push-to-main only, so a PR could not see them. PR #92 broke the run-path gate,
-      # merged green, and the deploy then failed 17 times before anyone looked. The run path is
-      # the part that broke and the cheap part to cover — it needs no Emscripten, unlike
-      # stage_gate.mjs, which still runs post-merge only.
+      # merged green, and the deploy then failed 17 times before anyone looked. It covers the
+      # concurrent run path, the single-threaded wasm-tier path (#354), precompiled cards, and
+      # the Emscripten macro-staging seam (`stage_gate.mjs`).
       #
-      # The three builds are separate steps on purpose: the first version was one step, and its
+      # The builds are separate steps on purpose: the first version was one step, and its
       # 2m46s told us nothing about which of the three to attack.
 
       # The cdylib is built entirely from vendor/temen, a *pinned* submodule — it does not
@@ -230,9 +236,9 @@ jobs:
         if: steps.cdylib-cache.outputs.cache-hit != 'true'
         run: ( cd vendor/temen/browser && cargo build --release --lib --target wasm32-unknown-unknown )
 
-      # These two *do* depend on repo sources — the runtime and the compiler are what a PR
-      # changes — so they are rebuilt every time and only their cargo deps are cached.
-      - name: Bake the runtime IR (jaclrt.temen)
+      # These *do* depend on repo sources — the runtime, compiler, and Emscripten frontend are
+      # what a PR changes — so they are rebuilt every time and only their cargo/emsdk deps are cached.
+      - name: Bake the runtime IR (jaclrt.temen, jaclrt_st.temen, jaclrt_staging.temeno)
         run: bash runtime/build.sh
 
       # --selftest also runs the compiler-guest's own tests on TEMEN: compile, in-guest macro staging,
@@ -242,15 +248,22 @@ jobs:
       - name: Build the self-hosted compiler card (jacl_compiler.temen) and run its selftests
         run: bash codegen/selfhost/build_compiler_temen.sh --selftest
 
-      # Both asset scripts are deliberately fail-soft: they exit 0 when the toolchain is
-      # missing, so the Pages build can degrade to precompiled examples. That is wrong for a
-      # gate — a skip must not read as a pass — so assert the inputs exist before running it.
+      - name: Build the Emscripten frontend (jacl_emit.wasm)
+        run: bash demo/temen/build_emit_wasm.sh
+
+      # Asset scripts are deliberately fail-soft: they exit 0 when a toolchain is missing, so the
+      # Pages build can degrade to precompiled examples. That is wrong for a gate — a skip must
+      # not read as a pass — so assert every gate input exists before running them.
       - name: Check the gate's inputs were produced
         run: |
           missing=0
           for f in vendor/temen/browser/target/wasm32-unknown-unknown/release/temen_browser.wasm \
                    runtime/build/jaclrt.temen \
-                   codegen/selfhost/build/jacl_compiler.temen; do
+                   runtime/build/jaclrt_st.temen \
+                   runtime/build/jaclrt_staging.temeno \
+                   codegen/selfhost/build/jacl_compiler.temen \
+                   demo/wasm/jacl_emit.js \
+                   demo/wasm/jacl_emit.wasm; do
             if [ ! -s "$f" ]; then echo "missing or empty: $f" >&2; missing=1; fi
           done
           [ "$missing" = 0 ] || { echo "the asset build skipped something (fail-soft) — not a pass" >&2; exit 1; }
@@ -262,7 +275,22 @@ jobs:
             codegen/selfhost/build/jacl_compiler.temen \
             runtime/build/jaclrt.temen
 
-      # The gate above covers the *link-and-run* path (`temen_link_run`), which drops unreachable
+      - name: Gate — single-threaded wasm-tier run path (#354)
+        run: |
+          node demo/temen/st_wasm_tier_gate.mjs \
+            vendor/temen/browser/target/wasm32-unknown-unknown/release/temen_browser.wasm \
+            codegen/selfhost/build/jacl_compiler.temen \
+            runtime/build/jaclrt_st.temen
+
+      - name: Gate — Emscripten macro-staging path (stage_gate.mjs, #134)
+        run: |
+          node demo/temen/stage_gate.mjs \
+            demo/wasm/jacl_emit.js \
+            vendor/temen/browser/target/wasm32-unknown-unknown/release/temen_browser.wasm \
+            runtime/build/jaclrt_staging.temeno \
+            runtime/build/jaclrt.temen
+
+      # The gates above cover the *link-and-run* path (`temen_link_run`), which drops unreachable
       # runtime code before running. A precompiled card (`emit_temen`, what the playground ships for
       # an unedited example) runs through `temen_run_onramp` instead, and nothing here ran one: after
       # jacl #158 every card was refused (STATUS_UNSUPPORTED) and CI stayed green (fixed in #162).
