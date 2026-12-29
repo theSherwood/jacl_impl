@@ -104,10 +104,11 @@ fn scan_module(m: &Module, reachable: &[bool]) -> (Seams, Seams, Vec<(usize, Str
             if r {
                 if matches!(b.term, temen_ir::Terminator::ReturnCallIndirect { .. }) { indirect[0] += 1; }
             }
-            for inst in &b.insts {
+            if matches!(b.term, temen_ir::Terminator::LongJmp { .. }) { set!(park); }
+            for inst in f.insts_of(b) {
                 match inst {
-                    Inst::CapCall(c) => {
-                        let temen_ir::CapCall { type_id, op, sig, args, .. } = &**c;
+                    Inst::CapCall { sig, idx } => {
+                        let temen_ir::CapCall { type_id, op, args, .. } = f.cap_call(*idx);
                         match (*type_id, *op) {
                             (cap_id::INSTANTIATOR, 0 | 1 | 5) => set!(instantiate),
                             (cap_id::INSTANTIATOR, _) => set!(coro),
@@ -119,12 +120,12 @@ fn scan_module(m: &Module, reachable: &[bool]) -> (Seams, Seams, Vec<(usize, Str
                             Some(temen_ir::TypeEntry::Func(ft)) => ft.results.len(),
                             _ => 0,
                         };
-                        if let Some(why) = declined_shape(*type_id, *op, args.len(), nres) {
+                        if let Some(why) = declined_shape(*type_id, *op, args.len as usize, nres) {
                             declined.push((fi, why, r));
                         }
                     }
                     Inst::CallIndirect { .. } => { if r { indirect[0] += 1; } }
-                    Inst::CallImport { .. } | Inst::SetJmp { .. } | Inst::LongJmp { .. } => set!(park),
+                    Inst::CallImport { .. } | Inst::SetJmp { .. } => set!(park),
                     Inst::ContNew { .. } => { set!(fiber); if r { indirect[1] += 1; } }
                     Inst::ContResume { .. } | Inst::Suspend { .. } => set!(fiber),
                     Inst::ThreadSpawn { .. } | Inst::ThreadJoin { .. }
@@ -212,8 +213,9 @@ fn report(tag: &str, m: &Module) {
             let push = |w: &'static str, v: &mut Vec<&'static str>| {
                 if !v.contains(&w) { v.push(w); }
             };
-            for b in &m.funcs[i].blocks {
-                for inst in &b.insts {
+            let f = &m.funcs[i];
+            for b in &f.blocks {
+                for inst in f.insts_of(b) {
                     match inst {
                         Inst::AtomicLoad { .. } | Inst::AtomicStore { .. }
                         | Inst::AtomicRmw { .. } | Inst::AtomicCmpxchg { .. } => push("atomics", &mut why),
@@ -237,8 +239,9 @@ fn report(tag: &str, m: &Module) {
     for (fi, f) in m.funcs.iter().enumerate() {
         if !reach.get(fi).copied().unwrap_or(false) { continue; }
         for b in &f.blocks {
-            for inst in &b.insts {
-                if let Inst::CapCall(c) = inst {
+            for inst in f.insts_of(b) {
+                if let Inst::CapCall { idx, .. } = inst {
+                    let c = f.cap_call(*idx);
                     *cap.entry((c.type_id, c.op)).or_default() += 1;
                 }
             }
@@ -525,7 +528,7 @@ fn spill_bound(
     let mut reaches_host: Vec<bool> = emit.iter().map(|&e| !e).collect();
     for (i, f) in m.funcs.iter().enumerate() {
         for b in &f.blocks {
-            for inst in &b.insts {
+            for inst in f.insts_of(b) {
                 match inst {
                     Inst::Call { func, .. } => callees[i].push(*func as usize),
                     Inst::CallIndirect { .. }
@@ -569,39 +572,42 @@ fn spill_bound(
     let mut dyn_per_fn: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
     for fi in (0..n).filter(|&i| emit[i]) {
         let f = &m.funcs[fi];
-        let vtypes = temen_verify::func_value_types(f, &m.funcs, &m.types, m.memory.is_some());
+        let vtypes = temen_verify::func_value_types(f, &m.funcs, &m.imports, &m.types);
+        let mut next = 0usize;
         for (bi, b) in f.blocks.iter().enumerate() {
-            emitted_insts += b.insts.len();
+            let binsts = f.insts_of(b);
+            emitted_insts += binsts.len();
             if matches!(
                 b.term,
                 Terminator::ReturnCall { .. } | Terminator::ReturnCallIndirect { .. }
             ) {
                 tail_calls += 1;
             }
-            // Block-local numbering: the params, then each instruction's results in order.
-            let mut start = Vec::with_capacity(b.insts.len());
-            let mut next = b.params.len();
-            for inst in &b.insts {
+            // Function-flat numbering (#3496): block params, then each instruction's results in order.
+            let blk_start = next;
+            next += b.params.len as usize;
+            let mut start = Vec::with_capacity(binsts.len());
+            for inst in binsts {
                 start.push(next);
-                next += inst.result_count(&fn_results, &m.types);
+                next += inst.result_count(&fn_results, &m.imports, &m.types);
             }
-            // The last position reading each value: an instruction index, or `insts.len()` for the terminator.
+            // The last position in this block reading each value: an instruction index, or `insts.len()` for the terminator.
             let mut last_use: Vec<Option<usize>> = vec![None; next];
-            for (k, inst) in b.insts.iter().enumerate() {
-                inst.clone().for_each_operand_mut(&mut |v| {
+            for (k, inst) in binsts.iter().enumerate() {
+                inst.for_each_operand(&f.vals, &f.cap_calls, &mut |v| {
                     if let Some(slot) = last_use.get_mut(*v as usize) {
                         *slot = Some(k);
                     }
                 });
             }
-            let term_pos = b.insts.len();
-            b.term.clone().for_each_operand_mut(&mut |v| {
+            let term_pos = binsts.len();
+            b.term.for_each_operand(&f.vals, &f.edges, &mut |v| {
                 if let Some(slot) = last_use.get_mut(*v as usize) {
                     *slot = Some(term_pos);
                 }
             });
-            let mut spilled = vec![false; next];
-            for (k, inst) in b.insts.iter().enumerate() {
+            let mut spilled = vec![false; next - blk_start];
+            for (k, inst) in binsts.iter().enumerate() {
                 let reason = match inst {
                     Inst::Call { func, .. } => {
                         let g = *func as usize;
@@ -621,11 +627,10 @@ fn spill_bound(
                     | Inst::CallSym { .. } => "inline host op",
                     _ => continue,
                 };
-                let types = vtypes.get(bi);
                 let mut live = 0;
-                for v in 0..start[k] {
+                for v in blk_start..start[k] {
                     if last_use[v].is_some_and(|u| u > k) {
-                        let int = match types.and_then(|t| t.get(v)) {
+                        let int = match vtypes.get(v) {
                             Some(ValType::I32) | Some(ValType::I64) => true,
                             Some(_) => false,
                             None => {
@@ -635,7 +640,7 @@ fn spill_bound(
                         };
                         if int {
                             live += 1;
-                            spilled[v] = true;
+                            spilled[v - blk_start] = true;
                         }
                     }
                 }
@@ -649,9 +654,9 @@ fn spill_bound(
             at_definition += defined;
             if profile.is_some() {
                 // A block runs once per execution of its terminator.
-                let runs = hits((fi as u32, bi as u32, b.insts.len() as u32 | SRC_TERM));
+                let runs = hits((fi as u32, bi as u32, binsts.len() as u32 | SRC_TERM));
                 dyn_at_def += runs * defined as u64;
-                dyn_insts += (0..b.insts.len()).map(|k| hits((fi as u32, bi as u32, k as u32))).sum::<u64>();
+                dyn_insts += (0..binsts.len()).map(|k| hits((fi as u32, bi as u32, k as u32))).sum::<u64>();
             }
         }
     }
