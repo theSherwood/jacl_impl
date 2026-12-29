@@ -1,0 +1,11 @@
+# caps: [clock]
+# expect: ok
+
+## Verified under fail-closed `# caps: [clock]` manifest (#373).
+
+proc get-now {} {
+  clock
+}
+
+def t [with-ctx {clock [proc {} { 12345 }]} { get-now }]
+assert [== $t 12345]

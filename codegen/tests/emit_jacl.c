@@ -546,7 +546,12 @@ int main(int argc, char **argv) {
    * item 7 — the interchange format the harness decodes with `temen_encode::decode_module`,
    * no parse round-trip). `--text` restores the human/golden temen-text form. */
   int text_mode = 0;
-  if (argc >= 2 && !strcmp(argv[1], "--text")) { text_mode = 1; argv++; argc--; }
+  int caps_mode = 0;
+  while (argc >= 2) {
+    if (!strcmp(argv[1], "--text")) { text_mode = 1; argv++; argc--; }
+    else if (!strcmp(argv[1], "--caps")) { caps_mode = 1; argv++; argc--; }
+    else break;
+  }
   const char *src = NULL;
   const char *file_path = NULL;   /* set in --file mode; enables module-aware compilation */
   if (argc == 3 && !strcmp(argv[1], "--file")) {
@@ -557,7 +562,7 @@ int main(int argc, char **argv) {
     src = source_for(argv[1]);
     if (!src) { fprintf(stderr, "unknown case: %s\n", argv[1]); return 2; }
   } else {
-    fprintf(stderr, "usage: emit_jacl [--text] <case> | emit_jacl [--text] --file <path>\n");
+    fprintf(stderr, "usage: emit_jacl [--text] [--caps] <case> | emit_jacl [--text] [--caps] --file <path>\n");
     return 2;
   }
 
@@ -615,6 +620,30 @@ int main(int argc, char **argv) {
                 tr.first_error);
       arena_destroy(&arena);
       return 1;
+    }
+  }
+
+  /* Post-macro static capability footprint & fail-closed `# caps:` check (#373). */
+  {
+    JaclCapManifest manifest;
+    jacl_caps_parse_manifest(src, &manifest);
+    if (manifest.has_manifest || caps_mode) {
+      JaclCapFootprint fp;
+      jacl_caps_analyze(cg_nodes, cg_count, &fp);
+      char cap_err[256] = {0};
+      if (!jacl_caps_check(&fp, &manifest, cap_err, sizeof cap_err)) {
+        fprintf(stderr, "%s\n", cap_err);
+        arena_destroy(&arena);
+        return 1;
+      }
+      if (caps_mode) {
+        char jbuf[4096];
+        uint32_t jlen = jacl_caps_format_json(&fp, jbuf, sizeof jbuf);
+        if (jlen) fwrite(jbuf, 1, jlen, stdout);
+        fputc('\n', stdout);
+        arena_destroy(&arena);
+        return 0;
+      }
     }
   }
 

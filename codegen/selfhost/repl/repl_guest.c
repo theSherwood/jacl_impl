@@ -705,6 +705,77 @@ uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_o
   return nspans;
 }
 
+/* Extracts unique `$$field` capability names referenced on a REPL line (#373) into `out`
+ * separated by '\n'. Pure scratch-arena lex; zero GC allocations. */
+uint32_t jacl_repl_ctx_refs_raw(const char *src, uint32_t slen, char *out, uint32_t cap) {
+  if (!src || slen == 0 || !out || cap == 0) return 0;
+  arena_t arena = {0};
+  char *copy = (char *)arena_alloc(&arena, (size_t)slen + 1);
+  if (!copy) return 0;
+  memcpy(copy, src, slen);
+  copy[slen] = 0;
+
+  LexResult toks = lexer_lex(copy, &arena);
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < toks.count; i++) {
+    Token t = toks.tokens[i];
+    if (t.type == TOKEN_EOF) break;
+    if ((t.type == TOKEN_CTX_VAR || t.type == TOKEN_INTERP_CTX_VAR) &&
+        t.payload.text && t.length > 2) {
+      const char *nm = t.payload.text;
+      uint32_t nl = t.length - 2;
+      if (pos + nl + 1 < cap) {
+        memcpy(out + pos, nm, nl);
+        pos += nl;
+        out[pos++] = '\n';
+      }
+    }
+  }
+  arena_destroy(&arena);
+  return pos;
+}
+
+/* Analyze `src[0..slen)` for static capability footprint and fail-closed `# caps:` check (#373).
+ * Writes a compact JSON manifest into `out` (returns bytes written >= 0), or writes an error
+ * message into `out` and returns -(len + 1) on lex/parse/caps failure. */
+int32_t jacl_analyze_caps_raw(const char *src, uint32_t slen, char *out, uint32_t cap) {
+  if (!src || !out || cap == 0) return -1;
+  arena_t arena = {0};
+  char *copy = (char *)arena_alloc(&arena, (size_t)slen + 1);
+  if (!copy) return -1;
+  memcpy(copy, src, slen);
+  copy[slen] = 0;
+
+  LexResult toks = lexer_lex(copy, &arena);
+  if (toks.error_count > 0) {
+    int n = snprintf(out, cap, "lex error (%u)", toks.error_count);
+    arena_destroy(&arena);
+    return -(n > 0 ? n + 1 : 1);
+  }
+  ParseResult parse = parser_parse(toks, &arena);
+  if (parse.error_count > 0) {
+    int n = snprintf(out, cap, "parse error (%u)", parse.error_count);
+    arena_destroy(&arena);
+    return -(n > 0 ? n + 1 : 1);
+  }
+
+  JaclCapManifest manifest;
+  jacl_caps_parse_manifest(copy, &manifest);
+  JaclCapFootprint fp;
+  jacl_caps_analyze(parse.nodes, parse.count, &fp);
+
+  char err[256] = {0};
+  if (!jacl_caps_check(&fp, &manifest, err, sizeof err)) {
+    int n = snprintf(out, cap, "%s", err);
+    arena_destroy(&arena);
+    return -(n > 0 ? n + 1 : 1);
+  }
+
+  uint32_t jlen = jacl_caps_format_json(&fp, out, cap);
+  arena_destroy(&arena);
+  return (int32_t)jlen;
+}
+
 /* The unit's window, log2: the Jit capability compiles only a unit that declares this domain's
  * memory, which nothing reports, so the first line finds it with an empty unit. */
 static int repl_window_log2(void) {

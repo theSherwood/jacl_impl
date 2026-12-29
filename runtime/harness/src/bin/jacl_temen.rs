@@ -282,11 +282,46 @@ fn cmd_run(args: &[String]) -> ! {
     }
 }
 
+/// `check --caps <prog.jacl>` — run post-macro typechecking + static capability footprint
+/// analysis (`#373`), enforcing any `# caps: [...]` header fail-closed and printing the JSON
+/// capability manifest to stdout.
+fn cmd_check(args: &[String]) {
+    let mut caps = false;
+    let mut prog: Option<PathBuf> = None;
+    for a in args {
+        match a.as_str() {
+            "--caps" => caps = true,
+            other if prog.is_none() => prog = Some(PathBuf::from(other)),
+            other => die(&format!("check: unexpected argument '{other}'")),
+        }
+    }
+    let prog = prog.unwrap_or_else(|| die("check: missing <prog.jacl>"));
+    let driver = build_driver();
+    let mut cmd = Command::new(&driver);
+    if caps {
+        cmd.arg("--caps");
+    }
+    let out = cmd
+        .arg("--file")
+        .arg(&prog)
+        .output()
+        .unwrap_or_else(|e| die(&format!("emit_jacl: {e}")));
+    use std::io::Write;
+    if !out.status.success() {
+        std::io::stderr().write_all(&out.stderr).ok();
+        std::process::exit(out.status.code().unwrap_or(1));
+    }
+    if caps {
+        std::io::stdout().write_all(&out.stdout).ok();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
-        _ => die("usage: jacl_temen run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--bytecode] [--pic | --static] [--workers N]\n       jacl_temen bundle <assets-dir> -o <out.fsimg>"),
+        Some("check") => cmd_check(&args[1..]),
+        _ => die("usage: jacl_temen run <prog.jacl> [--fs-root DIR | --fs-image FILE | --no-fs] [--exec PROG[,PROG…]] [--interp] [--bytecode] [--pic | --static] [--workers N]\n       jacl_temen check [--caps] <prog.jacl>\n       jacl_temen bundle <assets-dir> -o <out.fsimg>"),
     }
 }

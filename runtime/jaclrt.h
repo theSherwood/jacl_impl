@@ -542,6 +542,7 @@ JaclVal jacl_transcript_job_block(JaclVal s);
 JaclVal jacl_transcript_pick(JaclVal t, JaclVal block, JaclVal value); /* a reference's name */
 JaclVal jacl_repl_analyze(JaclVal src);
 JaclVal jacl_repl_env(void);
+JaclVal jacl_analyze_caps(JaclVal src);
 /* What a shell starts beside its transcript: a handler for a file, and the legacy adapter as a
  * full-screen job in a region. */
 JaclVal jacl_handler_open(JaclVal image, JaclVal args, JaclVal text, JaclVal fuel, JaclVal memory);
