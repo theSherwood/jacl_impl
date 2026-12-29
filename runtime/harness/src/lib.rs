@@ -223,12 +223,12 @@ fn base_live(base: &Base, units: &[temen_ir::LinkUnit]) -> Option<Vec<bool>> {
     let mut named = Vec::new();
     for unit in units {
         let m = &unit.module;
-        let ref_syms = m.funcs.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts).filter_map(
-            |i| match i {
-                temen_ir::Inst::RefSym { name } => std::str::from_utf8(name).ok(),
+        let ref_syms = m.funcs.iter().flat_map(|f| {
+            f.blocks.iter().flat_map(move |b| f.insts_of(b).iter()).filter_map(move |i| match i {
+                temen_ir::Inst::RefSym { name } => std::str::from_utf8(f.sym(*name)).ok(),
                 _ => None,
-            },
-        );
+            })
+        });
         let names = m.imports.iter().map(|i| i.name.as_str())
             .chain(m.data_funcrefs.iter().map(|r| r.name.as_str()))
             .chain(ref_syms);

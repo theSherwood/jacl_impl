@@ -514,10 +514,10 @@ static const char *storeop_name(int op) {
   return n[op];
 }
 
-/* `(v0, v1, ...)` — matches temen-text's arglist. */
-static void out_arglist(Out *o, const IrVal *args, int n) {
+/* `(v0, v1, ...)` — matches temen-text's arglist (function-flat SSA indices, temen#3496). */
+static void out_arglist(Out *o, uint32_t base, const IrVal *args, int n) {
   out_str(o, "(");
-  for (int i = 0; i < n; i++) out_fmt(o, "%sv%u", i ? ", " : "", args[i]);
+  for (int i = 0; i < n; i++) out_fmt(o, "%sv%u", i ? ", " : "", base + args[i]);
   out_str(o, ")");
 }
 static void out_typelist(Out *o, const IrType *ts, int n) {
@@ -567,27 +567,27 @@ static void out_f64_const(Out *o, uint64_t bits) {
   out_str(o, buf);
 }
 
-static void out_inst(Out *o, const Inst *in) {
+static void out_inst(Out *o, uint32_t base, const Inst *in) {
   switch (in->kind) {
     case K_CONST_I32: out_fmt(o, "i32.const %d", in->c32); break;
     case K_CONST_I64: out_fmt(o, "i64.const %lld", (long long)in->c64); break;
     case K_CONST_F32: out_str(o, "f32.const "); out_f32_const(o, (uint32_t)in->c32); break;
     case K_CONST_F64: out_str(o, "f64.const "); out_f64_const(o, (uint64_t)in->c64); break;
     case K_INTBIN:
-      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), binop_name(in->op), in->a, in->x); break;
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), binop_name(in->op), base + in->a, base + in->x); break;
     case K_INTCMP:
-      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), cmpop_name(in->op), in->a, in->x); break;
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), cmpop_name(in->op), base + in->a, base + in->x); break;
     case K_FLOATBIN: {
       static const char *fb[] = {"add", "sub", "mul", "div", "min", "max", "copysign"};
-      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fb[in->op], in->a, in->x); break;
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fb[in->op], base + in->a, base + in->x); break;
     }
     case K_FLOATUN: {
       static const char *fu[] = {"abs", "neg", "sqrt", "ceil", "floor", "trunc", "nearest"};
-      out_fmt(o, "%s.%s v%u", type_name(in->ty), fu[in->op], in->a); break;
+      out_fmt(o, "%s.%s v%u", type_name(in->ty), fu[in->op], base + in->a); break;
     }
     case K_FLOATCMP: {
       static const char *fc[] = {"eq", "ne", "lt", "le", "gt", "ge"};
-      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fc[in->op], in->a, in->x); break;
+      out_fmt(o, "%s.%s v%u v%u", type_name(in->ty), fc[in->op], base + in->a, base + in->x); break;
     }
     case K_CAST: {
       static const char *cs[] = {
@@ -595,33 +595,33 @@ static void out_inst(Out *o, const Inst *in) {
         "f32.reinterpret_i32", "i32.reinterpret_f32",
         "f64.reinterpret_i64", "i64.reinterpret_f64"
       };
-      out_fmt(o, "%s v%u", cs[in->op], in->a); break;
+      out_fmt(o, "%s v%u", cs[in->op], base + in->a); break;
     }
     case K_FTOI: {
       static const char *ft[] = {
         "i32.trunc_sat_f32_s", "i32.trunc_sat_f32_u", "i64.trunc_sat_f32_s", "i64.trunc_sat_f32_u",
         "i32.trunc_sat_f64_s", "i32.trunc_sat_f64_u", "i64.trunc_sat_f64_s", "i64.trunc_sat_f64_u"
       };
-      out_fmt(o, "%s v%u", ft[in->op], in->a); break;
+      out_fmt(o, "%s v%u", ft[in->op], base + in->a); break;
     }
     case K_ITOF: {
       static const char *it[] = {
         "f32.convert_i32_s", "f32.convert_i32_u", "f32.convert_i64_s", "f32.convert_i64_u",
         "f64.convert_i32_s", "f64.convert_i32_u", "f64.convert_i64_s", "f64.convert_i64_u"
       };
-      out_fmt(o, "%s v%u", it[in->op], in->a); break;
+      out_fmt(o, "%s v%u", it[in->op], base + in->a); break;
     }
     case K_LOAD:
-      out_fmt(o, "%s v%u", loadop_name(in->op), in->addr); out_memarg(o, in->offset, in->align); break;
+      out_fmt(o, "%s v%u", loadop_name(in->op), base + in->addr); out_memarg(o, in->offset, in->align); break;
     case K_STORE:
-      out_fmt(o, "%s v%u v%u", storeop_name(in->op), in->addr, in->value);
+      out_fmt(o, "%s v%u v%u", storeop_name(in->op), base + in->addr, base + in->value);
       out_memarg(o, in->offset, in->align); break;
     case K_MEM_COPY:
-      out_fmt(o, "mem.copy v%u v%u v%u", in->addr, in->a, in->x); break;
+      out_fmt(o, "mem.copy v%u v%u v%u", base + in->addr, base + in->a, base + in->x); break;
     case K_MEM_FILL:
-      out_fmt(o, "mem.fill v%u v%u v%u", in->addr, in->value, in->x); break;
+      out_fmt(o, "mem.fill v%u v%u v%u", base + in->addr, base + in->value, base + in->x); break;
     case K_CALL:
-      out_fmt(o, "call %u", in->callee); out_arglist(o, in->args, in->nargs); break;
+      out_fmt(o, "call %u", in->callee); out_arglist(o, base, in->args, in->nargs); break;
     case K_CALL_IMPORT:
       /* Name-inline link-form symbolic call: `call.sym "name" (sig) v<h> (args)` — the
        * linker (`link_with_manifest`) resolves the name against the runtime's exports.
@@ -631,50 +631,50 @@ static void out_inst(Out *o, const Inst *in) {
       out_typelist(o, in->sig_params, in->sig_np);
       out_str(o, ") -> (");
       out_typelist(o, in->sig_results, in->sig_nr);
-      out_fmt(o, ") v%u", in->handle);
-      out_arglist(o, in->args, in->nargs);
+      out_fmt(o, ") v%u", base + in->handle);
+      out_arglist(o, base, in->args, in->nargs);
       break;
     case K_REF_FUNC:
       out_fmt(o, "ref.func %u", in->callee); break;
     case K_DATA_SELF:
       out_fmt(o, "data.self %llu", (unsigned long long)in->offset); break;
     case K_SUSPEND:
-      out_fmt(o, "suspend v%u", in->a); break;
+      out_fmt(o, "suspend v%u", base + in->a); break;
     case K_CONVERT: {
       static const char *cn[] = {"i64.extend_i32_s", "i64.extend_i32_u", "i32.wrap_i64"};
-      out_fmt(o, "%s v%u", cn[in->op], in->a); break;
+      out_fmt(o, "%s v%u", cn[in->op], base + in->a); break;
     }
     case K_CALL_INDIRECT:
       out_str(o, "call.dyn (");  /* #900: the indirect-call mnemonic is `call.dyn` */
       out_typelist(o, in->sig_params, in->sig_np);
       out_str(o, ") -> (");
       out_typelist(o, in->sig_results, in->sig_nr);
-      out_fmt(o, ") v%u", in->addr);
-      out_arglist(o, in->args, in->nargs);
+      out_fmt(o, ") v%u", base + in->addr);
+      out_arglist(o, base, in->args, in->nargs);
       break;
   }
 }
 
-static void out_term(Out *o, const Term *t) {
+static void out_term(Out *o, uint32_t base, const Term *t) {
   switch (t->kind) {
     case T_BR:
-      out_fmt(o, "br %d", t->target); out_arglist(o, t->args, t->nargs); break;
+      out_fmt(o, "br %d", t->target); out_arglist(o, base, t->args, t->nargs); break;
     case T_BRIF:
-      out_fmt(o, "br_if v%u %d", t->cond, t->then_blk);
-      out_arglist(o, t->then_args, t->nthen);
+      out_fmt(o, "br_if v%u %d", base + t->cond, t->then_blk);
+      out_arglist(o, base, t->then_args, t->nthen);
       out_fmt(o, " %d", t->else_blk);
-      out_arglist(o, t->else_args, t->nelse);
+      out_arglist(o, base, t->else_args, t->nelse);
       break;
     case T_RETURN:
       if (t->nret == 0) { out_str(o, "return"); }
       else {
         out_str(o, "return ");
-        for (int i = 0; i < t->nret; i++) out_fmt(o, "%sv%u", i ? ", " : "", t->ret_vals[i]);
+        for (int i = 0; i < t->nret; i++) out_fmt(o, "%sv%u", i ? ", " : "", base + t->ret_vals[i]);
       }
       break;
     case T_RETURN_CALL:
       out_fmt(o, "return_call %u", t->rc_func);
-      out_arglist(o, t->args, t->nargs);
+      out_arglist(o, base, t->args, t->nargs);
       break;
     case T_NONE:
     default:
@@ -690,34 +690,36 @@ static void out_func(Out *o, const IrFunc *f, int idx) {
    * its positional label and one brace construct nests everything —
    * `func N (…) -> (…) { block N (…) { … } }`. Blocks indent 2 spaces, their bodies 4; a
    * branch names its target block by bare index (`br <n>(args)` / `br_if v<c> <then>(args)
-   * <else>(args)`). */
+   * <else>(args)`). Values use function-flat SSA numbering (temen#3496). */
   out_fmt(o, "func %d (", idx);
   out_typelist(o, f->params, f->nparams);
   out_str(o, ") -> (");
   out_typelist(o, f->results, f->nresults);
   out_str(o, ") {\n");
+  uint32_t next = 0;
   for (int bi = 0; bi < f->nblocks; bi++) {
     const Block *blk = &f->blocks[bi];
+    uint32_t base = next;
     out_fmt(o, "  block %d (", bi);
     for (int i = 0; i < blk->nparams; i++)
-      out_fmt(o, "%sv%d: %s", i ? ", " : "", i, type_name(blk->params[i]));
+      out_fmt(o, "%sv%u: %s", i ? ", " : "", base + (uint32_t)i, type_name(blk->params[i]));
     out_str(o, ") {\n");
-    uint32_t next = (uint32_t)blk->nparams;   /* recompute numbering, as temen-text does */
+    next += (uint32_t)blk->nparams;
     for (int ii = 0; ii < blk->ninsts; ii++) {
       const Inst *in = &blk->insts[ii];
-      if (in->nresults == 0) { out_str(o, "    "); out_inst(o, in); out_str(o, "\n"); }
+      if (in->nresults == 0) { out_str(o, "    "); out_inst(o, base, in); out_str(o, "\n"); }
       else {
         /* A multi-result instruction binds every id it took: `v2, v3 = call 0(v0, v1)`. */
         out_str(o, "    ");
         for (int k = 0; k < in->nresults; k++) out_fmt(o, "%sv%u", k ? ", " : "", next + (uint32_t)k);
         out_str(o, " = ");
-        out_inst(o, in);
+        out_inst(o, base, in);
         out_str(o, "\n");
         next += in->nresults;
       }
     }
     out_str(o, "    ");
-    out_term(o, &blk->term);
+    out_term(o, base, &blk->term);
     out_str(o, "\n  }\n");
   }
   out_str(o, "}\n");
@@ -801,10 +803,14 @@ static void out_types_bin(Out *o, const IrType *ts, int n) {
   out_uleb(o, (uint64_t)n);
   for (int i = 0; i < n; i++) out_u8(o, (uint8_t)ts[i]);
 }
-/* Value-index list: count, then one uleb per index (temen-encode `write_idxs`). */
-static void out_idxs(Out *o, const IrVal *idxs, int n) {
+/* Wire v22 (temen#3496): delta-encoded function-flat SSA value index (`cur_val - 1 - flat_v`). */
+static void out_val(Out *o, uint32_t cur_val, uint32_t blk_base, IrVal v) {
+  out_uleb(o, (uint64_t)(cur_val - 1u - (blk_base + v)));
+}
+/* Value-index list: count, then one delta-encoded uleb per index (temen-encode `write_vals`). */
+static void out_vals(Out *o, uint32_t cur_val, uint32_t blk_base, const IrVal *idxs, int n) {
   out_uleb(o, (uint64_t)n);
-  for (int i = 0; i < n; i++) out_uleb(o, idxs[i]);
+  for (int i = 0; i < n; i++) out_val(o, cur_val, blk_base, idxs[i]);
 }
 
 /* The import + type sections `temen_text::parse_module` interns from name-inline
@@ -911,7 +917,7 @@ static uint32_t intern_import(ImportTable *t, const char *name, uint32_t type_id
   return (uint32_t)t->nimports++;
 }
 
-static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
+static void enc_inst(Out *o, uint32_t cur_val, uint32_t blk_base, const Inst *in, ImportTable *tab) {
   switch (in->kind) {
     case K_CONST_I32: out_u8(o, 0x10); out_sleb(o, (int64_t)in->c32); break;
     case K_CONST_I64: out_u8(o, 0x11); out_sleb(o, in->c64); break;
@@ -933,50 +939,55 @@ static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
      * forms, which irb never emits: temen folds constants itself. */
     case K_INTBIN:
       out_u8(o, (uint8_t)(in->ty == IRB_I32 ? 0x2F : 0x4F)); out_u8(o, (uint8_t)in->op);
-      out_uleb(o, in->a); out_uleb(o, in->x); break;
+      out_val(o, cur_val, blk_base, in->a); out_val(o, cur_val, blk_base, in->x); break;
     case K_INTCMP:
       out_u8(o, (uint8_t)(in->ty == IRB_I32 ? 0x3B : 0x5B)); out_u8(o, (uint8_t)in->op);
-      out_uleb(o, in->a); out_uleb(o, in->x); break;
+      out_val(o, cur_val, blk_base, in->a); out_val(o, cur_val, blk_base, in->x); break;
     case K_FLOATBIN:
       out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0x90 : 0xA0) + in->op));
-      out_uleb(o, in->a); out_uleb(o, in->x); break;
+      out_val(o, cur_val, blk_base, in->a); out_val(o, cur_val, blk_base, in->x); break;
     case K_FLOATUN:
       out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0x98 : 0xA8) + in->op));
-      out_uleb(o, in->a); break;
+      out_val(o, cur_val, blk_base, in->a); break;
     case K_FLOATCMP:
       out_u8(o, (uint8_t)((in->ty == IRB_F32 ? 0xB0 : 0xB8) + in->op));
-      out_uleb(o, in->a); out_uleb(o, in->x); break;
+      out_val(o, cur_val, blk_base, in->a); out_val(o, cur_val, blk_base, in->x); break;
     case K_CAST:
-      out_u8(o, (uint8_t)(0xC0 + in->op)); out_uleb(o, in->a); break;
+      out_u8(o, (uint8_t)(0xC0 + in->op)); out_val(o, cur_val, blk_base, in->a); break;
     case K_FTOI:
-      out_u8(o, (uint8_t)(0xD0 + in->op)); out_uleb(o, in->a); break;
+      out_u8(o, (uint8_t)(0xD0 + in->op)); out_val(o, cur_val, blk_base, in->a); break;
     case K_ITOF:
-      out_u8(o, (uint8_t)(0xE0 + in->op)); out_uleb(o, in->a); break;
+      out_u8(o, (uint8_t)(0xE0 + in->op)); out_val(o, cur_val, blk_base, in->a); break;
     case K_LOAD:
       /* LOAD = opcode, addr, offset (no align byte — the align field was removed from the wire). */
       out_u8(o, (uint8_t)(0xF0 + in->op));
-      out_uleb(o, in->addr); out_uleb(o, in->offset); break;
+      out_val(o, cur_val, blk_base, in->addr); out_uleb(o, in->offset); break;
     case K_STORE:
       /* STORE = opcode, addr, value, offset (no align byte). */
       out_u8(o, (uint8_t)(0x84 + in->op));
-      out_uleb(o, in->addr); out_uleb(o, in->value); out_uleb(o, in->offset); break;
+      out_val(o, cur_val, blk_base, in->addr); out_val(o, cur_val, blk_base, in->value);
+      out_uleb(o, in->offset); break;
     case K_MEM_COPY:
-      out_u8(o, 0x8D); out_uleb(o, in->addr); out_uleb(o, in->a); out_uleb(o, in->x); break;
+      out_u8(o, 0x8D);
+      out_val(o, cur_val, blk_base, in->addr); out_val(o, cur_val, blk_base, in->a);
+      out_val(o, cur_val, blk_base, in->x); break;
     case K_MEM_FILL:
-      out_u8(o, 0x8F); out_uleb(o, in->addr); out_uleb(o, in->value); out_uleb(o, in->x); break;
+      out_u8(o, 0x8F);
+      out_val(o, cur_val, blk_base, in->addr); out_val(o, cur_val, blk_base, in->value);
+      out_val(o, cur_val, blk_base, in->x); break;
     case K_CALL:
-      out_u8(o, 0x73); out_uleb(o, in->callee); out_idxs(o, in->args, in->nargs); break;
+      out_u8(o, 0x73); out_uleb(o, in->callee);
+      out_vals(o, cur_val, blk_base, in->args, in->nargs); break;
     case K_CALL_IMPORT: {
       /* Name-inline `call.sym` -> CALL_SYM (0x7B in the #900 consolidated call band) by
-       * interned import index. */
+       * interned import index. Wire v21 (temen#3492) dropped the redundant `.sig` index:
+       * CALL_SYM = import idx, handle, arg idx-list. */
       uint32_t ti = intern_type(tab, in->sig_params, in->sig_np, in->sig_results, in->sig_nr);
       uint32_t idx = intern_import(tab, in->name, ti);
-      /* #922: CALL_SYM = import idx, sig type-idx (interned), handle, arg idx-list. */
       out_u8(o, 0x7B);
       out_uleb(o, idx);
-      out_uleb(o, ti);
-      out_uleb(o, in->handle);
-      out_idxs(o, in->args, in->nargs);
+      out_val(o, cur_val, blk_base, in->handle);
+      out_vals(o, cur_val, blk_base, in->args, in->nargs);
       break;
     }
     case K_REF_FUNC: out_u8(o, 0x75); out_uleb(o, in->callee); break;
@@ -985,31 +996,33 @@ static void enc_inst(Out *o, const Inst *in, ImportTable *tab) {
     case K_DATA_SELF: out_u8(o, 0x07); out_uleb(o, in->offset); out_u8(o, 0); break;
     case K_CONVERT:
       out_u8(o, in->op == IRB_EXTEND_I32S ? 0x60 : in->op == IRB_EXTEND_I32U ? 0x61 : 0x62);
-      out_uleb(o, in->a); break;
+      out_val(o, cur_val, blk_base, in->a); break;
     case K_CALL_INDIRECT: {
       /* #922: CALL_INDIRECT = sig type-idx (interned), idx, arg idx-list. */
       uint32_t ti = intern_type(tab, in->sig_params, in->sig_np, in->sig_results, in->sig_nr);
       out_u8(o, 0x74);
       out_uleb(o, ti);
-      out_uleb(o, in->addr); /* the index operand reuses the `addr` slot */
-      out_idxs(o, in->args, in->nargs); break;
+      out_val(o, cur_val, blk_base, in->addr); /* the index operand reuses the `addr` slot */
+      out_vals(o, cur_val, blk_base, in->args, in->nargs); break;
     }
-    case K_SUSPEND: out_u8(o, 0xCC); out_uleb(o, in->a); break;
+    case K_SUSPEND: out_u8(o, 0xCC); out_val(o, cur_val, blk_base, in->a); break;
   }
 }
 
-static void enc_term(Out *o, const Term *t) {
+static void enc_term(Out *o, uint32_t cur_val, uint32_t blk_base, const Term *t) {
   switch (t->kind) {
     case T_BR:
-      out_u8(o, 0x80); out_uleb(o, (uint32_t)t->target); out_idxs(o, t->args, t->nargs); break;
+      out_u8(o, 0x80); out_uleb(o, (uint32_t)t->target);
+      out_vals(o, cur_val, blk_base, t->args, t->nargs); break;
     case T_BRIF:
-      out_u8(o, 0x81); out_uleb(o, t->cond);
-      out_uleb(o, (uint32_t)t->then_blk); out_idxs(o, t->then_args, t->nthen);
-      out_uleb(o, (uint32_t)t->else_blk); out_idxs(o, t->else_args, t->nelse); break;
+      out_u8(o, 0x81); out_val(o, cur_val, blk_base, t->cond);
+      out_uleb(o, (uint32_t)t->then_blk); out_vals(o, cur_val, blk_base, t->then_args, t->nthen);
+      out_uleb(o, (uint32_t)t->else_blk); out_vals(o, cur_val, blk_base, t->else_args, t->nelse); break;
     case T_RETURN:
-      out_u8(o, 0x83); out_idxs(o, t->ret_vals, t->nret); break;
+      out_u8(o, 0x83); out_vals(o, cur_val, blk_base, t->ret_vals, t->nret); break;
     case T_RETURN_CALL:
-      out_u8(o, 0x85); out_uleb(o, t->rc_func); out_idxs(o, t->args, t->nargs); break;
+      out_u8(o, 0x85); out_uleb(o, t->rc_func);
+      out_vals(o, cur_val, blk_base, t->args, t->nargs); break;
     case T_NONE:
     default:
       out_u8(o, 0x8F); break; /* UNREACHABLE — matches irb_to_text's missing-terminator fallback */
@@ -1017,20 +1030,25 @@ static void enc_term(Out *o, const Term *t) {
 }
 
 static void enc_func(Out *o, const IrFunc *f, ImportTable *tab) {
-  out_types_bin(o, f->params, f->nparams);
-  out_types_bin(o, f->results, f->nresults);
+  /* Wire v21 (temen#3493): function signature lives in the module-level `func_sig_pool` +
+   * `func_sigs` table and `blocks[0].params` is omitted (it always equals `f.params`).
+   * Wire v22 (temen#3496): per-block captures table removed; SSA operands are function-flat and
+   * delta-encoded from `cur_val`. */
   out_uleb(o, (uint64_t)f->nblocks);
+  uint32_t cur_val = 0;
   for (int bi = 0; bi < f->nblocks; bi++) {
     const Block *blk = &f->blocks[bi];
-    /* v14: the block's parent as a distance back from it, then its params, then its captures.
-     * A block uses only its own params and values, so its parent is the entry (block 0) and it
-     * captures nothing. */
+    uint32_t blk_base = cur_val;
+    /* v14: the block's parent as a distance back from it (entry = 0). */
     out_uleb(o, (uint64_t)bi);
-    out_types_bin(o, blk->params, blk->nparams);
-    out_uleb(o, 0);
+    if (bi > 0) out_types_bin(o, blk->params, blk->nparams);
+    cur_val += (uint32_t)blk->nparams;
     out_uleb(o, (uint64_t)blk->ninsts);
-    for (int ii = 0; ii < blk->ninsts; ii++) enc_inst(o, &blk->insts[ii], tab);
-    enc_term(o, &blk->term);
+    for (int ii = 0; ii < blk->ninsts; ii++) {
+      enc_inst(o, cur_val, blk_base, &blk->insts[ii], tab);
+      cur_val += (uint32_t)blk->insts[ii].nresults;
+    }
+    enc_term(o, cur_val, blk_base, &blk->term);
   }
 }
 
@@ -1112,19 +1130,13 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   /* Unified TEMEN container header (WIRE.md), 16 bytes little-endian:
    *   [0..8)  MAGIC   = "TEMEN\0\0\0"
    *   [8..10) kind    : u16   — 0 = KIND_MODULE (runnable), 1 = KIND_OBJECT (pre-link unit)
-   *   [10..12) version: u16   = 20 (v20, temen#3472: flat interned SymTable right after memory +
-   *                              verified object-only HeaderPicFacts right before funcs).
-   *   [12..16) flags  : u32   = 0 (reserved; a set bit fails closed on decode)
-   * The object dialect (a pre-link unit carrying `data.self` link-form addresses, decoded by
-   * `decode_unit`) is now the header `kind`, not a payload flag byte. Emit KIND_OBJECT only when the
-   * module actually has a `data.self`; otherwise it is a plain runnable unit (unresolved `call.sym`
-   * imports are legal there), which `decode_module` accepts — this lets the §22 `Jit` capability
-   * (`compile_linked` -> `decode_module`) consume a data-free guest module. A module with own-data
-   * addresses still needs the object dialect (and `link` to resolve them). */
+   *   [10..12) version: u16   = 22 (v21 temen#3501: func_sig_pool + omitted blocks[0].params +
+   *                              dropped CALL_SYM sig; v22 temen#3502: function-flat delta SSA).
+   *   [12..16) flags  : u32   = 0 (reserved; a set bit fails closed on decode) */
   static const uint8_t magic[8] = {'T', 'E', 'M', 'E', 'N', 0, 0, 0};
   out_raw(&o, magic, 8);
   out_u8(&o, has_data_self ? 0x01 : 0x00); out_u8(&o, 0x00); /* kind:u16 LE (0=module, 1=object) */
-  out_u8(&o, 20); out_u8(&o, 0x00);                          /* version:u16 LE = 20 */
+  out_u8(&o, 22); out_u8(&o, 0x00);                          /* version:u16 LE = 22 */
   out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); out_u8(&o, 0x00); /* flags:u32 LE = 0 */
   /* Memory descriptor: presence flag, then size_log2, then reserved 0 byte (shadow-arena retired
    * in temen#3319). */
@@ -1147,16 +1159,11 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   /* Data-image funcref slots (v13), in both dialects: none — irb never bakes a function index into
    * the data image. */
   out_uleb(&o, 0);
-  /* Object-only `data.ptr` relocation section (v9), written only in the object dialect: none —
-   * irb never embeds a raw pointer inside the data image (own-data addresses are `data.self`
-   * instructions in code). Omitted for a runnable module, which has no such section. */
+  /* Object-only `data.ptr` relocation section (v9), written only in the object dialect: none. */
   if (has_data_self) out_uleb(&o, 0);
-  /* Object-only `data.funcref` relocation section (v9), written next to `data.ptr` in the object
-   * dialect: none — irb never embeds a data->code reference in the data image (funcrefs live in
-   * code as `ref.func`, not as data-image relocations). Omitted for a runnable module. */
+  /* Object-only `data.funcref` relocation section (v9), written next to `data.ptr`. */
   if (has_data_self) out_uleb(&o, 0);
-  /* Object-only thread-local template section (v12), after `data.funcref`: none — JACL declares
-   * no thread-locals. Omitted for a runnable module. */
+  /* Object-only thread-local template section (v12), after `data.funcref`: none. */
   if (has_data_self) out_uleb(&o, 0);
   /* Import section (v20): SymId, shape tag (0=func) + type index, mode byte (0=required). */
   out_uleb(&o, (uint64_t)tab.nimports);
@@ -1194,10 +1201,23 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
     out_uleb(&o, (uint64_t)tab.nimports);
     for (int i = 0; i < tab.nimports; i++) out_uleb(&o, (uint64_t)i);
   }
-  /* Functions. v17 (temen#2596): each body after its length in bytes, so temen finds every body
-   * without decoding the ones before it. The length goes in four bytes, a padded uleb128 temen
-   * reads as any other, kept before the body and filled in once it is written. */
+  /* v21 (temen#3493): module-level interned function signature pool + per-function signature index
+   * table right before function bodies. */
+  ImportTable fsig; memset(&fsig, 0, sizeof fsig);
+  uint32_t *func_sigs = m->nfuncs ? xmalloc((size_t)m->nfuncs * sizeof(uint32_t)) : NULL;
+  for (int i = 0; i < m->nfuncs; i++) {
+    const IrFunc *f = m->funcs[i];
+    func_sigs[i] = intern_type(&fsig, f->params, f->nparams, f->results, f->nresults);
+  }
+  out_uleb(&o, (uint64_t)fsig.ntypes);
+  for (int i = 0; i < fsig.ntypes; i++) {
+    out_types_bin(&o, fsig.types[i].params, fsig.types[i].np);
+    out_types_bin(&o, fsig.types[i].results, fsig.types[i].nr);
+  }
+  /* Functions. v17 (temen#2596): each body after its length in bytes, preceded in v21 by the
+   * per-function signature index array. */
   out_uleb(&o, (uint64_t)m->nfuncs);
+  for (int i = 0; i < m->nfuncs; i++) out_uleb(&o, func_sigs[i]);
   for (int i = 0; i < m->nfuncs; i++) {
     size_t at = o.len;
     out_raw(&o, "\x80\x80\x80\x00", 4);
@@ -1208,6 +1228,9 @@ uint8_t *irb_to_encoded(const IrModule *m, size_t *out_len) {
   }
   /* No debug section: decode treats "no bytes after funcs" as no debug info. */
 
+  free(func_sigs);
+  for (int i = 0; i < fsig.ntypes; i++) { free(fsig.types[i].params); free(fsig.types[i].results); }
+  free(fsig.types);
   for (int i = 0; i < tab.ntypes; i++) { free(tab.types[i].params); free(tab.types[i].results); }
   free(tab.types);
   free(tab.imports);
