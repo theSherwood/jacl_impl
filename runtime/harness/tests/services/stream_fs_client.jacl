@@ -95,6 +95,25 @@ proc main {} {
   assert [map-has $refs "rows"]
   assert [map-has $refs "notes"]
 
+  ## 6. Subscribe to `rows` via Cut(Diff), receive initial cut (v3) + frontier, then commit key 30 and receive live diff (v4) + frontier.
+  def csid [stream-fs-call $fs "cut-open" [map "ref" "rows" "mode" "every" "payload" "diff"]]
+  assert [not [error? $csid]]
+  def ev0 [stream-fs-call $fs "cut-recv" [map "sid" $csid "wait" 1.0]]
+  assert [not [== $ev0 $nil]]
+  assert [== [map-get $ev0 "counter"] [map-get $v3 "counter"]]
+  def fr0 [stream-fs-call $fs "cut-recv" [map "sid" $csid "wait" 1.0]]
+  assert [not [== $fr0 $nil]]
+  assert [== [map-get $fr0 "kind"] "frontier"]
+  def v4 [stream-fs-call $fs "upsert" [map "ref" "rows" "row" [make-row 30 300]]]
+  assert [not [error? $v4]]
+  def ev1 [stream-fs-call $fs "cut-recv" [map "sid" $csid "wait" 1.0]]
+  assert [not [== $ev1 $nil]]
+  assert [== [map-get $ev1 "kind"] "diff"]
+  assert [== [map-get $ev1 "counter"] [map-get $v4 "counter"]]
+  def fr1 [stream-fs-call $fs "cut-recv" [map "sid" $csid "wait" 1.0]]
+  assert [not [== $fr1 $nil]]
+  assert [== [map-get $fr1 "kind"] "frontier"]
+
   assert [== [stream-fs-call $fs "close"] $nil]
   print "stream-fs-client ok"
   0
