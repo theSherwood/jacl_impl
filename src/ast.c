@@ -198,7 +198,7 @@ typedef enum {
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,
   HEAD_TRANSCRIPT_LINE_FULL, HEAD_TRANSCRIPT_OVERLAY, HEAD_TRANSCRIPT_JOB_BLOCK,
-  HEAD_REPL_ANALYZE, HEAD_REPL_ENV,
+  HEAD_REPL_ANALYZE, HEAD_REPL_ENV, HEAD_ANALYZE_CAPS,
 
   /* Unir immediate-mode TUI builtins (runtime/tui_unir.c; jacl_impl#233) */
   HEAD_TUI_NEW, HEAD_TUI_FREE, HEAD_TUI_EVENT, HEAD_TUI_PENDING,
@@ -468,6 +468,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "region-close", 12) == 0) return HEAD_REGION_CLOSE;
       if (memcmp(s, "starts-with?", 12) == 0) return HEAD_STARTS_WITH;
       if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
+      if (memcmp(s, "analyze-caps", 12) == 0) return HEAD_ANALYZE_CAPS;
       if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
       if (memcmp(s, "taint-origin", 12) == 0) return HEAD_TAINT_ORIGIN;

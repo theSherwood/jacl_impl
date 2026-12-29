@@ -36,6 +36,7 @@
 #include "shapes.c"
 #include "typer_layout.c"
 #include "typer.c"
+#include "caps.c"
 #include "syntax.c"
 
 #endif /* JACL_C */

@@ -330,7 +330,7 @@ typedef enum {
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,
   HEAD_TRANSCRIPT_LINE_FULL, HEAD_TRANSCRIPT_OVERLAY, HEAD_TRANSCRIPT_JOB_BLOCK,
-  HEAD_REPL_ANALYZE, HEAD_REPL_ENV,
+  HEAD_REPL_ANALYZE, HEAD_REPL_ENV, HEAD_ANALYZE_CAPS,
 
   /* Unir immediate-mode TUI builtins (runtime/tui_unir.c; jacl_impl#233) */
   HEAD_TUI_NEW, HEAD_TUI_FREE, HEAD_TUI_EVENT, HEAD_TUI_PENDING,
@@ -860,5 +860,38 @@ extern uint32_t compiler__encoding_align (StructTypeRegistry *reg, uint32_t enco
  * holds. Typed proc signatures declared in earlier jacl_eval calls
  * stay visible to later compiles via this mechanism. */
 
+
+/* --- static capability footprint & `# caps:` manifest (caps.c, #373) --- */
+#define JACL_CAPS_MAX_ITEMS 64
+#define JACL_CAPS_MAX_NAME  64
+
+typedef struct {
+  char     ctx_reads[JACL_CAPS_MAX_ITEMS][JACL_CAPS_MAX_NAME];
+  uint32_t ctx_read_count;
+  char     ctx_writes[JACL_CAPS_MAX_ITEMS][JACL_CAPS_MAX_NAME];
+  uint32_t ctx_write_count;
+  char     bins[JACL_CAPS_MAX_ITEMS][JACL_CAPS_MAX_NAME];
+  uint32_t bin_count;
+  bool     uses_interpret;
+  bool     uses_ptr;
+  bool     uses_mut_state;
+  bool     dynamic_caps;
+  bool     pure;
+  bool     overflow;
+} JaclCapFootprint;
+
+typedef struct {
+  bool     has_manifest;
+  char     declared[JACL_CAPS_MAX_ITEMS][JACL_CAPS_MAX_NAME];
+  uint32_t declared_count;
+  bool     parse_error;
+  char     error[256];
+} JaclCapManifest;
+
+extern void     jacl_caps_analyze(AstNode **nodes, uint32_t count, JaclCapFootprint *out);
+extern void     jacl_caps_parse_manifest(const char *src, JaclCapManifest *out);
+extern bool     jacl_caps_check(const JaclCapFootprint *fp, const JaclCapManifest *m,
+                                char *err_out, uint32_t err_cap);
+extern uint32_t jacl_caps_format_json(const JaclCapFootprint *fp, char *buf, uint32_t cap);
 
 #endif /* JACL_H */

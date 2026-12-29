@@ -147,6 +147,8 @@ JaclVal jacl_interpret2(JaclVal prelude, JaclVal src) {
 JaclVal jacl_repl_eval_budget_impl(JaclVal src, int64_t fuel, int64_t mem);
 uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_out,
                                uint32_t max_spans, int *is_open);
+uint32_t jacl_repl_ctx_refs_raw(const char *src, uint32_t slen, char *out, uint32_t cap);
+int32_t jacl_analyze_caps_raw(const char *src, uint32_t slen, char *out, uint32_t cap);
 uint32_t jacl_repl_env_raw(char *buf, uint32_t cap);
 
 static int repl_parse_budget(JaclVal v, int64_t *out) {
@@ -184,15 +186,15 @@ JaclVal jacl_repl_eval(JaclVal src) {
   return jacl_repl_eval_budget(src, JACL_NIL, JACL_NIL);
 }
 
-/* [repl-analyze SRC]: runs the shell's lexer on SRC (#231), returning
- * [map "open" <bool> "styles" [vec start len fg bg style ...]]. */
+/* [repl-analyze SRC]: runs the shell's lexer on SRC (#231, #373), returning
+ * [map "open" <bool> "styles" [vec start len fg bg style ...] "warnings" [vec ...]]. */
 JaclVal jacl_repl_analyze(JaclVal src) {
   if (jaclrt_is_error(src)) return src;
   if (!jaclrt_is_string(src)) {
     static const char msg[] = "repl-analyze: SRC is not a string";
     return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
   }
-  JACL_KEEP(keep, 3);
+  JACL_KEEP(keep, 4);
   keep[0] = src;
   uint32_t slen = jacl_str_len(keep[0]);
   int32_t cap = (int32_t)slen + 1;
@@ -201,18 +203,81 @@ JaclVal jacl_repl_analyze(JaclVal src) {
   jacl_str_bytes(keep[0], sbuf, (uint32_t)cap);
 
   static uint32_t spans[256 * 5];
+  static char refs_buf[2048];
   int is_open = 0;
   uint32_t n = jacl_repl_analyze_raw(sbuf, slen, spans, 256, &is_open);
+  uint32_t rlen = jacl_repl_ctx_refs_raw(sbuf, slen, refs_buf, sizeof refs_buf);
 
   keep[1] = jacl_vec_empty();
   for (uint32_t i = 0; i < n; i++) {
     for (uint32_t k = 0; k < 5; k++)
       keep[1] = jacl_vec_push(keep[1], jaclrt_i32((int32_t)spans[i * 5 + k]));
   }
+  /* Warn on any `$$cap` that is explicitly nil/false in `$ctx`, or absent for non-builtin caps (#373). */
+  keep[3] = jacl_vec_empty();
+  uint32_t pos = 0;
+  while (pos < rlen) {
+    uint32_t end = pos;
+    while (end < rlen && refs_buf[end] != '\n') end++;
+    uint32_t nl = end - pos;
+    if (nl > 0) {
+      JaclVal cv;
+      int bound = jacl_ctx_cap_lookup(refs_buf + pos, nl, &cv);
+      int is_host_default =
+          (nl == 5 && memcmp(refs_buf + pos, "clock", 5) == 0) ||
+          (nl == 7 && memcmp(refs_buf + pos, "entropy", 7) == 0) ||
+          (nl == 2 && memcmp(refs_buf + pos, "fs", 2) == 0) ||
+          (nl == 4 && memcmp(refs_buf + pos, "exec", 4) == 0) ||
+          (nl == 3 && memcmp(refs_buf + pos, "bin", 3) == 0) ||
+          (nl == 3 && memcmp(refs_buf + pos, "env", 3) == 0) ||
+          (nl == 3 && memcmp(refs_buf + pos, "pwd", 3) == 0);
+      int ungranted = bound
+                          ? (jaclrt_is_nil(cv) || (jaclrt_is_bool(cv) && !jaclrt_as_bool(cv)))
+                          : !is_host_default;
+      if (ungranted) {
+        char wbuf[128];
+        uint32_t wl = 0;
+        static const char pre[] = "ungranted $$";
+        memcpy(wbuf + wl, pre, sizeof pre - 1); wl += sizeof pre - 1;
+        uint32_t copy_n = nl < 64 ? nl : 64;
+        memcpy(wbuf + wl, refs_buf + pos, copy_n); wl += copy_n;
+        keep[3] = jacl_vec_push(keep[3], jacl_str_new(wbuf, wl));
+      }
+    }
+    pos = end + 1;
+  }
+
   keep[2] = jacl_map_empty();
   keep[2] = jacl_map_set(keep[2], jacl_str_new("open", 4), jaclrt_bool(is_open != 0));
   keep[2] = jacl_map_set(keep[2], jacl_str_new("styles", 6), keep[1]);
+  keep[2] = jacl_map_set(keep[2], jacl_str_new("warnings", 8), keep[3]);
   JACL_KEEP_RETURN(keep, keep[2]);
+}
+
+/* [analyze-caps SRC]: runs the static capability footprint pass & `# caps:` check (#373),
+ * returning a JSON string describing the footprint or an error on parse/`# caps:` failure. */
+JaclVal jacl_analyze_caps(JaclVal src) {
+  if (jaclrt_is_error(src)) return src;
+  if (!jaclrt_is_string(src)) {
+    static const char msg[] = "analyze-caps: SRC is not a string";
+    return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+  }
+  JACL_KEEP(keep, 2);
+  keep[0] = src;
+  uint32_t slen = jacl_str_len(keep[0]);
+  int32_t cap = (int32_t)slen + 1;
+  keep[1] = fb_alloc_nd(1, 1, &cap);
+  char *sbuf = (char *)fb_data(keep[1]);
+  jacl_str_bytes(keep[0], sbuf, (uint32_t)cap);
+
+  static char jbuf[4096];
+  int32_t res = jacl_analyze_caps_raw(sbuf, slen, jbuf, sizeof jbuf);
+  if (res < 0) {
+    uint32_t elen = (uint32_t)(-res - 1);
+    if (elen >= sizeof jbuf) elen = sizeof jbuf - 1;
+    JACL_KEEP_RETURN(keep, jacl_error_new(jacl_str_new(jbuf, elen)));
+  }
+  JACL_KEEP_RETURN(keep, jacl_str_new(jbuf, (uint32_t)res));
 }
 
 /* [repl-env]: returns a vector of maps {"name", "kind", "detail"} for every symbol defined in
@@ -262,6 +327,11 @@ JaclVal jacl_repl_eval_budget(JaclVal src, JaclVal fuel, JaclVal mem) {
 JaclVal jacl_repl_analyze(JaclVal src) {
   (void)src;
   static const char msg[] = "repl-analyze: no compiler in this image";
+  return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
+}
+JaclVal jacl_analyze_caps(JaclVal src) {
+  (void)src;
+  static const char msg[] = "analyze-caps: no compiler in this image";
   return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
 }
 JaclVal jacl_repl_env(void) {

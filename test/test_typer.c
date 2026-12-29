@@ -1385,6 +1385,136 @@ static void test_type_system_v2_border_and_layout(void) {
   assert_typer_err("v2_output_rejects_dyn", "output str", "flat struct");
 }
 
+static void test_caps_footprints_and_manifests(void) {
+  current_test = "caps_footprints_and_manifests";
+
+  /* 1. Pure script -> pure=true, caps=[], passes `# caps: []`. */
+  {
+    const char *src = "# caps: []\nproc sq {i64 x} i64 { * $x $x }\ndef r [sq 7]";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    if (!fp.pure || !ok || fp.ctx_read_count != 0 || fp.bin_count != 0 || fp.dynamic_caps) {
+      fprintf(stderr, "  FAIL %s (pure): pure=%d ok=%d err='%s'\n", current_test, fp.pure, ok, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 2. Touching $$fs and !grep transitively reports fs + bin:grep. */
+  {
+    const char *src =
+        "# caps: [fs, bin:grep]\n"
+        "proc helper {} { def _ $$fs; !grep foo bar }\n"
+        "helper";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    char jbuf[1024] = {0};
+    jacl_caps_format_json(&fp, jbuf, sizeof jbuf);
+    if (fp.pure || !ok || !strstr(jbuf, "\"fs\"") || !strstr(jbuf, "\"bin:grep\"")) {
+      fprintf(stderr, "  FAIL %s (fs+grep): ok=%d json=%s err='%s'\n", current_test, ok, jbuf, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 3. Under `# caps: [clock]`, calling `[read-file ...]` fails closed. */
+  {
+    const char *src = "# caps: [clock]\nread-file \"/etc/passwd\"";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    if (ok || !strstr(err, "'fs'")) {
+      fprintf(stderr, "  FAIL %s (undeclared fs): ok=%d err='%s'\n", current_test, ok, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 4. Under `# caps: [clock]`, smuggling capability via opaque dyn closure fails closed. */
+  {
+    const char *src =
+        "# caps: [clock]\n"
+        "proc invoke {f} { f 1 }\n"
+        "def h [proc {x} { clock }]\n"
+        "invoke $h";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    if (ok || !fp.dynamic_caps || !strstr(err, "dynamic")) {
+      fprintf(stderr, "  FAIL %s (opaque closure): ok=%d dyn=%d err='%s'\n",
+              current_test, ok, fp.dynamic_caps, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 5. Passing bare `$ctx` as a value or dynamically indexing `$ctx` fails closed. */
+  {
+    const char *src = "# caps: [clock]\ndef m $ctx\nclock";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    if (ok || !fp.dynamic_caps) {
+      fprintf(stderr, "  FAIL %s (bare $ctx): ok=%d dyn=%d err='%s'\n",
+              current_test, ok, fp.dynamic_caps, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 6. `set $$foo v` records ctx_writes and fails closed if undeclared. */
+  {
+    const char *src = "# caps: []\nctx mut i32 n 0\nset $$n 5";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    JaclCapFootprint fp;
+    JaclCapManifest m;
+    jacl_caps_parse_manifest(src, &m);
+    jacl_caps_analyze(pr.nodes, pr.count, &fp);
+    char err[256] = {0};
+    bool ok = jacl_caps_check(&fp, &m, err, sizeof err);
+    if (ok || fp.ctx_write_count != 1 || !strstr(err, "'n'")) {
+      fprintf(stderr, "  FAIL %s (ctx write): ok=%d wc=%u err='%s'\n",
+              current_test, ok, fp.ctx_write_count, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+}
+
 int main(void) {
   printf("=== test_typer ===\n");
 
@@ -1467,6 +1597,7 @@ int main(void) {
   test_transform_mixed_width_mapper_stays_dyn();
   test_int_const_overflow_commitment_sites();
   test_type_system_v2_border_and_layout();
+  test_caps_footprints_and_manifests();
 
   printf("\n%d/%d passed", passes, passes + failures);
   if (failures > 0) {

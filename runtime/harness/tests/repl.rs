@@ -1056,6 +1056,60 @@ main
     }
 }
 
+#[test]
+fn repl_analyze_caps_and_ungranted_ctx_warnings() {
+    // #373: `[analyze-caps SRC]` returns a JSON footprint (and rejects fail-closed `# caps:`
+    // violations), while `[repl-analyze LINE]` warns on ungranted/nil `$$cap` references.
+    let dir = std::env::temp_dir().join(format!("jacl_repl_caps_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let prog = dir.join("repl_caps.jacl");
+    std::fs::write(
+        &prog,
+        r##"
+proc main {} {
+  def pure_j [analyze-caps "def x [+ 1 2]"]
+  print [starts-with? $pure_j "{\"pure\":true,"]
+
+  def fs_j [analyze-caps "read-file \"/a\"; !grep x y"]
+  print [error? $fs_j]
+  print [!= [find $fs_j "\"fs\""] -1]
+  print [!= [find $fs_j "\"bin:grep\""] -1]
+
+  def bad [analyze-caps "# caps: [clock]\nread-file \"/a\""]
+  print [error? $bad]
+  print [starts-with? [error-val $bad] "caps error:"]
+
+  # `$$vault` is absent from $ctx -> warning; `$$clock` denied to $nil -> warning;
+  # `$$clock` default host cap -> no warning.
+  def a1 [repl-analyze "def v \$\$vault"]
+  print [length [map-get $a1 "warnings"]]
+  def a2 [with-ctx {clock $nil} { repl-analyze "def c \$\$clock" }]
+  print [length [map-get $a2 "warnings"]]
+  def a3 [repl-analyze "def c \$\$clock"]
+  print [length [map-get $a3 "warnings"]]
+  0
+}
+main
+"##,
+    )
+    .expect("write repl_caps.jacl");
+
+    let (image, _) = jacl_runtime_harness::repl::shell_image(&prog, false).expect("shell image");
+    let _ = std::fs::remove_dir_all(&dir);
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let inst = temen_run::instantiate(image.clone()).expect("instantiate");
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .expect("run");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "true\nfalse\ntrue\ntrue\ntrue\ntrue\n1\n1\n0\n",
+            "{backend:?}: {:?}",
+            run.outcome
+        );
+    }
+}
+
 
 
 

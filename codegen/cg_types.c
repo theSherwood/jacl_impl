@@ -1116,6 +1116,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_REPL_EVAL,  "jacl_repl_eval_budget", 3},
       {HEAD_REPL_ANALYZE, "jacl_repl_analyze", 1},
       {HEAD_REPL_ENV,   "jacl_repl_env",   0},
+      {HEAD_ANALYZE_CAPS, "jacl_analyze_caps", 1},
       {HEAD_TYPEOF,     "jacl_typeof",     1},
       {HEAD_CANCEL,     "jacl_cancel",     1},
       {HEAD_SUSPEND,    "jacl_suspend",    1},
