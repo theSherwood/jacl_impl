@@ -346,16 +346,25 @@ int64_t unir_transcript_line_full(unir_vat *vat, unir_transcript *t, const uint8
                                   uint64_t styles_n, uint64_t hint_start, uint64_t hint_len,
                                   uint64_t hint_selected, const uint8_t *candidates,
                                   uint64_t candidates_len);
+/* Optional right-aligned diagnostic/status overlay for unir_transcript_line_full_overlay (#798). */
+typedef struct {
+  const uint8_t *text;
+  uint64_t len;
+  uint32_t fg;
+  uint32_t bg;
+  uint32_t style;
+} unir_line_overlay;
+
 /* unir_transcript_line_full plus an optional right-aligned diagnostic/status overlay (#798),
- * committed atomically in the same version of the line document. Pass overlay_len == 0 for none. */
+ * committed atomically in the same version of the line document. Pass overlay == NULL or
+ * overlay->len == 0 for none. */
 int64_t unir_transcript_line_full_overlay(unir_vat *vat, unir_transcript *t, const uint8_t *text,
                                           uint64_t len, uint64_t cursor,
                                           const unir_line_style *styles, uint64_t styles_n,
                                           uint64_t hint_start, uint64_t hint_len,
                                           uint64_t hint_selected, const uint8_t *candidates,
-                                          uint64_t candidates_len, const uint8_t *overlay_text,
-                                          uint64_t overlay_len, uint32_t overlay_fg,
-                                          uint32_t overlay_bg, uint32_t overlay_style);
+                                          uint64_t candidates_len,
+                                          const unir_line_overlay *overlay);
 /* A block of job `job`'s values, messages of `schema`'s entry `entry`; live (each value
  * replacing the last) if the entry is latest-wins. */
 int64_t unir_transcript_begin(unir_transcript *t, const uint8_t *command, uint64_t len,
