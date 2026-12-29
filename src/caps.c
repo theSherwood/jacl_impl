@@ -318,8 +318,14 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
     case AST_SYNTAX_QUOTE:
     case AST_DESTRUCTURE_VEC:
     case AST_DESTRUCTURE_NAMED:
-    case AST_USE:
     case AST_ERROR:
+      return;
+
+    case AST_USE:
+      if (node->data.use_decl.path && node->data.use_decl.path_len > 0 &&
+          (node->data.use_decl.path[0] == '#' || node->data.use_decl.path[0] == '@')) {
+        caps__add_read(fp, "resolver", 8);
+      }
       return;
 
     case AST_CTX_DECL:
@@ -477,6 +483,15 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
           if (i + 1 == argc) caps__walk_hof_callback(ca, caller_idx, args[i], fp, depth + 1);
           else caps__walk(ca, caller_idx, args[i], fp, depth + 1);
         }
+        return;
+      }
+
+      /* `[portable {captures} [caps] {body}]`: args[0] (and optional caps list) are name lists,
+       * not commands to invoke — only walk the body block (#374). */
+      if (hid == HEAD_NONE && head && head->type == AST_LIT_STRING &&
+          head->data.lit_string.length == 8 &&
+          memcmp(head->data.lit_string.value, "portable", 8) == 0 && argc >= 2) {
+        caps__walk(ca, caller_idx, args[argc - 1], fp, depth + 1);
         return;
       }
 
@@ -665,7 +680,15 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
             (hl == 3 && memcmp(hn, "and", 3) == 0) ||
             (hl == 2 && memcmp(hn, "or", 2) == 0) ||
             (hl == 3 && memcmp(hn, "not", 3) == 0) ||
-            (hl == 4 && memcmp(hn, "incr", 4) == 0)) {
+            (hl == 4 && memcmp(hn, "incr", 4) == 0) ||
+            (hl == 8 && memcmp(hn, "portable", 8) == 0) ||
+            (hl == 12 && memcmp(hn, "run-portable", 12) == 0) ||
+            (hl == 8 && memcmp(hn, "query-ir", 8) == 0)) {
+          return;
+        }
+        if ((hl == 11 && memcmp(hn, "resolve-pin", 11) == 0) ||
+            (hl == 7 && memcmp(hn, "use-pin", 7) == 0)) {
+          caps__add_read(fp, "resolver", 8);
           return;
         }
         if (hl == 7 && memcmp(hn, "timeout", 7) == 0) {
@@ -692,33 +715,41 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
 
 void jacl_caps_analyze(AstNode** nodes, uint32_t count, JaclCapFootprint* out) {
   memset(out, 0, sizeof(*out));
-  CapsAnalyzer ca;
-  memset(&ca, 0, sizeof(ca));
+  /* CapsAnalyzer holds per-proc footprints and exceeds a 64 KiB JACL task fiber stack;
+   * allocate on the heap so analyze-caps and run-portable stay stack-safe inside guest fibers. */
+  CapsAnalyzer* ca = (CapsAnalyzer*)calloc(1, sizeof(CapsAnalyzer));
+  if (!ca) {
+    out->overflow = true;
+    out->dynamic_caps = true;
+    out->pure = false;
+    return;
+  }
 
-  for (uint32_t i = 0; i < count; i++) caps__collect_decls(&ca, nodes[i], 0);
-  for (uint32_t p = 0; p < ca.proc_count; p++)
-    caps__walk(&ca, (int32_t)p, ca.bodies[p], &ca.fps[p], 0);
+  for (uint32_t i = 0; i < count; i++) caps__collect_decls(ca, nodes[i], 0);
+  for (uint32_t p = 0; p < ca->proc_count; p++)
+    caps__walk(ca, (int32_t)p, ca->bodies[p], &ca->fps[p], 0);
   for (uint32_t i = 0; i < count; i++)
-    caps__walk(&ca, -1, nodes[i], out, 0);
+    caps__walk(ca, -1, nodes[i], out, 0);
 
   bool changed = true;
   uint32_t iters = 0;
   while (changed && iters < JACL_CAPS_MAX_PROCS + 4) {
     changed = false;
     iters++;
-    for (uint32_t p = 0; p < ca.proc_count; p++) {
-      for (uint32_t k = 0; k < ca.callee_counts[p]; k++) {
-        uint16_t target = ca.callees[p][k];
-        if (target < ca.proc_count && caps__merge(&ca.fps[p], &ca.fps[target]))
+    for (uint32_t p = 0; p < ca->proc_count; p++) {
+      for (uint32_t k = 0; k < ca->callee_counts[p]; k++) {
+        uint16_t target = ca->callees[p][k];
+        if (target < ca->proc_count && caps__merge(&ca->fps[p], &ca->fps[target]))
           changed = true;
       }
     }
   }
 
-  for (uint32_t k = 0; k < ca.top_callee_count; k++) {
-    uint16_t target = ca.top_callees[k];
-    if (target < ca.proc_count) caps__merge(out, &ca.fps[target]);
+  for (uint32_t k = 0; k < ca->top_callee_count; k++) {
+    uint16_t target = ca->top_callees[k];
+    if (target < ca->proc_count) caps__merge(out, &ca->fps[target]);
   }
+  free(ca);
   caps__finalize_pure(out);
 }
 

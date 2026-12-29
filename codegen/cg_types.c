@@ -1549,6 +1549,319 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, BI[bi].fn, a, (int)BI[bi].arity + 1);
     }
   }
+  /* #374: `[portable {captures} [caps] {body}]`, `[run-portable ...]`, `[query-ir $fields {pred} [limit]]`,
+   * `[resolve-pin ...]`, `[use-pin ...]` — matched by head name when hid == HEAD_NONE. */
+  if (hid == HEAD_NONE && node->data.command.head &&
+      node->data.command.head->type == AST_LIT_STRING) {
+    const char *hn = node->data.command.head->data.lit_string.value;
+    uint32_t hl = node->data.command.head->data.lit_string.length;
+    uint32_t argc = node->data.command.arg_count;
+    AstNode **args = node->data.command.args;
+
+    if (hl == 8 && memcmp(hn, "portable", 8) == 0 && argc >= 2 && argc <= 3) {
+      /* Extract capture names from args[0] and build captures map [map "x" $x ...]. */
+      const char *cnames[64];
+      uint32_t clens[64];
+      uint32_t ncaps = 0;
+      AstNode *cl = args[0];
+      if (cl->type == AST_COMMAND) {
+        AstNode *ch = cl->data.command.head;
+        if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+          cnames[ncaps] = ch->data.lit_string.value;
+          clens[ncaps++] = ch->data.lit_string.length;
+        }
+        for (uint32_t k = 0; k < cl->data.command.arg_count && ncaps < 64; k++) {
+          AstNode *ca = cl->data.command.args[k];
+          if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0) {
+            cnames[ncaps] = ca->data.lit_string.value;
+            clens[ncaps++] = ca->data.lit_string.length;
+          }
+        }
+      } else if (cl->type == AST_BLOCK) {
+        for (uint32_t bi = 0; bi < cl->data.block.count && ncaps < 64; bi++) {
+          AstNode *item = cl->data.block.commands[bi];
+          if (!item) continue;
+          if (item->type == AST_COMMAND) {
+            AstNode *ch = item->data.command.head;
+            if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+              cnames[ncaps] = ch->data.lit_string.value;
+              clens[ncaps++] = ch->data.lit_string.length;
+            }
+            for (uint32_t k = 0; k < item->data.command.arg_count && ncaps < 64; k++) {
+              AstNode *ca = item->data.command.args[k];
+              if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0 && ncaps < 64) {
+                cnames[ncaps] = ca->data.lit_string.value;
+                clens[ncaps++] = ca->data.lit_string.length;
+              }
+            }
+          } else if (item->type == AST_LIT_STRING && item->data.lit_string.length > 0) {
+            cnames[ncaps] = item->data.lit_string.value;
+            clens[ncaps++] = item->data.lit_string.length;
+          }
+        }
+      }
+      IrVal ea[] = {cx->sp};
+      IrVal cmap = emit_rt_call(cx, "jacl_map_empty", ea, 1);
+      int pin_m = pin_push(cx, cmap);
+      for (uint32_t ci = 0; ci < ncaps; ci++) {
+        AstNode vref;
+        memset(&vref, 0, sizeof vref);
+        vref.type = AST_VAR_REF;
+        vref.start = node->start;
+        vref.end = node->end;
+        vref.scope_mark = node->scope_mark;
+        vref.data.var_ref.name = cnames[ci];
+        vref.data.var_ref.length = clens[ci];
+        IrVal kv = compile_string_literal(cx, cnames[ci], clens[ci]);
+        int pin_k = pin_push(cx, kv);
+        IrVal vv = compile_expr(cx, &vref);
+        if (cx->failed) { pin_drop(cx, pin_k); pin_drop(cx, pin_m); return 0; }
+        kv = pin_get(cx, pin_k);
+        pin_drop(cx, pin_k);
+        cmap = pin_get(cx, pin_m);
+        IrVal sa[] = {cx->sp, cmap, kv, vv};
+        cmap = emit_rt_call(cx, "jacl_map_set", sa, 4);
+        pin_drop(cx, pin_m);
+        pin_m = pin_push(cx, cmap);
+      }
+      /* Pretty-print body AST into canonical JACL source. */
+      arena_t pa = {0};
+      const char *bsrc = ast_pretty_print(args[argc - 1], &pa);
+      IrVal bstr = compile_string_literal(cx, bsrc ? bsrc : "{}", bsrc ? (uint32_t)strlen(bsrc) : 2);
+      arena_destroy(&pa);
+      int pin_b = pin_push(cx, bstr);
+
+      /* Optional allowed caps vector (3-arg form). */
+      IrVal cvec = emit_rt_call(cx, "jacl_vec_empty", ea, 1);
+      if (argc == 3 && args[1]->type == AST_COMMAND) {
+        int pin_cv = pin_push(cx, cvec);
+        AstNode *ah = args[1]->data.command.head;
+        if (ah && ah->type == AST_LIT_STRING && ah->data.lit_string.length > 0) {
+          IrVal s = compile_string_literal(cx, ah->data.lit_string.value, ah->data.lit_string.length);
+          cvec = pin_get(cx, pin_cv);
+          IrVal pa2[] = {cx->sp, cvec, s};
+          cvec = emit_rt_call(cx, "jacl_vec_push", pa2, 3);
+          pin_drop(cx, pin_cv);
+          pin_cv = pin_push(cx, cvec);
+        }
+        for (uint32_t k = 0; k < args[1]->data.command.arg_count; k++) {
+          AstNode *aa = args[1]->data.command.args[k];
+          if (aa && aa->type == AST_LIT_STRING && aa->data.lit_string.length > 0) {
+            IrVal s = compile_string_literal(cx, aa->data.lit_string.value, aa->data.lit_string.length);
+            cvec = pin_get(cx, pin_cv);
+            IrVal pa2[] = {cx->sp, cvec, s};
+            cvec = emit_rt_call(cx, "jacl_vec_push", pa2, 3);
+            pin_drop(cx, pin_cv);
+            pin_cv = pin_push(cx, cvec);
+          }
+        }
+        cvec = pin_get(cx, pin_cv);
+        pin_drop(cx, pin_cv);
+      }
+      bstr = pin_get(cx, pin_b);
+      pin_drop(cx, pin_b);
+      cmap = pin_get(cx, pin_m);
+      pin_drop(cx, pin_m);
+      IrVal a[] = {cx->sp, cmap, bstr, cvec};
+      return emit_rt_call(cx, "jacl_portable_new", a, 4);
+    }
+
+    if (hl == 12 && memcmp(hn, "run-portable", 12) == 0 && argc >= 2 && argc <= 4) {
+      int pm = pin_mark(cx);
+      for (uint32_t i = 0; i < argc; i++) {
+        IrVal v = compile_expr(cx, args[i]);
+        (void)pin_push(cx, v);
+        if (cx->failed) { pin_release(cx, pm, (int)i + 1); return 0; }
+      }
+      IrVal a[5];
+      a[0] = cx->sp;
+      a[1] = pin_get(cx, pm + 0);
+      a[2] = pin_get(cx, pm + 1);
+      a[3] = argc >= 3 ? pin_get(cx, pm + 2) : irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+      a[4] = argc >= 4 ? pin_get(cx, pm + 3) : irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+      pin_release(cx, pm, (int)argc);
+      return emit_rt_call(cx, "jacl_run_portable", a, 5);
+    }
+
+    if (hl == 11 && memcmp(hn, "resolve-pin", 11) == 0 && argc == 1) {
+      IrVal s = compile_expr(cx, args[0]);
+      if (cx->failed) return 0;
+      IrVal a[] = {cx->sp, s};
+      return emit_rt_call(cx, "jacl_resolve_pin", a, 2);
+    }
+
+    if (hl == 7 && memcmp(hn, "use-pin", 7) == 0 && argc == 1) {
+      IrVal s = compile_expr(cx, args[0]);
+      if (cx->failed) return 0;
+      IrVal a[] = {cx->sp, s};
+      return emit_rt_call(cx, "jacl_use_pin", a, 2);
+    }
+
+    if (hl == 8 && memcmp(hn, "query-ir", 8) == 0 && argc >= 2 && argc <= 3) {
+      /* Lower `[query-ir $fields { pred } [limit]]` to a canonical unir-fs-vat/query.usc map. */
+      IrVal fields_v = compile_expr(cx, args[0]);
+      if (cx->failed) return 0;
+      int pin_f = pin_push(cx, fields_v);
+      IrVal lim_v = argc == 3 ? compile_expr(cx, args[2]) : irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+      if (cx->failed) { pin_drop(cx, pin_f); return 0; }
+      int pin_l = pin_push(cx, lim_v);
+
+      AstNode *pred = args[1];
+      if (pred->type == AST_BLOCK && pred->data.block.count == 1) pred = pred->data.block.commands[0];
+
+      /* Iterative post-order DAG emitter (max 64 nodes, strictly acyclic). */
+      typedef struct { AstNode *n; int visited; int32_t out_idx; int32_t lhs_idx; int32_t rhs_idx; } QFrame;
+      QFrame st[64];
+      int sp_q = 0;
+      int32_t next_idx = 0;
+      IrVal ea[] = {cx->sp};
+      IrVal exprs_v = emit_rt_call(cx, "jacl_vec_empty", ea, 1);
+      int pin_e = pin_push(cx, exprs_v);
+
+      st[sp_q++] = (QFrame){pred, 0, -1, -1, -1};
+      int32_t root_idx = -1;
+      while (sp_q > 0 && !cx->failed) {
+        QFrame *f = &st[sp_q - 1];
+        AstNode *cur = f->n;
+        if (cur->type == AST_BLOCK && cur->data.block.count == 1) cur = cur->data.block.commands[0];
+
+        /* Check for `$it->field` (`HEAD_DOT` with target `$it` and string field name). */
+        if (cur->type == AST_COMMAND && cur->data.command.head_id == HEAD_DOT &&
+            cur->data.command.arg_count == 2 &&
+            cur->data.command.args[0]->type == AST_VAR_REF &&
+            cur->data.command.args[0]->data.var_ref.length == 2 &&
+            memcmp(cur->data.command.args[0]->data.var_ref.name, "it", 2) == 0 &&
+            cur->data.command.args[1]->type == AST_LIT_STRING) {
+          AstNode *fn = cur->data.command.args[1];
+          IrVal nm = compile_string_literal(cx, fn->data.lit_string.value, fn->data.lit_string.length);
+          fields_v = pin_get(cx, pin_f);
+          IrVal fa[] = {cx->sp, fields_v, nm};
+          IrVal node_v = emit_rt_call(cx, "jacl_query_field", fa, 3);
+          exprs_v = pin_get(cx, pin_e);
+          IrVal pa[] = {cx->sp, exprs_v, node_v};
+          exprs_v = emit_rt_call(cx, "jacl_vec_push", pa, 3);
+          pin_drop(cx, pin_e);
+          pin_e = pin_push(cx, exprs_v);
+          int32_t my_idx = next_idx++;
+          sp_q--;
+          if (sp_q == 0) root_idx = my_idx;
+          else if (st[sp_q - 1].lhs_idx < 0) st[sp_q - 1].lhs_idx = my_idx;
+          else st[sp_q - 1].rhs_idx = my_idx;
+          continue;
+        }
+
+        /* Check unary / binary query.usc operators. */
+        int unary_op = -1, bin_op = -1;
+        if (cur->type == AST_COMMAND) {
+          uint8_t chid = cur->data.command.head_id;
+          AstNode *ch = cur->data.command.head;
+          const char *cn = (ch && ch->type == AST_LIT_STRING) ? ch->data.lit_string.value : NULL;
+          uint32_t cl2 = (ch && ch->type == AST_LIT_STRING) ? ch->data.lit_string.length : 0;
+          uint32_t cac = cur->data.command.arg_count;
+          if (cac == 1) {
+            if ((cn && cl2 == 3 && memcmp(cn, "not", 3) == 0)) unary_op = 0;
+            else if (cn && ((cl2 == 4 && memcmp(cn, "nil?", 4) == 0) ||
+                            (cl2 == 7 && memcmp(cn, "is-null", 7) == 0))) unary_op = 1;
+            else if (chid == HEAD_MINUS) unary_op = 2;
+            else if (cn && cl2 == 4 && memcmp(cn, "sqrt", 4) == 0) unary_op = 3;
+          } else if (cac == 2) {
+            if (chid == HEAD_AMP_AMP || (cn && cl2 == 3 && memcmp(cn, "and", 3) == 0)) bin_op = 0;
+            else if (chid == HEAD_PIPE_PIPE || (cn && cl2 == 2 && memcmp(cn, "or", 2) == 0)) bin_op = 1;
+            else if (chid == HEAD_EQ_EQ) bin_op = 2;
+            else if (chid == HEAD_BANG_EQ) bin_op = 3;
+            else if (chid == HEAD_LT) bin_op = 4;
+            else if (chid == HEAD_LE) bin_op = 5;
+            else if (chid == HEAD_GT) bin_op = 6;
+            else if (chid == HEAD_GE) bin_op = 7;
+            else if (chid == HEAD_PLUS) bin_op = 8;
+            else if (chid == HEAD_MINUS) bin_op = 9;
+            else if (chid == HEAD_STAR) bin_op = 10;
+            else if (chid == HEAD_SLASH) bin_op = 11;
+            else if (chid == HEAD_PERCENT) bin_op = 12;
+            else if (cn && ((cl2 == 9 && memcmp(cn, "contains?", 9) == 0) ||
+                            (cl2 == 8 && memcmp(cn, "contains", 8) == 0))) bin_op = 13;
+            else if (cn && ((cl2 == 12 && memcmp(cn, "starts-with?", 12) == 0) ||
+                            (cl2 == 11 && memcmp(cn, "starts-with", 11) == 0))) bin_op = 14;
+            else if (cn && ((cl2 == 10 && memcmp(cn, "ends-with?", 10) == 0) ||
+                            (cl2 == 9 && memcmp(cn, "ends-with", 9) == 0))) bin_op = 15;
+          }
+        }
+
+        if (unary_op >= 0) {
+          if (!f->visited) {
+            f->visited = 1;
+            if (sp_q >= 64) { cx_fail(cx, "query-ir: expression too deep"); break; }
+            st[sp_q++] = (QFrame){cur->data.command.args[0], 0, -1, -1, -1};
+            continue;
+          }
+          IrVal ua[] = {cx->sp, irb_const_i64(cx->f, cx->cur, jaclval_i32(unary_op)),
+                        irb_const_i64(cx->f, cx->cur, jaclval_i32(f->lhs_idx))};
+          IrVal node_v = emit_rt_call(cx, "jacl_query_unary", ua, 3);
+          exprs_v = pin_get(cx, pin_e);
+          IrVal pa[] = {cx->sp, exprs_v, node_v};
+          exprs_v = emit_rt_call(cx, "jacl_vec_push", pa, 3);
+          pin_drop(cx, pin_e);
+          pin_e = pin_push(cx, exprs_v);
+          int32_t my_idx = next_idx++;
+          sp_q--;
+          if (sp_q == 0) root_idx = my_idx;
+          else if (st[sp_q - 1].lhs_idx < 0) st[sp_q - 1].lhs_idx = my_idx;
+          else st[sp_q - 1].rhs_idx = my_idx;
+          continue;
+        }
+        if (bin_op >= 0) {
+          if (!f->visited) {
+            f->visited = 1;
+            if (sp_q + 2 > 64) { cx_fail(cx, "query-ir: expression too deep"); break; }
+            /* Push rhs first so lhs pops and evaluates first. */
+            st[sp_q++] = (QFrame){cur->data.command.args[1], 0, -1, -1, -1};
+            st[sp_q++] = (QFrame){cur->data.command.args[0], 0, -1, -1, -1};
+            continue;
+          }
+          IrVal ba[] = {cx->sp, irb_const_i64(cx->f, cx->cur, jaclval_i32(bin_op)),
+                        irb_const_i64(cx->f, cx->cur, jaclval_i32(f->lhs_idx)),
+                        irb_const_i64(cx->f, cx->cur, jaclval_i32(f->rhs_idx))};
+          IrVal node_v = emit_rt_call(cx, "jacl_query_binary", ba, 4);
+          exprs_v = pin_get(cx, pin_e);
+          IrVal pa[] = {cx->sp, exprs_v, node_v};
+          exprs_v = emit_rt_call(cx, "jacl_vec_push", pa, 3);
+          pin_drop(cx, pin_e);
+          pin_e = pin_push(cx, exprs_v);
+          int32_t my_idx = next_idx++;
+          sp_q--;
+          if (sp_q == 0) root_idx = my_idx;
+          else if (st[sp_q - 1].lhs_idx < 0) st[sp_q - 1].lhs_idx = my_idx;
+          else st[sp_q - 1].rhs_idx = my_idx;
+          continue;
+        }
+
+        /* Leaf literal or runtime captured variable expression -> jacl_query_lit(val). */
+        IrVal lv = compile_expr(cx, cur);
+        if (cx->failed) break;
+        IrVal la[] = {cx->sp, lv};
+        IrVal node_v = emit_rt_call(cx, "jacl_query_lit", la, 2);
+        exprs_v = pin_get(cx, pin_e);
+        IrVal pa[] = {cx->sp, exprs_v, node_v};
+        exprs_v = emit_rt_call(cx, "jacl_vec_push", pa, 3);
+        pin_drop(cx, pin_e);
+        pin_e = pin_push(cx, exprs_v);
+        int32_t my_idx = next_idx++;
+        sp_q--;
+        if (sp_q == 0) root_idx = my_idx;
+        else if (st[sp_q - 1].lhs_idx < 0) st[sp_q - 1].lhs_idx = my_idx;
+        else st[sp_q - 1].rhs_idx = my_idx;
+      }
+
+      exprs_v = pin_get(cx, pin_e);
+      pin_drop(cx, pin_e);
+      lim_v = pin_get(cx, pin_l);
+      pin_drop(cx, pin_l);
+      pin_drop(cx, pin_f);
+      if (cx->failed) return 0;
+      IrVal fa2[] = {cx->sp, exprs_v, irb_const_i64(cx->f, cx->cur, jaclval_i32(root_idx)), lim_v};
+      return emit_rt_call(cx, "jacl_query_finish", fa2, 4);
+    }
+  }
   *handled = 0;
   return 0;
 }

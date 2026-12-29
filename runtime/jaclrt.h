@@ -526,6 +526,18 @@ int32_t jacl_cap_kind(JaclVal v);
 int32_t jacl_cap_slot(JaclVal v, int32_t expected_kind);
 JaclVal jacl_cap_p(JaclVal v);                        /* [cap? X]: bool */
 JaclVal jacl_schema_info(JaclVal handle);             /* [schema-info S]: reflected ConnectionSchema map */
+/* Explicit-capture [portable], query.usc lowering, and $$resolver pins (#374). */
+int     jacl_portable_val_ok(JaclVal v, int depth);
+JaclVal jacl_portable_new(JaclVal captures, JaclVal body, JaclVal caps);
+JaclVal jacl_run_portable(JaclVal p, JaclVal arg, JaclVal fuel, JaclVal mem);
+JaclVal jacl_query_field(JaclVal fields, JaclVal name);
+JaclVal jacl_query_lit(JaclVal val);
+JaclVal jacl_query_unary(JaclVal op, JaclVal arg_idx);
+JaclVal jacl_query_binary(JaclVal op, JaclVal lhs_idx, JaclVal rhs_idx);
+JaclVal jacl_query_finish(JaclVal exprs, JaclVal root, JaclVal limit);
+JaclVal jacl_resolve_pin(JaclVal spec);
+JaclVal jacl_use_pin(JaclVal spec);
+JaclVal jacl_use_eval(JaclVal spec, JaclVal syms);
 JaclVal jacl_home(JaclVal name, JaclVal n);       /* [home NAME N]: a replica's home, the session granted as NAME */
 JaclVal jacl_home_limits(JaclVal h);              /* [home-limits H]: [vec REQUESTS WINDOW REPLIES] */
 JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF LEN]: a held sync's frame sent */

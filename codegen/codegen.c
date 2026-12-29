@@ -1245,6 +1245,38 @@ static IrVal compile_expr_node(Cx *cx, AstNode *node) {
     }
 
     case AST_USE: {
+      /* Content-addressed `#blake3:<hex>` or pinned `@petname/path#blake3:<hex>` (#374):
+       * resolved strictly through `$$resolver` + independent BLAKE3 verification at runtime. */
+      if (node->data.use_decl.path && node->data.use_decl.path_len > 0 &&
+          (node->data.use_decl.path[0] == '#' || node->data.use_decl.path[0] == '@')) {
+        IrVal spec = compile_string_literal(cx, node->data.use_decl.path,
+                                            node->data.use_decl.path_len);
+        int pin_s = pin_push(cx, spec);
+        IrVal ea[] = {cx->sp};
+        IrVal syms = emit_rt_call(cx, "jacl_vec_empty", ea, 1);
+        int pin_v = pin_push(cx, syms);
+        for (uint32_t i = 0; i < node->data.use_decl.name_count; i++) {
+          IrVal nm = compile_string_literal(cx, node->data.use_decl.names[i],
+                                            node->data.use_decl.name_lens[i]);
+          syms = pin_get(cx, pin_v);
+          IrVal pa[] = {cx->sp, syms, nm};
+          syms = emit_rt_call(cx, "jacl_vec_push", pa, 3);
+          pin_drop(cx, pin_v);
+          pin_v = pin_push(cx, syms);
+        }
+        syms = pin_get(cx, pin_v);
+        pin_drop(cx, pin_v);
+        spec = pin_get(cx, pin_s);
+        pin_drop(cx, pin_s);
+        IrVal ua[] = {cx->sp, spec, syms};
+        IrVal res = emit_rt_call(cx, "jacl_use_eval", ua, 3);
+        if (node->data.use_decl.is_module_binding && node->data.use_decl.binding_name_len > 0) {
+          env_define_marked(cx, node->data.use_decl.binding_name,
+                            node->data.use_decl.binding_name_len,
+                            node->scope_mark, res, /*is_mut=*/0, /*is_cell=*/0);
+        }
+        return res;
+      }
       /* Whole-module binding `use "path" name`: bind `name` to a runtime map of the module's
        * exports — procs as zero-capture closures, values via the global map — so `$name->member`
        * is a map lookup (jacl_field_get) that also works when the binding is passed as a value

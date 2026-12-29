@@ -1,0 +1,8 @@
+## #374: REPL test for [portable], [run-portable], and pinned `use` via $$resolver.
+print [repl-eval "def min_size 100; def pred [portable {min_size} { > \x24it->size \x24min_size }]; map-get \x24pred \"__portable\""]
+print [repl-eval "run-portable \x24pred [map \"size\" 250]"]
+print [repl-eval "run-portable \x24pred [map \"size\" 50]"]
+print [repl-eval "def evil [map \"__portable\" \x24true \"captures\" [map] \"body\" \"{ print \\\"boom\\\" }\"]; error? [run-portable \x24evil \x24nil]"]
+print [repl-eval "def spin [portable {} { while \x24true { 0 } }]; error? [run-portable \x24spin \x24nil 2000 0]"]
+print [repl-eval "def msrc \"proc add-ten {x} { + \\x24x 10 }; add-ten 32\"; def mhex \"1cc017fab03be14ba340a608a87dd561dc252a1298db7d70af54e026c865b722\"; proc rmock {req} { if [map-has \x24req \"Resolve\"] { map \"Resolved\" [map \"digest\" \x24mhex] } else { map \"PinBytes\" \x24msrc } }; with-ctx {resolver \x24rmock} { use @alice/math#blake3:1cc017fab03be14ba340a608a87dd561dc252a1298db7d70af54e026c865b722 {add-ten} }"]
+print [repl-eval "add-ten 90"]

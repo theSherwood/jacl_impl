@@ -118,6 +118,18 @@ __attribute__((noinline)) JaclVal jacl_map_set(JaclVal m, JaclVal key, JaclVal v
   JACL_ROOTS_END();
   return res;
 }
+/* Internal map-set variant for globals and `$ctx`: stores `val` verbatim even when `val` is a
+ * first-class error value (`def r [fallible]`), so binding an error never poisons the map. */
+__attribute__((noinline)) JaclVal jacl_map_set_raw(JaclVal m, JaclVal key, JaclVal val) {
+  if (jaclrt_is_error(m)) return m;
+  if (jaclrt_is_error(key)) return key;
+  if (jaclrt_type_index(m) != 0x07) return jaclrt_error();
+  JACL_ROOTS_3(m, key, val);
+  jmap_node *r = (jmap_node*)jaclrt_as_ptr(m);
+  JaclVal res = jaclrt_from_ptr(JACL_TAG_MAP, jmap_set(r, key, val)) | jaclrt_data_flags(m);
+  JACL_ROOTS_END();
+  return res;
+}
 __attribute__((noinline)) int jacl_map_has(JaclVal m, JaclVal key) {
   if (jaclrt_type_index(m) != 0x07) return 0;
   return jmap_has((jmap_node*)jaclrt_as_ptr(m), key);

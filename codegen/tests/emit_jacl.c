@@ -438,7 +438,10 @@ static char *jacl_emit__serialize(const char *source, int binary, size_t *out_le
     return out;
   }
   for (uint32_t i = 0; i < parse.count; i++) {
-    if (parse.nodes[i]->type == AST_USE) {
+    if (parse.nodes[i]->type == AST_USE &&
+        !(parse.nodes[i]->data.use_decl.path_len > 0 &&
+          (parse.nodes[i]->data.use_decl.path[0] == '#' ||
+           parse.nodes[i]->data.use_decl.path[0] == '@'))) {
       arena_destroy(&arena);
       return emit_err("module `use` is not supported in the browser frontend yet", "");
     }

@@ -3486,5 +3486,86 @@ fn first_class_caps_runs_clean_on_temen() {
     assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
 }
 
+#[test]
+fn portable_and_resolver_runs_clean_on_temen() {
+    // #374: end-to-end [portable] explicit captures, query.usc pushdown DAG,
+    // and $$resolver pinned #blake3 / @petname#blake3 with independent BLAKE3 verification.
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../test/jacl/portable_and_resolver.jacl");
+    let (_, stdout) = run_jacl_file(path.to_str().unwrap());
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+}
+
+#[test]
+fn portable_and_pinned_use_static_rejections_and_caps() {
+    // #374: compile-time rejections for mut/Ptr/impure [portable] and unpinned @petname use,
+    // plus static --caps footprint verification.
+    let bad_cases: &[(&str, &str, &str)] = &[
+        (
+            "portable_mut",
+            "mut x 1\ndef p [portable {x} { $x }]\n",
+            "mut",
+        ),
+        (
+            "portable_ptr",
+            "def p [ptr-null [Ptr i32]]\ndef cl [portable {p} { $p }]\n",
+            "value.usc-encodable",
+        ),
+        (
+            "portable_impure",
+            "def cl [portable {} { print \"hi\" }]\n",
+            "pure",
+        ),
+        (
+            "unpinned_petname",
+            "use @alice/csv {parse}\n",
+            "unpinned",
+        ),
+        (
+            "bad_blake3_hex",
+            "use #blake3:not64hex {x}\n",
+            "64-hex",
+        ),
+    ];
+    for (tag, src, needle) in bad_cases {
+        let tmp = std::env::temp_dir().join(format!("jacl_374_{tag}_{}.jacl", std::process::id()));
+        std::fs::write(&tmp, src).expect("write temp");
+        let out = Command::new(driver())
+            .arg("--file")
+            .arg(&tmp)
+            .output()
+            .expect("run emit_jacl");
+        let _ = std::fs::remove_file(&tmp);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{tag}: expected compile failure, got success"
+        );
+        assert!(
+            stderr.to_lowercase().contains(&needle.to_lowercase()),
+            "{tag}: expected stderr containing '{needle}', got: {stderr}"
+        );
+    }
+
+    // Verify --caps records `resolver` for pinned `use` and treats `[portable]` as pure.
+    let tmp = std::env::temp_dir().join(format!("jacl_374_caps_{}.jacl", std::process::id()));
+    std::fs::write(
+        &tmp,
+        "def p [portable {} { + $it 1 }]\nuse #blake3:6e55b03e8aabc9a0a6e225b818ca407f673fa73ee9c6992c1edb6746a495a7f0 m\n",
+    )
+    .expect("write temp");
+    let out = Command::new(driver())
+        .arg("--caps")
+        .arg("--file")
+        .arg(&tmp)
+        .output()
+        .expect("run emit_jacl --caps");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(out.status.success(), "--caps failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("resolver"), "expected resolver cap in --caps output: {stdout}");
+}
+
+
 
 

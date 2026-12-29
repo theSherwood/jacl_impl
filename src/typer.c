@@ -1533,6 +1533,158 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
   /* Check builtin arity table first. */
   if (hid != HEAD_NONE) typer__check_builtin_arity(tc, node, hid, argc);
 
+  /* #374: explicit-capture `[portable {captures} [caps] {body}]`, `[query-ir $fields {pred} [limit]]`,
+   * `[run-portable ...]`, `[resolve-pin ...]`, `[use-pin ...]`. */
+  if (hid == HEAD_NONE && head && head->type == AST_LIT_STRING) {
+    const char* hn = head->data.lit_string.value;
+    uint32_t hl = head->data.lit_string.length;
+    if (hl == 8 && memcmp(hn, "portable", 8) == 0) {
+      if (argc < 2 || argc > 3 || !typer__is_param_list_node(args[0]) ||
+          args[argc - 1]->type != AST_BLOCK) {
+        typer__errorf(tc, node->start,
+                      "portable: expects [portable {captures} {body}] or [portable {captures} {caps} {body}]");
+        node->inferred_type = TYPE_DYN;
+        return;
+      }
+      /* Extract capture names from args[0]. */
+      const char* cnames[64];
+      uint32_t clens[64];
+      uint32_t ncaps = 0;
+      AstNode* cl = args[0];
+      if (cl->type == AST_COMMAND) {
+        AstNode* ch = cl->data.command.head;
+        if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+          cnames[ncaps] = ch->data.lit_string.value;
+          clens[ncaps++] = ch->data.lit_string.length;
+        }
+        for (uint32_t k = 0; k < cl->data.command.arg_count && ncaps < 64; k++) {
+          AstNode* ca = cl->data.command.args[k];
+          if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0) {
+            cnames[ncaps] = ca->data.lit_string.value;
+            clens[ncaps++] = ca->data.lit_string.length;
+          }
+        }
+      } else if (cl->type == AST_BLOCK) {
+        for (uint32_t bi = 0; bi < cl->data.block.count && ncaps < 64; bi++) {
+          AstNode* item = cl->data.block.commands[bi];
+          if (!item) continue;
+          if (item->type == AST_COMMAND) {
+            AstNode* ch = item->data.command.head;
+            if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+              cnames[ncaps] = ch->data.lit_string.value;
+              clens[ncaps++] = ch->data.lit_string.length;
+            }
+            for (uint32_t k = 0; k < item->data.command.arg_count && ncaps < 64; k++) {
+              AstNode* ca = item->data.command.args[k];
+              if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0 && ncaps < 64) {
+                cnames[ncaps] = ca->data.lit_string.value;
+                clens[ncaps++] = ca->data.lit_string.length;
+              }
+            }
+          } else if (item->type == AST_LIT_STRING && item->data.lit_string.length > 0) {
+            cnames[ncaps] = item->data.lit_string.value;
+            clens[ncaps++] = item->data.lit_string.length;
+          }
+        }
+      }
+      for (uint32_t ci = 0; ci < ncaps; ci++) {
+        const TyperBinding* b = typer__scope_resolve(tc, cnames[ci], clens[ci], node->scope_mark);
+        if (b) {
+          if (b->is_mut) {
+            typer__errorf(tc, node->start,
+                          "portable: cannot capture mutable binding '%.*s'",
+                          (int)clens[ci], cnames[ci]);
+          }
+          if (b->type == TYPE_PTR || b->type == TYPE_FNPTR ||
+              b->type == TYPE_ARR || b->type == TYPE_BUF || b->type == TYPE_SLICE) {
+            typer__errorf(tc, node->start,
+                          "portable: capture '%.*s' is not value.usc-encodable",
+                          (int)clens[ci], cnames[ci]);
+          }
+        }
+      }
+      /* Static purity / capability check on body via caps.c (#373). */
+      AstNode* body = args[argc - 1];
+      JaclCapFootprint fp;
+      jacl_caps_analyze(&body, 1, &fp);
+      if (argc == 2) {
+        if (!fp.pure) {
+          typer__errorf(tc, node->start,
+                        "portable: body must be pure (no capabilities, mutable state, or pointers)");
+        }
+      } else {
+        /* 3-arg form: allow only explicitly named ctx capabilities, still forbid ptr/interp/dynamic/mut. */
+        if (fp.uses_ptr || fp.uses_interpret || fp.uses_mut_state || fp.dynamic_caps ||
+            fp.bin_count > 0 || fp.ctx_write_count > 0) {
+          typer__errorf(tc, node->start,
+                        "portable: body uses forbidden pointers, mutable state, or dynamic capabilities");
+        }
+        /* Extract allowed cap names from args[1]. */
+        const char* acaps[32];
+        uint32_t alens[32];
+        uint32_t nacaps = 0;
+        AstNode* al = args[1];
+        if (al->type == AST_COMMAND) {
+          AstNode* ah = al->data.command.head;
+          if (ah && ah->type == AST_LIT_STRING && ah->data.lit_string.length > 0 && nacaps < 32) {
+            acaps[nacaps] = ah->data.lit_string.value;
+            alens[nacaps++] = ah->data.lit_string.length;
+          }
+          for (uint32_t k = 0; k < al->data.command.arg_count && nacaps < 32; k++) {
+            AstNode* aa = al->data.command.args[k];
+            if (aa && aa->type == AST_LIT_STRING && aa->data.lit_string.length > 0) {
+              acaps[nacaps] = aa->data.lit_string.value;
+              alens[nacaps++] = aa->data.lit_string.length;
+            }
+          }
+        }
+        for (uint32_t r = 0; r < fp.ctx_read_count; r++) {
+          uint32_t rl = (uint32_t)strlen(fp.ctx_reads[r]);
+          bool allowed = false;
+          for (uint32_t k = 0; k < nacaps; k++) {
+            if (alens[k] == rl && memcmp(acaps[k], fp.ctx_reads[r], rl) == 0) {
+              allowed = true; break;
+            }
+          }
+          if (!allowed) {
+            typer__errorf(tc, node->start,
+                          "portable: body accesses undeclared capability '$$%s'", fp.ctx_reads[r]);
+          }
+        }
+      }
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+    if (hl == 8 && memcmp(hn, "query-ir", 8) == 0) {
+      if (argc < 2 || argc > 3) {
+        typer__errorf(tc, node->start, "query-ir: expects 2 or 3 arguments");
+      } else {
+        typer__infer_node(tc, args[0]);
+        if (args[1]->type != AST_BLOCK) typer__infer_node(tc, args[1]);
+        if (argc == 3) typer__infer_node(tc, args[2]);
+      }
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+    if (hl == 12 && memcmp(hn, "run-portable", 12) == 0) {
+      if (argc < 2 || argc > 4) {
+        typer__errorf(tc, node->start, "run-portable: expects 2..4 arguments");
+      }
+      for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+    if ((hl == 11 && memcmp(hn, "resolve-pin", 11) == 0) ||
+        (hl == 7 && memcmp(hn, "use-pin", 7) == 0)) {
+      if (argc != 1) {
+        typer__errorf(tc, node->start, "%.*s: expects 1 argument", (int)hl, hn);
+      }
+      for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+  }
+
   /* --- Core forms --- */
   if (hid == HEAD_DEF)  { typer__handle_def_mut(tc, node, false); return; }
   if (hid == HEAD_MUT)  { typer__handle_def_mut(tc, node, true);  return; }
@@ -2926,10 +3078,27 @@ static void typer__infer_node(TyperCtx* tc, AstNode* node) {
       node->inferred_type = TYPE_NIL;
       break;
 
+    case AST_USE:
+      if (node->data.use_decl.path_len > 0 &&
+          (node->data.use_decl.path[0] == '#' || node->data.use_decl.path[0] == '@')) {
+        if (node->data.use_decl.is_module_binding && node->data.use_decl.binding_name_len > 0) {
+          typer__scope_add_full(tc, node->data.use_decl.binding_name,
+                                node->data.use_decl.binding_name_len, 0,
+                                TYPE_DYN, UINT32_MAX, 0, 0, false, false);
+        } else {
+          for (uint32_t ui = 0; ui < node->data.use_decl.name_count; ui++) {
+            typer__scope_add_full(tc, node->data.use_decl.names[ui],
+                                  node->data.use_decl.name_lens[ui], 0,
+                                  TYPE_DYN, UINT32_MAX, 0, 0, false, false);
+          }
+        }
+      }
+      node->inferred_type = TYPE_DYN;
+      break;
+
     case AST_DEFSTRUCT:
     case AST_DEFSCHEMA:
     case AST_DEFMACRO:
-    case AST_USE:
     case AST_QUOTE:
     case AST_SYNTAX_QUOTE:
     case AST_UNQUOTE:

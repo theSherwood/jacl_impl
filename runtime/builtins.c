@@ -1058,7 +1058,7 @@ JaclVal jacl_ctx_swap(JaclVal m) {
   return old;
 }
 JaclVal jacl_ctx_set_field(JaclVal name, JaclVal v) {
-  jacl_ctx_cur = jacl_map_set(jacl_ctx_get(), name, v);
+  jacl_ctx_cur = jacl_map_set_raw(jacl_ctx_get(), name, v);
   return v;
 }
 /* Look up an explicitly bound capability key in `$ctx` (#369).
@@ -1080,7 +1080,7 @@ JaclVal jacl_global_get(JaclVal name) { return jacl_map_get(jacl_root_map(jacl_r
 JaclVal jacl_global_set(JaclVal name, JaclVal v) {
   for (;;) {   /* replaced by compare-and-swap: parallel tasks set globals too (see jacl_root_peek) */
     JaclVal seen = jacl_root_peek(&jacl_module_globals);
-    if (jacl_root_replace(&jacl_module_globals, seen, jacl_map_set(jacl_root_map(seen), name, v))) return v;
+    if (jacl_root_replace(&jacl_module_globals, seen, jacl_map_set_raw(jacl_root_map(seen), name, v))) return v;
   }
 }
 
@@ -2109,5 +2109,4 @@ JaclVal jacl_cap_p(JaclVal v) {
   if (jaclrt_is_error(v)) return v;
   return jaclrt_bool(jaclrt_is_cap(v));
 }
-
 
