@@ -148,6 +148,8 @@ JaclVal jacl_repl_eval_budget_impl(JaclVal src, int64_t fuel, int64_t mem);
 uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_out,
                                uint32_t max_spans, int *is_open);
 uint32_t jacl_repl_ctx_refs_raw(const char *src, uint32_t slen, char *out, uint32_t cap);
+uint32_t jacl_repl_analyze_diag_raw(const char *src, uint32_t slen, char *diag_out,
+                                    uint32_t diag_cap, uint32_t *dspan_out, uint32_t max_dspans);
 int32_t jacl_analyze_caps_raw(const char *src, uint32_t slen, char *out, uint32_t cap);
 uint32_t jacl_repl_env_raw(char *buf, uint32_t cap);
 
@@ -186,15 +188,16 @@ JaclVal jacl_repl_eval(JaclVal src) {
   return jacl_repl_eval_budget(src, JACL_NIL, JACL_NIL);
 }
 
-/* [repl-analyze SRC]: runs the shell's lexer on SRC (#231, #373), returning
- * [map "open" <bool> "styles" [vec start len fg bg style ...] "warnings" [vec ...]]. */
+/* [repl-analyze SRC]: runs the shell's lexer + macro-free error-recovering analyzer on SRC
+ * (#231, #372, #373), returning
+ * [map "open" <bool> "styles" [vec ...] "warnings" [vec ...] "diag" <str> "diag-spans" [vec ...]]. */
 JaclVal jacl_repl_analyze(JaclVal src) {
   if (jaclrt_is_error(src)) return src;
   if (!jaclrt_is_string(src)) {
     static const char msg[] = "repl-analyze: SRC is not a string";
     return jacl_error_new(jacl_str_new(msg, sizeof msg - 1));
   }
-  JACL_KEEP(keep, 4);
+  JACL_KEEP(keep, 5);
   keep[0] = src;
   uint32_t slen = jacl_str_len(keep[0]);
   int32_t cap = (int32_t)slen + 1;
@@ -203,15 +206,26 @@ JaclVal jacl_repl_analyze(JaclVal src) {
   jacl_str_bytes(keep[0], sbuf, (uint32_t)cap);
 
   static uint32_t spans[256 * 5];
+  static uint32_t dspans[32 * 5];
   static char refs_buf[2048];
+  static char diag_buf[256];
   int is_open = 0;
   uint32_t n = jacl_repl_analyze_raw(sbuf, slen, spans, 256, &is_open);
   uint32_t rlen = jacl_repl_ctx_refs_raw(sbuf, slen, refs_buf, sizeof refs_buf);
+  uint32_t nd = jacl_repl_analyze_diag_raw(sbuf, slen, diag_buf, sizeof diag_buf, dspans, 32);
 
   keep[1] = jacl_vec_empty();
   for (uint32_t i = 0; i < n; i++) {
     for (uint32_t k = 0; k < 5; k++)
       keep[1] = jacl_vec_push(keep[1], jaclrt_i32((int32_t)spans[i * 5 + k]));
+  }
+  keep[4] = jacl_vec_empty();
+  for (uint32_t i = 0; i < nd; i++) {
+    for (uint32_t k = 0; k < 5; k++) {
+      JaclVal v = jaclrt_i32((int32_t)dspans[i * 5 + k]);
+      keep[4] = jacl_vec_push(keep[4], v);
+      if (n + i < 256) keep[1] = jacl_vec_push(keep[1], v);
+    }
   }
   /* Warn on any `$$cap` that is explicitly nil/false in `$ctx`, or absent for non-builtin caps (#373). */
   keep[3] = jacl_vec_empty();
@@ -242,6 +256,11 @@ JaclVal jacl_repl_analyze(JaclVal src) {
         uint32_t copy_n = nl < 64 ? nl : 64;
         memcpy(wbuf + wl, refs_buf + pos, copy_n); wl += copy_n;
         keep[3] = jacl_vec_push(keep[3], jacl_str_new(wbuf, wl));
+        if (diag_buf[0] == '\0') {
+          uint32_t dl = wl < sizeof diag_buf - 1 ? wl : (uint32_t)(sizeof diag_buf - 1);
+          memcpy(diag_buf, wbuf, dl);
+          diag_buf[dl] = '\0';
+        }
       }
     }
     pos = end + 1;
@@ -251,6 +270,9 @@ JaclVal jacl_repl_analyze(JaclVal src) {
   keep[2] = jacl_map_set(keep[2], jacl_str_new("open", 4), jaclrt_bool(is_open != 0));
   keep[2] = jacl_map_set(keep[2], jacl_str_new("styles", 6), keep[1]);
   keep[2] = jacl_map_set(keep[2], jacl_str_new("warnings", 8), keep[3]);
+  keep[2] = jacl_map_set(keep[2], jacl_str_new("diag", 4),
+                         jacl_str_new(diag_buf, (uint32_t)strlen(diag_buf)));
+  keep[2] = jacl_map_set(keep[2], jacl_str_new("diag-spans", 10), keep[4]);
   JACL_KEEP_RETURN(keep, keep[2]);
 }
 

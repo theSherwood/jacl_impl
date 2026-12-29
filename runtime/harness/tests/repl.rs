@@ -1191,6 +1191,51 @@ fn the_shell_exposes_first_class_caps_and_schema_info() {
     assert!(out.contains("int_err=true|mock=ok"), "{out}");
 }
 
+#[test]
+fn the_shell_live_schema_completions_and_diagnostics() {
+    // #372: live Unir shell verifies:
+    //  1) `$$st` -> `$$store` completion,
+    //  2) `[service-call $$store [map "H` -> `"Head"` live schema variant completion,
+    //  3) `[service-send $$pane [map "p` -> `"prompt"` live pane substream completion,
+    //  4) macro-free error-recovering `[repl-analyze]` catches arity/unknown-command/unknown-var
+    //     without running user macros and survives deeply nested partial lines (64 KiB stack safe),
+    //  5) live inline diagnostic overlay renders on `~shell/line` before pressing Enter.
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        // Verify macro-free [repl-analyze] diagnostics and deep-nesting stack safety.
+        // `boom` calls `syntax-error` if expanded; repl-analyze must not run it.
+        (
+            "defmacro boom {} { syntax-error \"macro ran\" }; def a1 [repl-analyze \"[length 1 2]\"]; def a2 [repl-analyze \"[boguscmd 1]\"]; def a3 [repl-analyze \"[boom]\"]; def deep [repl-analyze \"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"]; print [concat \"d1=\" [map-get $a1 \"diag\"]]; print [concat \"d2=\" [map-get $a2 \"diag\"]]; print [concat \"d3=\" [map-get $a3 \"diag\"] \"|open=\" [to-string [map-get $deep \"open\"]]]\r",
+            "$ ",
+            1,
+        ),
+        // Type `$$st` -> ghost text offers `ore`, then Tab accepts `$$store`.
+        ("$$st", "d3=|open=true", 1),
+        ("\t", "\x1b[2more\x1b[0m", 1),
+        // Clear line, type `[service-call $$store [map "H` -> live store schema offers `"Head"`.
+        ("\x03[service-call $$store [map \"H", "$$store", 1),
+        ("\t", "\x1b[2mead\"\x1b[0m", 1),
+        // Clear line, type `[service-send $$pane [map "p` -> live pane schema offers `"prompt"`.
+        ("\x03[service-send $$pane [map \"p", "\"Head\"", 1),
+        ("\t", "\x1b[2mrompt\"\x1b[0m", 1),
+        // Clear line, type an arity error without pressing Enter to observe the inline diagnostic overlay.
+        ("\x03[cap? 1 2]", "\"prompt\"", 1),
+        ("\x03quit\r", "cap?: expected at most 1", 1),
+    ];
+
+    let (client, log2) =
+        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("shell image");
+    let out = shell_session(&client, log2, &[], temen_run::Backend::Jit, SCRIPT);
+    assert!(out.contains("d1=length: expected at most 1"), "{out}");
+    assert!(out.contains("d2=unknown command: boguscmd"), "{out}");
+    assert!(out.contains("d3=|open=true"), "repl-analyze must not execute user macros: {out}");
+    assert!(out.contains("$$store"), "missing $$st -> $$store completion: {out}");
+    assert!(!out.contains("ungranted $$store"), "granted $$store should not show ungranted warning: {out}");
+    assert!(out.contains("\"Head\""), "missing live store schema completion: {out}");
+    assert!(out.contains("\"prompt\""), "missing live pane schema completion: {out}");
+    assert!(out.contains("cap?: expected at most 1"), "missing inline line diagnostic overlay: {out}");
+}
+
+
 
 
 

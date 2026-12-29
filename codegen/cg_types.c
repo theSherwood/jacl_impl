@@ -1358,6 +1358,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_TRANSCRIPT, "jacl_transcript", 3},
       {HEAD_TRANSCRIPT_LINE, "jacl_transcript_line", 2},
       {HEAD_TRANSCRIPT_LINE_FULL, "jacl_transcript_line_full", 5},
+      {HEAD_TRANSCRIPT_LINE_FULL, "jacl_transcript_line_full_overlay", 6},
       {HEAD_TRANSCRIPT_OVERLAY, "jacl_transcript_overlay", 6},
       {HEAD_TRANSCRIPT_JOB_BLOCK, "jacl_transcript_job_block", 1},
       {HEAD_TRANSCRIPT_BLOCK, "jacl_transcript_block", 4},

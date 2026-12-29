@@ -184,116 +184,361 @@ def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "els
 ## Builtin $ctx field names offered for `$$` completion (#369).
 def ctx-fields [vec "out" "in" "store" "mount" "vault" "pane" "env" "pwd" "clock" "entropy" "fs" "exec" "bin" "resolver" "line_fuel" "line_mem"]
 
-## Computes completion candidates for LINE at CURSOR using ENV-ITEMS and BIN-NAMES.
-## Returns nil if no hint applies, else [map "start" tok_start "len" tok_len "cands" [vec ...]].
-proc compute-hint {line, cursor, env-items, bin-names} {
-  def se [seg-end $line $cursor]
-  if [!= $cursor $se] { $nil } else {
-    def ss [seg-start $line $cursor]
-    mut ts $cursor
-    while [&& [> $ts $ss] [word-char? [index $line [- $ts 1]]]] { set ts [- $ts 1] }
-    ## Determine completion mode: `$$ctx`, `$var`, `->field`, `!bin`, or general command/symbol.
-    mut mode "any"
-    mut rep-start $ts
-    if [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "\x24\x24"]] {
-      set mode "ctx"
-      set rep-start [- $ts 2]
-    } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "\x24"]] {
-      set mode "var"
-      set rep-start [- $ts 1]
-    } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "!"]] {
-      set mode "bin"
-      set rep-start [- $ts 1]
-    } elif [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "->"]] {
-      set mode "field"
-      set rep-start $ts
-    }
-    def prefix [slice $line $rep-start $cursor]
-    def wlen [- $cursor $ts]
-    if [&& [== $mode "any"] [== $wlen 0]] { $nil } else {
-      if [&& [!= $mode "field"] [!= $mode "ctx"] [== [length $prefix] 0]] { $nil } else {
-        mut seen [map]
-        mut cands [vec]
-        if [== $mode "ctx"] {
-          for $ctx-fields cf {
-            def cand [concat "\x24\x24" $cf]
-            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-              set seen [map-set $seen $cand 1]
-              set cands [vec-push $cands $cand]
-            }
-          }
-          for $env-items item {
-            if [== [map-get $item "kind"] "ctx"] {
-              def cand [concat "\x24\x24" [map-get $item "name"]]
-              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-                set seen [map-set $seen $cand 1]
-                set cands [vec-push $cands $cand]
+## Extracts completion metadata from a `[schema-info]` map (#372):
+## returns [map "keys" [vec ...] "fields" [map variant -> [vec ...]] "all-fields" [vec ...]].
+proc extract-schema-meta {si} {
+  mut keys [vec]
+  mut seen-k [map]
+  mut fields-by [map]
+  mut all-fields [vec]
+  mut seen-f [map]
+  if [&& [== [typeof $si] "map"] [map-has $si "types"]] {
+    def types [map-get $si "types"]
+    def ntypes [length $types]
+    ## Collect all struct field names across the schema for `$row->...` completion.
+    for $types t {
+      if [&& [== [typeof $t] "map"] [map-has $t "struct"]] {
+        def st [map-get $t "struct"]
+        if [&& [== [typeof $st] "map"] [map-has $st "fields"]] {
+          for [map-get $st "fields"] f {
+            if [&& [== [typeof $f] "map"] [map-has $f "name"]] {
+              def fn [map-get $f "name"]
+              if [not [map-has $seen-f $fn]] {
+                set seen-f [map-set $seen-f $fn 1]
+                set all-fields [vec-push $all-fields $fn]
               }
-            }
-          }
-        } elif [== $mode "var"] {
-          for $env-items item {
-            if [== [map-get $item "kind"] "var"] {
-              def cand [concat "\x24" [map-get $item "name"]]
-              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-                set seen [map-set $seen $cand 1]
-                set cands [vec-push $cands $cand]
-              }
-            }
-          }
-        } elif [== $mode "field"] {
-          for $env-items item {
-            if [== [map-get $item "kind"] "field"] {
-              def cand [map-get $item "name"]
-              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-                set seen [map-set $seen $cand 1]
-                set cands [vec-push $cands $cand]
-              }
-            }
-          }
-        } elif [== $mode "bin"] {
-          for $bin-names bn {
-            def cand [concat "!" $bn]
-            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-              set seen [map-set $seen $cand 1]
-              set cands [vec-push $cands $cand]
-            }
-          }
-        } else {
-          for $env-items item {
-            def k [map-get $item "kind"]
-            if [!= $k "field"] {
-              def cand [map-get $item "name"]
-              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-                set seen [map-set $seen $cand 1]
-                set cands [vec-push $cands $cand]
-              }
-            }
-          }
-          for $core-cmds cand {
-            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
-              set seen [map-set $seen $cand 1]
-              set cands [vec-push $cands $cand]
             }
           }
         }
-        ## Suppress hint when the sole candidate already matches the typed prefix verbatim.
-        if [== [length $cands] 0] {
-          $nil
-        } elif [&& [== [length $cands] 1] [== [index $cands 0] $prefix]] {
-          $nil
-        } else {
-          def capped [if [> [length $cands] 16] { [vec-slice $cands 0 16] } else { $cands }]
-          map "start" $rep-start "len" [- $cursor $rep-start] "cands" $capped
+      }
+    }
+    if [map-has $si "substreams"] {
+      for [map-get $si "substreams"] sub {
+        if [&& [== [typeof $sub] "map"] [map-has $sub "name"]] {
+          def sname [map-get $sub "name"]
+          if [not [map-has $seen-k $sname]] {
+            set seen-k [map-set $seen-k $sname 1]
+            set keys [vec-push $keys $sname]
+          }
+          if [map-has $sub "type"] {
+            def tidx [map-get $sub "type"]
+            if [&& [>= $tidx 0] [< $tidx $ntypes]] {
+              def root-ty [index $types $tidx]
+              if [&& [== [typeof $root-ty] "map"] [map-has $root-ty "sum"]] {
+                def sm [map-get $root-ty "sum"]
+                if [&& [== [typeof $sm] "map"] [map-has $sm "variants"]] {
+                  for [map-get $sm "variants"] v {
+                    if [&& [== [typeof $v] "map"] [map-has $v "name"]] {
+                      def vname [map-get $v "name"]
+                      if [not [map-has $seen-k $vname]] {
+                        set seen-k [map-set $seen-k $vname 1]
+                        set keys [vec-push $keys $vname]
+                      }
+                      if [map-has $v "type"] {
+                        def vt [map-get $v "type"]
+                        if [&& [!= $vt $nil] [>= $vt 0] [< $vt $ntypes]] {
+                          def pty [index $types $vt]
+                          if [&& [== [typeof $pty] "map"] [map-has $pty "struct"]] {
+                            def pst [map-get $pty "struct"]
+                            if [&& [== [typeof $pst] "map"] [map-has $pst "fields"]] {
+                              mut vf [vec]
+                              for [map-get $pst "fields"] pf {
+                                if [&& [== [typeof $pf] "map"] [map-has $pf "name"]] {
+                                  set vf [vec-push $vf [map-get $pf "name"]]
+                                }
+                              }
+                              set fields-by [map-set $fields-by $vname $vf]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } elif [&& [== [typeof $root-ty] "map"] [map-has $root-ty "struct"]] {
+                def sst [map-get $root-ty "struct"]
+                if [&& [== [typeof $sst] "map"] [map-has $sst "fields"]] {
+                  mut sf [vec]
+                  for [map-get $sst "fields"] pf {
+                    if [&& [== [typeof $pf] "map"] [map-has $pf "name"]] {
+                      set sf [vec-push $sf [map-get $pf "name"]]
+                    }
+                  }
+                  set fields-by [map-set $fields-by $sname $sf]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  map "keys" $keys "fields" $fields-by "all-fields" $all-fields
+}
+
+## Builds the cached schema map `[map cap-name -> meta]` and flat schema field list from SV (#372).
+proc build-cap-schemas {sv} {
+  mut schemas [map]
+  mut all-fields [vec]
+  mut seen-f [map]
+  for [map-keys $sv] k {
+    def h [map-get $sv $k]
+    if [cap? $h] {
+      def si [schema-info $h]
+      if [not [error? $si]] {
+        def meta [extract-schema-meta $si]
+        set schemas [map-set $schemas $k $meta]
+        for [map-get $meta "all-fields"] fn {
+          if [not [map-has $seen-f $fn]] {
+            set seen-f [map-set $seen-f $fn 1]
+            set all-fields [vec-push $all-fields $fn]
+          }
+        }
+      }
+    }
+  }
+  map "schemas" $schemas "fields" $all-fields
+}
+
+## Returns the last index of NEEDLE in HAYSTACK[0..LIMIT), or -1.
+proc find-last-substr {haystack, limit, needle} {
+  def nlen [length $needle]
+  if [|| [== $nlen 0] [< $limit $nlen]] { -1 } else {
+    mut i [- $limit $nlen]
+    mut found -1
+    while [&& [>= $i 0] [== $found -1]] {
+      if [== [slice $haystack $i [+ $i $nlen]] $needle] { set found $i }
+      set i [- $i 1]
+    }
+    $found
+  }
+}
+
+## Strips `$$`, `$ctx->`, or `$` prefix from a service capability reference token.
+proc strip-cap-ref {tok} {
+  if [starts-with? $tok "\x24\x24"] {
+    slice $tok 2 [length $tok]
+  } elif [starts-with? $tok "\x24ctx->"] {
+    slice $tok 6 [length $tok]
+  } elif [starts-with? $tok "\x24"] {
+    slice $tok 1 [length $tok]
+  } else {
+    $tok
+  }
+}
+
+## Attempts live schema-aware completion inside `[service-call $$cap [map "...` or
+## `[service-send $$cap [map "...` (and nested variant field maps) (#372).
+## Returns nil if not in a service map key context, else hint map.
+proc compute-schema-hint {line, ss, cursor, cap-schemas} {
+  ## Scan backward from cursor for an opening `"` within the current segment without crossing `]`/`}`.
+  mut q -1
+  mut i [- $cursor 1]
+  mut stop $false
+  while [&& [>= $i $ss] [not $stop]] {
+    def c [index $line $i]
+    if [== $c "\""] {
+      set q $i
+      set stop $true
+    } elif [|| [== $c "]"] [== $c "}"]] {
+      set stop $true
+    }
+    set i [- $i 1]
+  }
+  if [< $q 0] { $nil } else {
+    ## Ensure `q` opens a string (odd number of `"` in [ss, cursor)).
+    mut qcnt 0
+    mut k $ss
+    while [< $k $cursor] {
+      if [== [index $line $k] "\""] { set qcnt [+ $qcnt 1] }
+      set k [+ $k 1]
+    }
+    if [== [% $qcnt 2] 0] { $nil } else {
+      def p-call [find-last-substr $line $q "service-call "]
+      def p-send [find-last-substr $line $q "service-send "]
+      def p-pos [if [> $p-call $p-send] { $p-call } else { $p-send }]
+      if [< $p-pos $ss] { $nil } else {
+        ## Parse service handle token right after `service-call ` / `service-send `.
+        mut j [+ $p-pos 13]
+        while [&& [< $j $q] [== [index $line $j] " "]] { set j [+ $j 1] }
+        def h0 $j
+        while [&& [< $j $q] [!= [index $line $j] " "] [!= [index $line $j] "["]] { set j [+ $j 1] }
+        def cap-name [strip-cap-ref [slice $line $h0 $j]]
+        if [not [map-has $cap-schemas $cap-name]] { $nil } else {
+          def meta [map-get $cap-schemas $cap-name]
+          ## Count `[map` occurrences between handle and quote to tell top-level variant vs nested struct fields.
+          mut map-cnt 0
+          mut first-map -1
+          mut m $j
+          while [<= [+ $m 4] $q] {
+            if [== [slice $line $m [+ $m 4]] "[map"] {
+              if [< $first-map 0] { set first-map $m }
+              set map-cnt [+ $map-cnt 1]
+            }
+            set m [+ $m 1]
+          }
+          if [== $map-cnt 0] { $nil } else {
+            def qpref [slice $line $q $cursor]
+            mut pool [vec]
+            if [== $map-cnt 1] {
+              set pool [map-get $meta "keys"]
+            } else {
+              ## Extract the first quoted variant/substream name after `first-map`.
+              mut vq0 [+ $first-map 4]
+              while [&& [< $vq0 $q] [!= [index $line $vq0] "\""]] { set vq0 [+ $vq0 1] }
+              mut vq1 [+ $vq0 1]
+              while [&& [< $vq1 $q] [!= [index $line $vq1] "\""]] { set vq1 [+ $vq1 1] }
+              if [< $vq1 $q] {
+                def vname [slice $line [+ $vq0 1] $vq1]
+                def fmap [map-get $meta "fields"]
+                if [map-has $fmap $vname] { set pool [map-get $fmap $vname] }
+              }
+            }
+            mut cands [vec]
+            mut seen [map]
+            for $pool nm {
+              def cand [concat "\"" [concat $nm "\""]]
+              if [&& [starts-with? $cand $qpref] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+            if [== [length $cands] 0] {
+              $nil
+            } elif [&& [== [length $cands] 1] [== [index $cands 0] $qpref]] {
+              $nil
+            } else {
+              def capped [if [> [length $cands] 16] { [vec-slice $cands 0 16] } else { $cands }]
+              map "start" $q "len" [- $cursor $q] "cands" $capped
+            }
+          }
         }
       }
     }
   }
 }
 
-## Draws LINE at CURSOR with lexer syntax colour (#231) and completion hints (#232) via
-## `transcript-line-full`. Returns the active hint map (or nil).
-proc draw-line {t, line, cursor, env-items, bin-names} {
+## Computes completion candidates for LINE at CURSOR using ENV-ITEMS, BIN-NAMES, and SCHEMA-CACHE.
+## Returns nil if no hint applies, else [map "start" tok_start "len" tok_len "cands" [vec ...]].
+proc compute-hint {line, cursor, env-items, bin-names, schema-cache} {
+  def se [seg-end $line $cursor]
+  if [!= $cursor $se] { $nil } else {
+    def ss [seg-start $line $cursor]
+    def cap-schemas [map-get $schema-cache "schemas"]
+    def schema-fields [map-get $schema-cache "fields"]
+    def sh [compute-schema-hint $line $ss $cursor $cap-schemas]
+    if [!= $sh $nil] { $sh } else {
+      mut ts $cursor
+      while [&& [> $ts $ss] [word-char? [index $line [- $ts 1]]]] { set ts [- $ts 1] }
+      ## Determine completion mode: `$$ctx`, `$var`, `->field`, `!bin`, or general command/symbol.
+      mut mode "any"
+      mut rep-start $ts
+      if [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "\x24\x24"]] {
+        set mode "ctx"
+        set rep-start [- $ts 2]
+      } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "\x24"]] {
+        set mode "var"
+        set rep-start [- $ts 1]
+      } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "!"]] {
+        set mode "bin"
+        set rep-start [- $ts 1]
+      } elif [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "->"]] {
+        set mode "field"
+        set rep-start $ts
+      }
+      def prefix [slice $line $rep-start $cursor]
+      def wlen [- $cursor $ts]
+      if [&& [== $mode "any"] [== $wlen 0]] { $nil } else {
+        if [&& [!= $mode "field"] [!= $mode "ctx"] [== [length $prefix] 0]] { $nil } else {
+          mut seen [map]
+          mut cands [vec]
+          if [== $mode "ctx"] {
+            for $ctx-fields cf {
+              def cand [concat "\x24\x24" $cf]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+            for $env-items item {
+              if [== [map-get $item "kind"] "ctx"] {
+                def cand [concat "\x24\x24" [map-get $item "name"]]
+                if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                  set seen [map-set $seen $cand 1]
+                  set cands [vec-push $cands $cand]
+                }
+              }
+            }
+          } elif [== $mode "var"] {
+            for $env-items item {
+              if [== [map-get $item "kind"] "var"] {
+                def cand [concat "\x24" [map-get $item "name"]]
+                if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                  set seen [map-set $seen $cand 1]
+                  set cands [vec-push $cands $cand]
+                }
+              }
+            }
+          } elif [== $mode "field"] {
+            for $env-items item {
+              if [== [map-get $item "kind"] "field"] {
+                def cand [map-get $item "name"]
+                if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                  set seen [map-set $seen $cand 1]
+                  set cands [vec-push $cands $cand]
+                }
+              }
+            }
+            for $schema-fields sf {
+              if [&& [starts-with? $sf $prefix] [not [map-has $seen $sf]]] {
+                set seen [map-set $seen $sf 1]
+                set cands [vec-push $cands $sf]
+              }
+            }
+          } elif [== $mode "bin"] {
+            for $bin-names bn {
+              def cand [concat "!" $bn]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          } else {
+            for $env-items item {
+              def k [map-get $item "kind"]
+              if [!= $k "field"] {
+                def cand [map-get $item "name"]
+                if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                  set seen [map-set $seen $cand 1]
+                  set cands [vec-push $cands $cand]
+                }
+              }
+            }
+            for $core-cmds cand {
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          }
+          ## Suppress hint when the sole candidate already matches the typed prefix verbatim.
+          if [== [length $cands] 0] {
+            $nil
+          } elif [&& [== [length $cands] 1] [== [index $cands 0] $prefix]] {
+            $nil
+          } else {
+            def capped [if [> [length $cands] 16] { [vec-slice $cands 0 16] } else { $cands }]
+            map "start" $rep-start "len" [- $cursor $rep-start] "cands" $capped
+          }
+        }
+      }
+    }
+  }
+}
+
+## Draws LINE at CURSOR with lexer syntax colour (#231), live completion hints (#232, #372),
+## and inline diagnostic overlay (#372, unir#798) via `transcript-line-full`. Returns active hint.
+proc draw-line {t, sv, line, cursor, env-items, bin-names, schema-cache} {
   def ss [seg-start $line $cursor]
   def se [seg-end $line $cursor]
   def prompt [if [== $ss 0] { "\x24 " } else { ".. " }]
@@ -302,10 +547,11 @@ proc draw-line {t, line, cursor, env-items, bin-names} {
   def disp [concat $prompt $seg]
   def disp-cur [+ $plen [- $cursor $ss]]
 
-  ## Lex full buffer so multi-line strings/brackets highlight accurately, then slice to [ss, se).
+  ## Lex + lightweight macro-free analysis over full buffer, then slice spans to [ss, se).
   mut disp-styles [vec]
+  mut diag-ov $nil
   if [> [length $line] 0] {
-    def ana [repl-analyze $line]
+    def ana [with-ctx {store [map-get $sv "store"]; mount [map-get $sv "mount"]; vault [map-get $sv "vault"]; pane [map-get $sv "pane"]} { repl-analyze $line }]
     if [not [error? $ana]] {
       def raw [map-get $ana "styles"]
       def rlen [length $raw]
@@ -325,14 +571,21 @@ proc draw-line {t, line, cursor, env-items, bin-names} {
         }
         set i [+ $i 5]
       }
+      if [map-has $ana "diag"] {
+        def dm [map-get $ana "diag"]
+        if [&& [== [typeof $dm] "string"] [> [length $dm] 0]] {
+          def ov-col [if [starts-with? $dm "ungranted "] { $COL-CAN } else { $COL-ERR }]
+          set diag-ov [map "text" $dm "fg" $ov-col "bg" 0 "style" $STY-DIM]
+        }
+      }
     }
   }
 
-  def h [compute-hint $line $cursor $env-items $bin-names]
+  def h [compute-hint $line $cursor $env-items $bin-names $schema-cache]
   def wire-hint [if [== $h $nil] { $nil } else {
     [map "start" [+ $plen [- [map-get $h "start"] $ss]] "len" [map-get $h "len"] "selected" 0 "candidates" [map-get $h "cands"]]
   }]
-  ok [transcript-line-full $t $disp $disp-cur $disp-styles $wire-hint]
+  ok [transcript-line-full $t $disp $disp-cur $disp-styles $wire-hint $diag-ov]
   $h
 }
 
@@ -563,6 +816,7 @@ proc main {} {
   def line-mem [atom -1]
   def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p "line-fuel" $line-fuel "line-mem" $line-mem]
   def bin-names [list-bins]
+  def schema-cache [build-cap-schemas $sv]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
   assert [not [error? [repl-eval "ctx dyn store \$nil; ctx dyn mount \$nil; ctx dyn vault \$nil; ctx dyn pane \$nil"]]]
   ## Ergonomic volatile secret prompt, vault, and per-line budget helpers (#325, #216, #217).
@@ -688,7 +942,7 @@ proc set-line-mem {n} {
   ## The named keys come as their names; the rest as maps (`Char`, `Ctrl`, `Alt`).
   def named [map "Enter" 1 "Tab" 1 "Backspace" 1 "Delete" 1 "Escape" 1 "Up" 1 "Down" 1 "Right" 1 "Left" 1 "Home" 1 "End" 1 "PageUp" 1 "PageDown" 1 "Insert" 1 "F1" 1 "F2" 1 "F3" 1 "F4" 1 "F5" 1 "F6" 1 "F7" 1 "F8" 1 "F9" 1 "F10" 1 "F11" 1 "F12" 1]
   def shell-commands [map "jobs" 1 "fg" 1 "bg" 1 "kill" 1]
-  set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
+  set cur-hint [draw-line $t $sv $line $cursor $env-items $bin-names $schema-cache]
   if [!= $events $nil] { spawn { hear $t $events $synced } }
   while $go {
     ## What an ended job left was typed after what waits already.
@@ -700,7 +954,7 @@ proc set-line-mem {n} {
     }
     if [&& [!= $fg $nil] [not [map-has [deref $jobs] $fg]]] {
       set fg $nil
-      set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
+      set cur-hint [draw-line $t $sv $line $cursor $env-items $bin-names $schema-cache]
     }
     ok [transcript-flush $t]
     ## Every event waiting, then the line drawn once: a burst of keys, or a paste, is one commit.
@@ -759,15 +1013,18 @@ proc set-line-mem {n} {
               if [&& [== $k "Delete"] [< $cursor [length $line]]] {
                 set line [concat [slice $line 0 $cursor] [slice $line [+ $cursor 1] [length $line]]]
               }
-              if [&& [== $k "Tab"] [!= $cur-hint $nil]] {
-                def cands [map-get $cur-hint "cands"]
-                if [> [length $cands] 0] {
-                  def chosen [index $cands 0]
-                  def hs [map-get $cur-hint "start"]
-                  def he [+ $hs [map-get $cur-hint "len"]]
-                  set line [concat [slice $line 0 $hs] [concat $chosen [slice $line $he [length $line]]]]
-                  set cursor [+ $hs [length $chosen]]
-                  set cur-hint $nil
+              if [== $k "Tab"] {
+                def th [compute-hint $line $cursor $env-items $bin-names $schema-cache]
+                if [!= $th $nil] {
+                  def cands [map-get $th "cands"]
+                  if [> [length $cands] 0] {
+                    def chosen [index $cands 0]
+                    def hs [map-get $th "start"]
+                    def he [+ $hs [map-get $th "len"]]
+                    set line [concat [slice $line 0 $hs] [concat $chosen [slice $line $he [length $line]]]]
+                    set cursor [+ $hs [length $chosen]]
+                    set cur-hint $nil
+                  }
                 }
               }
               if [&& [== $k "Up"] [< $back [length $history]]] {
@@ -846,6 +1103,32 @@ proc set-line-mem {n} {
               def ac [map-get $k "Alt"]
               if [|| [== $ac 98] [== $ac 66]] { set cursor [word-left $line $cursor] }
               if [|| [== $ac 102] [== $ac 70]] { set cursor [word-right $line $cursor] }
+              ## Optional additive structural motions (#372): Alt-[ / Alt-{ wrap token; Alt-n jumps to next `?`.
+              if [|| [== $ac 91] [== $ac 123]] {
+                def open-ch [if [== $ac 91] { "[" } else { "{" }]
+                def close-ch [if [== $ac 91] { "]" } else { "}" }]
+                def wl [word-left $line $cursor]
+                def tok [slice $line $wl $cursor]
+                set line [concat [slice $line 0 $wl] [concat $open-ch [concat $tok [concat $close-ch [slice $line $cursor [length $line]]]]]]
+                set cursor [+ $cursor 1]
+              }
+              if [|| [== $ac 110] [== $ac 78]] {
+                def llen [length $line]
+                mut qi [+ $cursor 1]
+                mut found -1
+                while [&& [< $qi $llen] [== $found -1]] {
+                  if [== [index $line $qi] "?"] { set found $qi }
+                  set qi [+ $qi 1]
+                }
+                if [== $found -1] {
+                  set qi 0
+                  while [&& [< $qi $cursor] [== $found -1]] {
+                    if [== [index $line $qi] "?"] { set found $qi }
+                    set qi [+ $qi 1]
+                  }
+                }
+                if [>= $found 0] { set cursor $found }
+              }
             } else {
               if [map-has $k "Char"] {
                 def ch [char-of [map-get $k "Char"]]
@@ -865,7 +1148,7 @@ proc set-line-mem {n} {
           ## Completion accepted by the viewer (`Act::Accept`, #232).
           if [&& [map-has $e "acts"] [map-has [map-get $e "acts"] "Accept"] [== $fg $nil]] {
             def chosen [map-get [map-get $e "acts"] "Accept"]
-            def h [if [!= $cur-hint $nil] { $cur-hint } else { [compute-hint $line $cursor $env-items $bin-names] }]
+            def h [if [!= $cur-hint $nil] { $cur-hint } else { [compute-hint $line $cursor $env-items $bin-names $schema-cache] }]
             if [!= $h $nil] {
               def hs [map-get $h "start"]
               def he [+ $hs [map-get $h "len"]]
@@ -895,7 +1178,7 @@ proc set-line-mem {n} {
     ## the first thing a person sees after Enter, and what they type once they see it is the
     ## job's (unir decision #236.10).
     if [&& $any [== $fg $nil]] {
-      set cur-hint [draw-line $t $line $cursor $env-items $bin-names]
+      set cur-hint [draw-line $t $sv $line $cursor $env-items $bin-names $schema-cache]
     }
     set idle [not $any]
   }
