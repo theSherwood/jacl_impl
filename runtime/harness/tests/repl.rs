@@ -1153,6 +1153,45 @@ main
     }
 }
 
+#[test]
+fn the_shell_exposes_first_class_caps_and_schema_info() {
+    // #370: live Unir session verifies JACL_TAG_CAP handles for $$store / [schema "link"],
+    // fail-closed rejection of raw integer handles, [schema-info] reflection via unir#798,
+    // and mock closure dispatch through with-ctx + $$store.
+    const CAP_SCRIPT: &[(&str, &str, usize)] = &[
+        (
+            "concat [to-string [cap? $$store]] \"|\" [typeof $$store] \"|\" [to-string $$store] \"|\" [cap-label $$store]\r",
+            "$ ",
+            1,
+        ),
+        (
+            "def si [schema-info $$store]; concat \"subs=\" [to-string [length [map-get $si \"substreams\"]]] \"|types=\" [to-string [> [length [map-get $si \"types\"]] 0]]\r",
+            "true|cap|#<service store>|store",
+            1,
+        ),
+        (
+            "def lk [schema \"link\"]; def li [schema-info $lk]; concat [to-string $lk] \"|\" [to-string [> [length [map-get $li \"types\"]] 0]]\r",
+            "types=true",
+            1,
+        ),
+        (
+            "concat \"int_err=\" [to-string [error? [service-call 0 [map \"Head\" \"x\"]]]] \"|mock=\" [map-get [with-ctx {store [\\ map \"M\" $it]} { service-call $$store \"ok\" }] \"M\"]\r",
+            "#<schema link>|true",
+            1,
+        ),
+        ("quit\r", "int_err=true|mock=ok", 1),
+    ];
+
+    let (client, log2) =
+        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("shell image");
+    let out = shell_session(&client, log2, &[], temen_run::Backend::Jit, CAP_SCRIPT);
+    assert!(out.contains("true|cap|#<service store>|store"), "{out}");
+    assert!(out.contains("types=true"), "{out}");
+    assert!(out.contains("#<schema link>|true"), "{out}");
+    assert!(out.contains("int_err=true|mock=ok"), "{out}");
+}
+
+
 
 
 

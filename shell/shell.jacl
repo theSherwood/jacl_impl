@@ -41,10 +41,10 @@
 ## Overlay colour & style constants matching unir.h's UNIR_COLOR_SLOT(n) / UNIR_STYLE_*.
 ctx dyn out 0
 ctx dyn in 0
-ctx dyn store -1
-ctx dyn mount -1
-ctx dyn vault -1
-ctx dyn pane -1
+ctx dyn store $nil
+ctx dyn mount $nil
+ctx dyn vault $nil
+ctx dyn pane $nil
 ctx dyn line_fuel 0
 ctx dyn line_mem 0
 def COL-ERR 16777217
@@ -552,23 +552,23 @@ proc main {} {
   assert [== [service-send $p [map "show" [map "transcript" "~shell/transcript" "line" "~shell/line"]]] $nil]
   ## The mount's control and its syncs, when the session mounts a directory: the control first.
   def m [service "mount"]
-  def mount [if [error? $m] { -1 } else { $m }]
+  def mount [if [error? $m] { $nil } else { $m }]
   def heard [service "events" "n"]
   def synced [if [error? $heard] { $heard } else { [service-schema $heard "events"] }]
   def events [if [error? $synced] { $nil } else { $heard }]
-  ## Optional encrypted secret vault (`sec/vault`, unir#683): -1 when not granted.
+  ## Optional encrypted secret vault (`sec/vault`, unir#683): $nil when not granted.
   def vsvc [service "sec/vault"]
-  def vault [if [error? $vsvc] { -1 } else { $vsvc }]
+  def vault [if [error? $vsvc] { $nil } else { $vsvc }]
   def line-fuel [atom -1]
   def line-mem [atom -1]
   def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p "line-fuel" $line-fuel "line-mem" $line-mem]
   def bin-names [list-bins]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
-  assert [not [error? [repl-eval "ctx i32 store -1; ctx i32 mount -1; ctx i32 vault -1; ctx i32 pane -1"]]]
+  assert [not [error? [repl-eval "ctx dyn store \$nil; ctx dyn mount \$nil; ctx dyn vault \$nil; ctx dyn pane \$nil"]]]
   ## Ergonomic volatile secret prompt, vault, and per-line budget helpers (#325, #216, #217).
   def secret-helpers "
 proc read-secret {label} {
-  if [< \$ctx->pane 0] { error \"read-secret: no pane\" } else {
+  if [== \$ctx->pane \$nil] { error \"read-secret: no pane\" } else {
     def printable \" !\\\"#\\x24%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\"
     def s0 [service-send \$ctx->pane [map \"prompt\" [map \"active\" \$true \"label\" \$label \"count\" 0]]]
     if [error? \$s0] { \$s0 } else {
@@ -612,7 +612,7 @@ proc read-secret {label} {
   }
 }
 proc vault-put {name, val} {
-  if [< \$ctx->vault 0] { error \"vault: not granted\" } else {
+  if [== \$ctx->vault \$nil] { error \"vault: not granted\" } else {
     def sec [if [secret? \$val] { \$val } else { set-secret \$val \"vault\" }]
     def rep [service-call \$ctx->vault [map \"Put\" [map \"name\" \$name \"kind\" \"OpaqueSecret\" \"item_use\" \"ReadWrite\" \"plaintext\" \$sec]]]
     if [error? \$rep] { \$rep } else {
@@ -621,7 +621,7 @@ proc vault-put {name, val} {
   }
 }
 proc vault-get {name} {
-  if [< \$ctx->vault 0] { error \"vault: not granted\" } else {
+  if [== \$ctx->vault \$nil] { error \"vault: not granted\" } else {
     def rep [service-call \$ctx->vault [map \"Get\" [map \"name\" \$name]]]
     if [error? \$rep] { \$rep } else {
       def item [map-get \$rep \"Item\"]
@@ -632,7 +632,7 @@ proc vault-get {name} {
   }
 }
 proc vault-list {prefix} {
-  if [< \$ctx->vault 0] { error \"vault: not granted\" } else {
+  if [== \$ctx->vault \$nil] { error \"vault: not granted\" } else {
     def rep [service-call \$ctx->vault [map \"List\" [map \"prefix\" \$prefix]]]
     if [error? \$rep] { \$rep } else {
       def ns [map-get \$rep \"Names\"]
@@ -643,7 +643,7 @@ proc vault-list {prefix} {
   }
 }
 proc vault-delete {name} {
-  if [< \$ctx->vault 0] { error \"vault: not granted\" } else {
+  if [== \$ctx->vault \$nil] { error \"vault: not granted\" } else {
     def rep [service-call \$ctx->vault [map \"Delete\" [map \"name\" \$name]]]
     if [error? \$rep] { \$rep } else {
       if [== \$rep \"Ok\"] { \"ok\" } else { error \$rep }

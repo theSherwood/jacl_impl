@@ -43,6 +43,7 @@ typedef uint64_t JaclVal;
 #define JACL_TAG_I64           ((uint64_t)0x0E << JACL_TAG_SHIFT)
 #define JACL_TAG_U64           ((uint64_t)0x0F << JACL_TAG_SHIFT)
 #define JACL_TAG_F64           ((uint64_t)0x10 << JACL_TAG_SHIFT)
+#define JACL_TAG_CAP           ((uint64_t)0x11 << JACL_TAG_SHIFT)   /* first-class Unir capability handle (#370) */
 #define JACL_TAG_STRUCT        ((uint64_t)0x12 << JACL_TAG_SHIFT)
 #define JACL_TAG_FSTRUCT       ((uint64_t)0x13 << JACL_TAG_SHIFT)   /* flat LP64 LE C-ABI struct (#340) */
 #define JACL_TAG_ROPE_STRING   ((uint64_t)0x14 << JACL_TAG_SHIFT)
@@ -73,10 +74,19 @@ typedef uint64_t JaclVal;
  * ptr-deref/ptr-offset read/stride raw memory at the address. */
 #define JACL_TAG_FPTR          ((uint64_t)0x1F << JACL_TAG_SHIFT)
 
+/* Sub-kinds carried in slot 0 of a JACL_TAG_CAP (3-slot vector {kind, slot, label}). */
+enum {
+  JACL_CAP_SERVICE    = 1,
+  JACL_CAP_SCHEMA     = 2,
+  JACL_CAP_TRANSCRIPT = 3,
+  JACL_CAP_MUX        = 4,
+  JACL_CAP_STREAM_FS  = 5,
+};
+
 /* Bitmask of heap-managed type indices (after >> shift) — O(1) is-heap test.
- * Mirrors src/jacl.h's JACL_HEAP_TAG_MASK, with FSTRUCT (0x13), STREAM (0x15), SLICE (0x16),
- * ARR (0x1A), TVEC (0x1B), PTR (0x1C), FATPTR (0x1D), FBUF (0x1E), FPTR (0x1F). */
-#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x13) | (1u << 0x15) | (1u << 0x16) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
+ * Mirrors src/jacl.h's JACL_HEAP_TAG_MASK, with CAP (0x11), FSTRUCT (0x13), STREAM (0x15),
+ * SLICE (0x16), ARR (0x1A), TVEC (0x1B), PTR (0x1C), FATPTR (0x1D), FBUF (0x1E), FPTR (0x1F). */
+#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x11) | (1u << 0x13) | (1u << 0x15) | (1u << 0x16) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
 
 /* Flag bits (61..63), above the 5-bit type (mirrors src/value.c). */
 #define JACL_FLAG_TAINTED      ((uint64_t)1 << 63)
@@ -95,6 +105,7 @@ static inline bool jaclrt_is_nil(JaclVal v)  { return jaclrt_type_index(v) == 0x
 static inline bool jaclrt_is_bool(JaclVal v) { return jaclrt_type_index(v) == 0x01; }
 static inline bool jaclrt_is_i32(JaclVal v)  { return jaclrt_type_index(v) == 0x02; }
 static inline bool jaclrt_is_f32(JaclVal v)  { return jaclrt_type_index(v) == 0x03; }
+static inline bool jaclrt_is_cap(JaclVal v)  { return jaclrt_type_index(v) == 0x11; }
 /* Is this value a heap-managed pointer (the GC must trace/scan its payload)? */
 static inline bool jaclrt_is_heap(JaclVal v) {
   return (JACL_HEAP_TAG_MASK >> jaclrt_type_index(v)) & 1u;
@@ -493,6 +504,12 @@ JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg); /* [stream-
 JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
 JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */
 JaclVal jacl_cap_label(JaclVal cap);                  /* [cap-label C]: registered label of capability C, or nil */
+/* First-class capability handle values (JACL_TAG_CAP, #370). */
+JaclVal jacl_cap_new(int32_t kind, int32_t slot, const char *label, uint32_t len);
+int32_t jacl_cap_kind(JaclVal v);
+int32_t jacl_cap_slot(JaclVal v, int32_t expected_kind);
+JaclVal jacl_cap_p(JaclVal v);                        /* [cap? X]: bool */
+JaclVal jacl_schema_info(JaclVal handle);             /* [schema-info S]: reflected ConnectionSchema map */
 JaclVal jacl_home(JaclVal name, JaclVal n);       /* [home NAME N]: a replica's home, the session granted as NAME */
 JaclVal jacl_home_limits(JaclVal h);              /* [home-limits H]: [vec REQUESTS WINDOW REPLIES] */
 JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF LEN]: a held sync's frame sent */

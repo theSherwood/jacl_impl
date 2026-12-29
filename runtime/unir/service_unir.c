@@ -33,12 +33,11 @@ static uint8_t jacl_service_woken[JACL_SERVICES];
 static int32_t jacl_service_stirs[JACL_SERVICES];
 
 static unir_service *service_of(JaclVal s) {
-  if (!jaclrt_is_i32(s)) return 0;
-  int32_t i = jaclrt_as_i32(s);
+  int32_t i = jacl_cap_slot(s, JACL_CAP_SERVICE);
   return i >= 0 && (uint32_t)i < JACL_SERVICES ? jacl_services[i] : 0;
 }
 
-/* A session with the service granted as NAME, an integer handle; or an error. With `note` a
+/* A session with the service granted as NAME, a first-class cap handle; or an error. With `note` a
  * string, the service's events signal the vat's notification granted as `note`, which is opened
  * with it. */
 static JaclVal service_open(JaclVal name, JaclVal note) {
@@ -71,7 +70,7 @@ static JaclVal service_open(JaclVal name, JaclVal note) {
     jacl_service_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
   }
   vat_give();
-  if (s) return jaclrt_i32(slot);
+  if (s) return jacl_cap_new(JACL_CAP_SERVICE, slot, nb, len);
   if (why) {
     static char msg[64];
     uint32_t n = 0;
@@ -85,7 +84,7 @@ static JaclVal service_open(JaclVal name, JaclVal note) {
                                     : "service: the service did not connect");
 }
 
-/* [service NAME]: a session with the service granted as NAME, an integer handle; or an error. */
+/* [service NAME]: a session with the service granted as NAME, a cap handle; or an error. */
 JaclVal jacl_service(JaclVal name) { return service_open(name, JACL_NIL); }
 
 /* [service NAME N]: as [service NAME], for a service whose events signal the notification the vat
@@ -119,8 +118,10 @@ static JaclVal service_result(unir_service *s, int64_t r, const char *what) {
   JACL_KEEP_RETURN(keep, jv_decode(b, (uint64_t)r));
 }
 
-/* [service-call S REQ]: REQ as the service's request; its reply. */
+/* [service-call S REQ]: REQ as the service's request; its reply. Also dispatches JACL mock
+ * closures directly (`with-ctx {store [\ req -> ...]} { service-call $$store ... }`, #370). */
 JaclVal jacl_service_call(JaclVal svc, JaclVal req) {
+  if (jaclrt_type_index(svc) == 0x08) return jacl_closure_invoke(svc, 1, &req);
   unir_service *s = service_of(svc);
   if (!s) return chan_err("service-call: not an open service");
   uint8_t buf[JACL_SERVICE_SLOT];
@@ -190,15 +191,17 @@ JaclVal jacl_service_event(JaclVal svc, JaclVal wait) {
     left = secs < 0 ? -1 : secs < 1e9 ? (long)(secs * 1e9) : (long)1e18;
     stirred = 1;
   }
-  int32_t i = jaclrt_as_i32(svc);
+  int32_t i = jacl_cap_slot(svc, JACL_CAP_SERVICE);
   JaclVal v = service_event_wait(s, jacl_service_woken[i], left, stirred, jacl_service_stirs[i]);
   /* What the program sees next starts here: it looks at its tasks after this returns. */
   jacl_service_stirs[i] = __vm_atomic_load32(&jacl_unir_stirs);
   return v;
 }
 
-/* [service-send S [map NAME V]]: V as a message of the entry named NAME; nil, or an error. */
+/* [service-send S [map NAME V]]: V as a message of the entry named NAME; nil, or an error.
+ * Also dispatches JACL mock closures directly (#370). */
 JaclVal jacl_service_send(JaclVal svc, JaclVal msg) {
+  if (jaclrt_type_index(svc) == 0x08) return jacl_closure_invoke(svc, 1, &msg);
   unir_service *s = service_of(svc);
   if (!s) return chan_err("service-send: not an open service");
   uint8_t buf[JACL_SERVICE_SLOT];
@@ -243,8 +246,7 @@ static uint8_t jacl_mux_raw[JACL_MUXES];
 static int32_t jacl_mux_stirs[JACL_MUXES];
 
 static int32_t mux_slot_of(JaclVal mv) {
-  if (!jaclrt_is_i32(mv)) return -1;
-  int32_t i = jaclrt_as_i32(mv);
+  int32_t i = jacl_cap_slot(mv, JACL_CAP_MUX);
   return i >= 0 && (uint32_t)i < JACL_MUXES && jacl_muxes[i] ? i : -1;
 }
 
@@ -442,7 +444,7 @@ static JaclVal mux_open_impl(JaclVal name, JaclVal note, JaclVal opts) {
     jacl_mux_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
   }
   vat_give();
-  if (m) return jaclrt_i32(slot);
+  if (m) return jacl_cap_new(JACL_CAP_MUX, slot, nb, len);
   if (why) return mux_err("mux", why);
   if (slot < 0) return mux_err("mux", "too many open");
   return mux_code_err("mux", st);
@@ -811,8 +813,7 @@ static uint32_t jacl_stream_fs_read_sid[JACL_STREAM_FS_MAX];
 static uint64_t jacl_stream_fs_next_id[JACL_STREAM_FS_MAX];
 
 static int32_t sfs_slot_of(JaclVal sv) {
-  if (!jaclrt_is_i32(sv)) return -1;
-  int32_t i = jaclrt_as_i32(sv);
+  int32_t i = jacl_cap_slot(sv, JACL_CAP_STREAM_FS);
   return i >= 0 && (uint32_t)i < JACL_STREAM_FS_MAX && jacl_stream_fss[i] ? i : -1;
 }
 
@@ -1036,7 +1037,7 @@ static JaclVal sfs_open_impl(JaclVal name, JaclVal note, JaclVal opts) {
     jacl_stream_fs_next_id[slot] = 1;
   }
   vat_give();
-  if (f) return jaclrt_i32(slot);
+  if (f) return jacl_cap_new(JACL_CAP_STREAM_FS, slot, nb, len);
   if (why) return mux_err("stream-fs", why);
   if (slot < 0) return mux_err("stream-fs", "too many open");
   return mux_code_err("stream-fs", st);

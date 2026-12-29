@@ -210,6 +210,7 @@ static bool caps__is_known_pure_head(uint8_t hid) {
     case HEAD_AS_SLICE: case HEAD_SLICE_LEN: case HEAD_SLICE_GET: case HEAD_SLICE_SET:
     case HEAD_OUTPUT: case HEAD_FRAME_VIEW:
     case HEAD_SCHEMA_OF: case HEAD_SCHEMA_DESC:
+    case HEAD_SCHEMA_INFO: case HEAD_CAP_P:
       return true;
     default:
       return false;

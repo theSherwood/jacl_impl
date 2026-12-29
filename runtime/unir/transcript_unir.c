@@ -76,8 +76,7 @@ static unir_schema *jacl_schemas[JACL_SCHEMAS];
 static int32_t jacl_link_slot = -1;
 
 static JaclTranscript *transcript_of(JaclVal t) {
-  if (!jaclrt_is_i32(t)) return 0;
-  int32_t i = jaclrt_as_i32(t);
+  int32_t i = jacl_cap_slot(t, JACL_CAP_TRANSCRIPT);
   return i >= 0 && (uint32_t)i < JACL_TRANSCRIPTS && jacl_transcripts[i].t ? &jacl_transcripts[i] : 0;
 }
 
@@ -156,13 +155,13 @@ JaclVal jacl_schema(JaclVal desc) {
     if (transcript_str(desc, nb, sizeof nb) != 4 || nb[0] != 'l' || nb[1] != 'i' || nb[2] != 'n' ||
         nb[3] != 'k')
       return chan_err("schema: no schema by that name");
-    if (jacl_link_slot >= 0) return jaclrt_i32(jacl_link_slot);
+    if (jacl_link_slot >= 0) return jacl_cap_new(JACL_CAP_SCHEMA, jacl_link_slot, "link", 4);
     if (slot < 0) return chan_err("schema: too many");
     unir_schema *s = unir_schema_link();
     if (!s) return chan_err("schema: unavailable");
     jacl_schemas[slot] = s;
     jacl_link_slot = slot;
-    return jaclrt_i32(slot);
+    return jacl_cap_new(JACL_CAP_SCHEMA, slot, "link", 4);
   }
   static uint8_t buf[JACL_TRANSCRIPT_VALUE];
   JaclVal err = JACL_NIL;
@@ -172,7 +171,31 @@ JaclVal jacl_schema(JaclVal desc) {
   unir_schema *s = unir_schema_from_value(jv_schema(), buf, n);
   if (!s) return chan_err("schema: not a valid connection schema");
   jacl_schemas[slot] = s;
-  return jaclrt_i32(slot);
+  /* Extract root struct/sum name for a friendly label (#<schema Foo>), falling back to "". */
+  char lbl[64];
+  uint32_t llen = 0;
+  if (jaclrt_type_index(desc) == 0x07) {
+    JaclVal types = jacl_map_get(desc, jacl_str_new("types", 5));
+    if (jaclrt_type_index(types) == 0x06 && jacl_vec_count(types) > 0) {
+      JaclVal t0 = jacl_vec_get(types, 0);
+      if (jaclrt_type_index(t0) == 0x07) {
+        JaclVal def = jacl_map_get(t0, jacl_str_new("Struct", 6));
+        if (jaclrt_is_error(def) || jaclrt_is_nil(def))
+          def = jacl_map_get(t0, jacl_str_new("Sum", 3));
+        if (jaclrt_type_index(def) == 0x07) {
+          JaclVal nm = jacl_map_get(def, jacl_str_new("name", 4));
+          if (jaclrt_is_string(nm)) {
+            uint32_t nl = jacl_str_len(nm);
+            if (nl < sizeof lbl) {
+              jacl_str_bytes(nm, lbl, sizeof lbl);
+              llen = nl;
+            }
+          }
+        }
+      }
+    }
+  }
+  return jacl_cap_new(JACL_CAP_SCHEMA, slot, lbl, llen);
 }
 
 /* [service-schema S NAME]: the schema of open service S's catalog entry NAME alone, the service's
@@ -193,7 +216,39 @@ JaclVal jacl_service_schema(JaclVal svc, JaclVal name) {
   vat_give();
   if (!sch) return chan_err("service-schema: the service has no entry by that name");
   jacl_schemas[slot] = sch;
-  return jaclrt_i32(slot);
+  return jacl_cap_new(JACL_CAP_SCHEMA, slot, nb, (uint32_t)nl);
+}
+
+/* [schema-info H]: reflects the ConnectionSchema of an open service or schema capability
+ * as a plain JACL map (`[map "types" ... "substreams" ...]`) using unir_service_describe /
+ * unir_schema_describe (unir#798, jacl_impl#370). */
+JaclVal jacl_schema_info(JaclVal handle) {
+  int32_t kind = jacl_cap_kind(handle);
+  int64_t r = UNIR_EINVALID;
+  unir_service *svc = 0;
+  const unir_schema *sch = 0;
+  if (kind == JACL_CAP_SERVICE) {
+    svc = service_of(handle);
+    if (!svc) return chan_err("schema-info: not an open service");
+    r = unir_service_describe(svc, 0, 0);
+  } else if (kind == JACL_CAP_SCHEMA) {
+    int32_t k = jacl_cap_slot(handle, JACL_CAP_SCHEMA);
+    if (k < 0 || (uint32_t)k >= JACL_SCHEMAS || !jacl_schemas[k])
+      return chan_err("schema-info: not an open schema");
+    sch = jacl_schemas[k];
+    r = unir_schema_describe(jv_schema(), sch, 0, 0);
+  } else {
+    return chan_err("schema-info: expected an open service or schema capability");
+  }
+  if (r <= 0) return chan_err("schema-info: failed to describe schema");
+  int32_t cap = (int32_t)r;
+  JACL_KEEP(keep, 1);
+  keep[0] = fb_alloc_nd(1, 1, &cap);
+  uint8_t *b = (uint8_t *)fb_data(keep[0]);
+  int64_t r2 = svc ? unir_service_describe(svc, b, (uint64_t)r)
+                   : unir_schema_describe(jv_schema(), sch, b, (uint64_t)r);
+  if (r2 != r) JACL_KEEP_RETURN(keep, chan_err("schema-info: describe size mismatch"));
+  JACL_KEEP_RETURN(keep, jv_decode(b, (uint64_t)r));
 }
 
 /* [transcript NAME T L] */
@@ -216,7 +271,7 @@ JaclVal jacl_transcript(JaclVal name, JaclVal transcript, JaclVal line) {
       : 0;
   if (t) jacl_transcripts[slot] = (JaclTranscript){.t = t};
   vat_give();
-  if (t) return jaclrt_i32(slot);
+  if (t) return jacl_cap_new(JACL_CAP_TRANSCRIPT, slot, nb, (uint32_t)nl);
   if (slot < 0) return chan_err("transcript: too many open");
   return chan_err(st == UNIR_ENOCAP ? "transcript: no store granted by that name"
                                     : "transcript: the store did not connect");
@@ -418,7 +473,7 @@ JaclVal jacl_transcript_block(JaclVal t, JaclVal command, JaclVal job, JaclVal s
   int8_t k = -1;
   const unir_schema *s = jv_schema();
   if (!jaclrt_is_nil(schema)) {
-    int32_t i = jaclrt_is_i32(schema) ? jaclrt_as_i32(schema) : -1;
+    int32_t i = jacl_cap_slot(schema, JACL_CAP_SCHEMA);
     if (i < 0 || (uint32_t)i >= JACL_SCHEMAS || !jacl_schemas[i])
       return chan_err("transcript-block: not a schema");
     k = (int8_t)i;
@@ -692,7 +747,7 @@ static JaclVal job_emit(JaclVal s, JaclVal v, int32_t k) {
 
 /* [emit V S]: in a job, V as a value of schema S (see job_emit); elsewhere, an error. */
 JaclVal jacl_emit_as(JaclVal v, JaclVal schema) {
-  int32_t k = jaclrt_is_i32(schema) ? jaclrt_as_i32(schema) : -1;
+  int32_t k = jacl_cap_slot(schema, JACL_CAP_SCHEMA);
   if (k < 0 || (uint32_t)k >= JACL_SCHEMAS || !jacl_schemas[k]) return chan_err("emit: not a schema");
   JaclVal job;
   if (!job_named(&job)) return chan_err("emit: a value of a schema goes only to a job's output");

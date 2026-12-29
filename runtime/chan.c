@@ -319,9 +319,15 @@ JaclVal jacl_emit_as(JaclVal v, JaclVal s) { (void)v; (void)s; return chan_err("
 #ifndef JACL_STAGING_GUEST
 JaclVal jacl_service(JaclVal name) { (void)name; return chan_err("service: unavailable without vats"); }
 JaclVal jacl_service_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("service: unavailable without vats"); }
-JaclVal jacl_service_call(JaclVal s, JaclVal r) { (void)s; (void)r; return chan_err("service-call: unavailable without vats"); }
+JaclVal jacl_service_call(JaclVal s, JaclVal r) {
+  if (jaclrt_type_index(s) == 0x08) return jacl_closure_invoke(s, 1, &r);
+  return chan_err("service-call: unavailable without vats");
+}
 JaclVal jacl_service_event(JaclVal s, JaclVal w) { (void)s; (void)w; return chan_err("service-event: unavailable without vats"); }
-JaclVal jacl_service_send(JaclVal s, JaclVal m) { (void)s; (void)m; return chan_err("service-send: unavailable without vats"); }
+JaclVal jacl_service_send(JaclVal s, JaclVal m) {
+  if (jaclrt_type_index(s) == 0x08) return jacl_closure_invoke(s, 1, &m);
+  return chan_err("service-send: unavailable without vats");
+}
 JaclVal jacl_mux(JaclVal name) { (void)name; return chan_err("mux: unavailable without vats"); }
 JaclVal jacl_mux_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("mux: unavailable without vats"); }
 JaclVal jacl_mux_opts(JaclVal name, JaclVal n, JaclVal o) { (void)name; (void)n; (void)o; return chan_err("mux: unavailable without vats"); }
@@ -352,6 +358,7 @@ JaclVal jacl_region_present(JaclVal r, JaclVal c, JaclVal h, JaclVal w, JaclVal 
 JaclVal jacl_region_next(JaclVal r, JaclVal b) { (void)r; (void)b; return chan_err("region-next: unavailable without vats"); }
 JaclVal jacl_region_close(JaclVal r) { (void)r; return chan_err("region-close: unavailable without vats"); }
 JaclVal jacl_service_schema(JaclVal s, JaclVal n) { (void)s; (void)n; return chan_err("service-schema: unavailable without vats"); }
+JaclVal jacl_schema_info(JaclVal h) { (void)h; return chan_err("schema-info: unavailable without vats"); }
 JaclVal jacl_transcript(JaclVal n, JaclVal t, JaclVal l) { (void)n; (void)t; (void)l; return chan_err("transcript: unavailable without vats"); }
 JaclVal jacl_transcript_line(JaclVal t, JaclVal x) { (void)t; (void)x; return chan_err("transcript-line: unavailable without vats"); }
 JaclVal jacl_transcript_line_full(JaclVal t, JaclVal x, JaclVal c, JaclVal st, JaclVal h) { (void)t; (void)x; (void)c; (void)st; (void)h; return chan_err("transcript-line-full: unavailable without vats"); }

@@ -1820,6 +1820,16 @@ static bool parser__is_constant_expr(AstNode* node) {
     case AST_LIT_FLOAT:
     case AST_LIT_STRING:
       return true;
+    case AST_VAR_REF: {
+      uint32_t len = node->data.var_ref.length;
+      const char* s = node->data.var_ref.name;
+      if ((len == 3 && memcmp(s, "nil", 3) == 0) ||
+          (len == 4 && memcmp(s, "true", 4) == 0) ||
+          (len == 5 && memcmp(s, "false", 5) == 0)) {
+        return true;
+      }
+      return false;
+    }
     case AST_COMMAND:
       /* Allow struct constructors: [Name lit1 lit2 ...] */
       for (uint32_t i = 0; i < node->data.command.arg_count; i++) {
