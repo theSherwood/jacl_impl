@@ -98,6 +98,23 @@ int64_t unir_exec_read_err(int64_t exec, int64_t job, uint8_t *buf, uint64_t cap
 int64_t unir_exec_status(int64_t exec, int64_t job);
 int64_t unir_exec_close(int64_t exec, int64_t job);
 
+/* Endowed host directory capability (from unir_endowed; #769): relative paths only (empty means
+ * the mount root; `..` and absolute paths are refused by the host). unir_mount_stat returns 1 if
+ * present (writing UNIR_MOUNT_* into `*kind` and byte size into `*size` when non-NULL), 0 if
+ * absent, or a negative UNIR_E*. unir_mount_list writes NUL-terminated UTF-8 entry names in byte
+ * order into `buf` and returns their total byte count, UNIR_ENOCAP if absent/not a directory, or
+ * UNIR_ETOO_SMALL. unir_mount_read reads a file whole into `buf` and returns its byte count,
+ * UNIR_ENOCAP if absent, or UNIR_ETOO_SMALL. */
+#define UNIR_MOUNT_FILE 0u
+#define UNIR_MOUNT_DIR 1u
+#define UNIR_MOUNT_OTHER 2u
+int64_t unir_mount_stat(int64_t dir, const uint8_t *path, uint64_t path_len, uint32_t *kind,
+                        uint64_t *size);
+int64_t unir_mount_list(int64_t dir, const uint8_t *path, uint64_t path_len, uint8_t *buf,
+                        uint64_t cap);
+int64_t unir_mount_read(int64_t dir, const uint8_t *path, uint64_t path_len, uint8_t *buf,
+                        uint64_t cap);
+
 /* A fresh zeroed region of `len` bytes; returns its capability. */
 int64_t unir_region_create(unir_vat *vat, uint64_t len);
 
@@ -920,21 +937,8 @@ void unir_conn_free(unir_vat *vat, unir_conn *c);
 #define UNIR_MUX_RESET 4u
 #define UNIR_MUX_MARK 5u
 
-#define UNIR_TXN_STAGED 1u
-#define UNIR_TXN_COMMITTED 2u
-#define UNIR_TXN_CONFLICT 3u
-#define UNIR_TXN_ABORTED 4u
-#define UNIR_TXN_ERROR 5u
-
-#define UNIR_READ_REF_HEAD 1u
-#define UNIR_READ_BYTES 2u
-#define UNIR_READ_ADVANCED 3u
-#define UNIR_READ_ERROR 4u
-
-#define UNIR_CUT_HEAD_ONLY 1u
-#define UNIR_CUT_DIFF 2u
-#define UNIR_CUT_BUNDLE 3u
-#define UNIR_CUT_FRONTIER 4u
+/* UNIR_TXN_*, UNIR_READ_*, UNIR_CUT_*, unir_key_field, unir_txn_reply, unir_read_reply, and
+ * unir_cut_event are declared in unir_store.h (#768). */
 
 typedef struct unir_mux_msg {
   uint32_t kind;
@@ -945,40 +949,6 @@ typedef struct unir_mux_msg {
   uint64_t seq;
   uint64_t len;
 } unir_mux_msg;
-
-typedef struct unir_txn_reply {
-  uint32_t kind;
-  uint32_t durable;
-  uint32_t pin;
-  uint32_t err_code;
-  uint64_t req_id;
-  uint64_t ticket;
-  uint64_t version_source;
-  uint64_t version_counter;
-  uint64_t epoch;
-  uint64_t seq;
-} unir_txn_reply;
-
-typedef struct unir_read_reply {
-  uint32_t kind;
-  uint32_t err_code;
-  uint64_t tag;
-  uint64_t version_source;
-  uint64_t version_counter;
-  uint64_t epoch;
-  uint64_t seq;
-  uint64_t len;
-} unir_read_reply;
-
-typedef struct unir_cut_event {
-  uint32_t kind;
-  uint32_t edit_count;
-  uint64_t version_source;
-  uint64_t version_counter;
-  uint64_t epoch;
-  uint64_t seq;
-  uint64_t len;
-} unir_cut_event;
 
 unir_mux *unir_mux_open(unir_vat *vat, uint32_t role, int64_t tx_cap, uint32_t tx_capacity,
                         uint32_t tx_slot_size, int64_t rx_cap, uint32_t rx_capacity,
@@ -1000,19 +970,60 @@ void unir_mux_free(unir_vat *vat, unir_mux *m);
 unir_stream_fs *unir_stream_fs_open(unir_vat *vat, int64_t tx_cap, uint32_t tx_capacity,
                                     uint32_t tx_slot_size, int64_t rx_cap, uint32_t rx_capacity,
                                     uint32_t rx_slot_size, int64_t post_cap, int64_t *status);
+unir_stream_fs *unir_stream_fs_open_named(unir_vat *vat, const uint8_t *name, uint64_t name_len,
+                                          uint32_t capacity, uint32_t slot_size, int64_t *status);
 int64_t unir_stream_fs_open_txn(unir_stream_fs *f);
 int64_t unir_stream_fs_open_read(unir_stream_fs *f);
 int64_t unir_stream_fs_open_cut(unir_stream_fs *f, const uint8_t *ref_name, uint64_t ref_len,
                                 uint32_t mode, uint32_t payload, uint32_t pin);
+int64_t unir_stream_fs_create(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                              const uint8_t *ref_name, uint64_t ref_len, uint32_t kind,
+                              const uint8_t *schema32, uint32_t elem_width, uint32_t flags,
+                              const unir_key_field *key_fields, uint32_t key_fields_n,
+                              uint32_t durable);
 int64_t unir_stream_fs_txn_splice(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
                                   const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
                                   uint64_t at, uint64_t delete_len, const uint8_t *insert,
                                   uint64_t insert_len, uint32_t durable);
+int64_t unir_stream_fs_txn_splice_utf8(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                       const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                       uint64_t at, uint64_t delete_len, const uint8_t *insert,
+                                       uint64_t insert_len, uint32_t durable);
+int64_t unir_stream_fs_txn_upsert(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                  const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                  const uint8_t *row, uint64_t row_len, uint32_t durable);
+int64_t unir_stream_fs_txn_remove(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                  const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                  const uint8_t *key, uint64_t key_len, uint32_t durable);
+int64_t unir_stream_fs_txn_pin_put(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                   const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                   const uint8_t *entry_name, uint64_t entry_len,
+                                   uint64_t target_source, uint64_t target_counter,
+                                   uint32_t durable);
+int64_t unir_stream_fs_txn_pin_remove(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                      const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                      const uint8_t *entry_name, uint64_t entry_len,
+                                      uint32_t durable);
 int64_t unir_stream_fs_read_ref(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                                 const uint8_t *ref_name, uint64_t ref_len);
 int64_t unir_stream_fs_read_range(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                                   uint64_t version_source, uint64_t version_counter, uint32_t pin,
                                   uint64_t at, uint64_t len);
+int64_t unir_stream_fs_read_text(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                 uint64_t version_source, uint64_t version_counter, uint32_t pin,
+                                 uint64_t at, uint64_t len);
+int64_t unir_stream_fs_scan_page(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                 uint64_t version_source, uint64_t version_counter, uint32_t pin,
+                                 const uint8_t *start_key, uint64_t start_key_len, uint32_t count);
+int64_t unir_stream_fs_dir_entry(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                 uint64_t version_source, uint64_t version_counter,
+                                 const uint8_t *entry_name, uint64_t entry_len);
+int64_t unir_stream_fs_dir_entries(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                   uint64_t version_source, uint64_t version_counter);
+int64_t unir_stream_fs_refs(unir_stream_fs *f, uint32_t sid, uint64_t tag, const uint8_t *prefix,
+                            uint64_t prefix_len);
+int64_t unir_stream_fs_digest(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                              uint64_t version_source, uint64_t version_counter);
 int64_t unir_stream_fs_pump(unir_vat *vat, unir_stream_fs *f);
 int64_t unir_stream_fs_recv_txn(unir_stream_fs *f, uint32_t sid, unir_txn_reply *reply);
 int64_t unir_stream_fs_recv_read(unir_stream_fs *f, uint32_t sid, unir_read_reply *reply,

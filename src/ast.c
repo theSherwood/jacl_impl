@@ -192,6 +192,8 @@ typedef enum {
   /* Multiplexed streams (unir-stream::MuxCore, jacl_impl#308) */
   HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
+  /* Stream-FS store protocol (unir#218, unir#768) */
+  HEAD_STREAM_FS, HEAD_STREAM_FS_CALL,
 
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,
@@ -406,6 +408,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "host-call", 9) == 0) return HEAD_HOST_CALL;
       if (memcmp(s, "mux-reset", 9) == 0) return HEAD_MUX_RESET;
       if (memcmp(s, "mux-close", 9) == 0) return HEAD_MUX_CLOSE;
+      if (memcmp(s, "stream-fs", 9) == 0) return HEAD_STREAM_FS;
       if (memcmp(s, "tui-event", 9) == 0) return HEAD_TUI_EVENT;
       if (memcmp(s, "tui-begin", 9) == 0) return HEAD_TUI_BEGIN;
       if (memcmp(s, "tui-split", 9) == 0) return HEAD_TUI_SPLIT;
@@ -476,6 +479,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       return HEAD_NONE;
     case 14:
       if (memcmp(s, "service-schema", 14) == 0) return HEAD_SERVICE_SCHEMA;
+      if (memcmp(s, "stream-fs-call", 14) == 0) return HEAD_STREAM_FS_CALL;
       if (memcmp(s, "transcript-end", 14) == 0) return HEAD_TRANSCRIPT_END;
       if (memcmp(s, "transcript-job", 14) == 0) return HEAD_TRANSCRIPT_JOB;
       if (memcmp(s, "region-present", 14) == 0) return HEAD_REGION_PRESENT;

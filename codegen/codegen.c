@@ -1521,7 +1521,8 @@ static int node_uses_concurrency(AstNode *node) {
         hid == HEAD_RACE || hid == HEAD_YIELD || hid == HEAD_SLEEP ||
         hid == HEAD_CANCEL || hid == HEAD_SUSPEND || hid == HEAD_RESUME ||
         hid == HEAD_DONE_Q || hid == HEAD_PIPE || hid == HEAD_CHANNEL ||
-        hid == HEAD_MUX || hid == HEAD_REPL_EVAL)
+        hid == HEAD_MUX || hid == HEAD_STREAM_FS || hid == HEAD_STREAM_FS_CALL ||
+        hid == HEAD_REPL_EVAL)
       return 1;
     if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {
       const char *s = node->data.command.head->data.lit_string.value;

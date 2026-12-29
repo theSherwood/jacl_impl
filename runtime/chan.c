@@ -316,6 +316,7 @@ JaclVal jacl_stderr(void) { return JACL_NIL; }
 JaclVal jacl_args(void) { return jacl_vec_empty(); }
 JaclVal jacl_emit(JaclVal v) { jacl_print(v); return JACL_NIL; }
 JaclVal jacl_emit_as(JaclVal v, JaclVal s) { (void)v; (void)s; return chan_err("emit: a value of a schema goes only to a job's output"); }
+#ifndef JACL_STAGING_GUEST
 JaclVal jacl_service(JaclVal name) { (void)name; return chan_err("service: unavailable without vats"); }
 JaclVal jacl_service_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("service: unavailable without vats"); }
 JaclVal jacl_service_call(JaclVal s, JaclVal r) { (void)s; (void)r; return chan_err("service-call: unavailable without vats"); }
@@ -334,6 +335,11 @@ JaclVal jacl_mux_finish(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_er
 JaclVal jacl_mux_reset(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_err("mux-reset: unavailable without vats"); }
 JaclVal jacl_mux_reset_c(JaclVal m, JaclVal s, JaclVal c) { (void)m; (void)s; (void)c; return chan_err("mux-reset: unavailable without vats"); }
 JaclVal jacl_mux_close(JaclVal m) { (void)m; return chan_err("mux-close: unavailable without vats"); }
+JaclVal jacl_stream_fs(JaclVal name) { (void)name; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal n, JaclVal o) { (void)name; (void)n; (void)o; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_call(JaclVal s, JaclVal op) { (void)s; (void)op; return chan_err("stream-fs-call: unavailable without vats"); }
+JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg) { (void)s; (void)op; (void)arg; return chan_err("stream-fs-call: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
 JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
 JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }
@@ -363,6 +369,7 @@ JaclVal jacl_transcript_pick(JaclVal t, JaclVal b, JaclVal v) { (void)t; (void)b
 JaclVal jacl_handler_open(JaclVal i, JaclVal a, JaclVal t, JaclVal f, JaclVal m) { (void)i; (void)a; (void)t; (void)f; (void)m; return chan_err("handler-open: unavailable without vats"); }
 JaclVal jacl_legacy_job(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("legacy-job: unavailable without vats"); }
 JaclVal jacl_full_screen(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("full-screen: unavailable without vats"); }
+#endif
 JaclVal jacl_env_cur = JACL_NIL;
 JaclVal jacl_env(void) {
   if (jaclrt_is_nil(jacl_env_cur)) jacl_env_cur = jacl_root_env();

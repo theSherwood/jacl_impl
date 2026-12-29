@@ -322,6 +322,8 @@ typedef enum {
   /* Multiplexed streams (unir-stream::MuxCore, jacl_impl#308) */
   HEAD_MUX, HEAD_MUX_STREAM, HEAD_MUX_ACCEPT, HEAD_MUX_SEND,
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
+  /* Stream-FS store protocol (unir#218, unir#768) */
+  HEAD_STREAM_FS, HEAD_STREAM_FS_CALL,
 
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,

@@ -1,0 +1,102 @@
+## stream_fs_client.jacl — JACL client proving unir#218 / unir#768 stream_proto builtins:
+## opens a named store grant via [stream-fs "store" "n"], creates a keyed Map and a UTF-8
+## TextDoc, commits out-of-order rows, scans in sorted key order, removes a key, edits and
+## reads UTF-8 text, lists refs, and closes cleanly.
+
+proc make-row {id, tag} {
+  ## 16-byte fixed row: little-endian u64 id at offset 0, u64 tag at offset 8.
+  def [Buf 16 u8] b
+  mut v $id
+  mut t $tag
+  mut i 0
+  while [< $i 8] {
+    def vb [% $v 256]
+    def tb [% $t 256]
+    buf-set $b $i [to u8 $vb]
+    buf-set $b [+ $i 8] [to u8 $tb]
+    set v [/ $v 256]
+    set t [/ $t 256]
+    set i [+ $i 1]
+  }
+  $b
+}
+
+proc read-u64-le {b, off} {
+  mut acc 0
+  mut mult 1
+  mut i 0
+  while [< $i 8] {
+    set acc [+ $acc [* [buf-get $b [+ $off $i]] $mult]]
+    set mult [* $mult 256]
+    set i [+ $i 1]
+  }
+  $acc
+}
+
+proc make-key-be {id} {
+  ## Keyed Map remove/scan keys are encoded in big-endian u64 sort order (unir_fs::Key).
+  def [Buf 8 u8] k
+  mut v $id
+  mut i 7
+  while [>= $i 0] {
+    def kb [% $v 256]
+    buf-set $k $i [to u8 $kb]
+    set v [/ $v 256]
+    set i [- $i 1]
+  }
+  $k
+}
+
+proc main {} {
+  def fs [stream-fs "store" "n"]
+  assert [not [error? $fs]]
+
+  ## 1. Create a keyed Map `rows` (16-byte fixed rows keyed by u64 at offset 0).
+  def v0 [stream-fs-call $fs "create" [map "ref" "rows" "kind" "map" "width" 16 "keys" [vec [map "offset" 0 "type" "u64"]]]]
+  assert [not [error? $v0]]
+  assert [== [map-get $v0 "source"] 7]
+
+  ## 2. Upsert key 20, then key 10 (out of order), and verify sorted scan returns [10, 20].
+  def r20 [make-row 20 200]
+  def r10 [make-row 10 100]
+  def v1 [stream-fs-call $fs "upsert" [map "ref" "rows" "row" $r20]]
+  assert [not [error? $v1]]
+  def v2 [stream-fs-call $fs "upsert" [map "ref" "rows" "row" $r10]]
+  assert [not [error? $v2]]
+
+  def head [stream-fs-call $fs "head" "rows"]
+  assert [== [map-get $head "counter"] [map-get $v2 "counter"]]
+
+  def page [stream-fs-call $fs "scan" [map "version" $head "count" 10]]
+  assert [not [error? $page]]
+  assert [== [length $page] 2]
+  assert [== [read-u64-le [index $page 0] 0] 10]
+  assert [== [read-u64-le [index $page 0] 8] 100]
+  assert [== [read-u64-le [index $page 1] 0] 20]
+  assert [== [read-u64-le [index $page 1] 8] 200]
+
+  ## 3. Remove key 10 and verify only key 20 remains.
+  def v3 [stream-fs-call $fs "remove" [map "ref" "rows" "key" [make-key-be 10]]]
+  assert [not [error? $v3]]
+  def page2 [stream-fs-call $fs "scan" [map "version" $v3 "count" 10]]
+  assert [== [length $page2] 1]
+  assert [== [read-u64-le [index $page2 0] 0] 20]
+
+  ## 4. Create a UTF-8 TextDoc `notes`, splice text, and read it back.
+  def t0 [stream-fs-call $fs "create" [map "ref" "notes" "kind" "text"]]
+  assert [not [error? $t0]]
+  def t1 [stream-fs-call $fs "splice" [map "ref" "notes" "at" 0 "delete" 0 "insert" "hello unir" "utf8" $true]]
+  assert [not [error? $t1]]
+  def txt [stream-fs-call $fs "read" [map "version" $t1 "at" 0 "len" 10 "utf8" $true]]
+  assert [== $txt "hello unir"]
+
+  ## 5. List refs and verify both `rows` and `notes` exist.
+  def refs [stream-fs-call $fs "refs" ""]
+  assert [map-has $refs "rows"]
+  assert [map-has $refs "notes"]
+
+  assert [== [stream-fs-call $fs "close"] $nil]
+  print "stream-fs-client ok"
+  0
+}
+main

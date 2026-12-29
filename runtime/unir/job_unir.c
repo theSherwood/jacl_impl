@@ -253,13 +253,13 @@ JaclVal jacl_region_close(JaclVal rv) {
   return JACL_NIL;
 }
 
-/* The ends job-wait arms, in one array of marks: the homes, the regions, the services, then
- * the multiplexed sessions. */
-#define JOB_ENDS (JACL_HOMES + JACL_REGIONS + JACL_SERVICES + JACL_MUXES)
+/* The ends job-wait arms, in one array of marks: the homes, the regions, the services, the
+ * multiplexed sessions, then the stream-fs sessions. */
+#define JOB_ENDS (JACL_HOMES + JACL_REGIONS + JACL_SERVICES + JACL_MUXES + JACL_STREAM_FS_MAX)
 
-/* Arms every home and region, and every service and mux opened with the vat's notification, for
- * a wait on it: 1 if all armed, 0 if one has something to take, or failed, so the caller looks
- * now. Each armed end is marked in `armed`. Under the vat's lock. */
+/* Arms every home and region, and every service, mux, and stream-fs opened with the vat's
+ * notification, for a wait on it: 1 if all armed, 0 if one has something to take, or failed, so
+ * the caller looks now. Each armed end is marked in `armed`. Under the vat's lock. */
 static int job_arm(unir_vat *vat, uint8_t *armed) {
   int all = 1;
   for (uint32_t i = 0; i < JOB_ENDS; i++) {
@@ -276,10 +276,14 @@ static int job_arm(unir_vat *vat, uint8_t *armed) {
       uint32_t s = i - JACL_HOMES - JACL_REGIONS;
       if (!jacl_services[s] || !jacl_service_woken[s]) continue;
       a = unir_service_arm(vat, jacl_services[s]);
-    } else {
+    } else if (i < JACL_HOMES + JACL_REGIONS + JACL_SERVICES + JACL_MUXES) {
       uint32_t m = i - JACL_HOMES - JACL_REGIONS - JACL_SERVICES;
       if (!jacl_muxes[m] || !jacl_mux_woken[m]) continue;
       a = unir_mux_arm(vat, jacl_muxes[m]);
+    } else {
+      uint32_t f = i - JACL_HOMES - JACL_REGIONS - JACL_SERVICES - JACL_MUXES;
+      if (!jacl_stream_fss[f] || !jacl_stream_fs_woken[f]) continue;
+      a = unir_stream_fs_arm(vat, jacl_stream_fss[f]);
     }
     if (a == 1) armed[i] = 1;
     else all = 0;
@@ -297,9 +301,12 @@ static void job_disarm(unir_vat *vat, uint8_t *armed) {
         (void)unir_drawer_disarm(vat, jacl_regions[i - JACL_HOMES]);
       else if (i < JACL_HOMES + JACL_REGIONS + JACL_SERVICES)
         (void)unir_service_disarm(vat, jacl_services[i - JACL_HOMES - JACL_REGIONS]);
-      else {
+      else if (i < JACL_HOMES + JACL_REGIONS + JACL_SERVICES + JACL_MUXES) {
         uint32_t m = i - JACL_HOMES - JACL_REGIONS - JACL_SERVICES;
         if (jacl_muxes[m]) (void)unir_mux_disarm(vat, jacl_muxes[m]);
+      } else {
+        uint32_t f = i - JACL_HOMES - JACL_REGIONS - JACL_SERVICES - JACL_MUXES;
+        if (jacl_stream_fss[f]) (void)unir_stream_fs_disarm(vat, jacl_stream_fss[f]);
       }
     }
     armed[i] = 0;
