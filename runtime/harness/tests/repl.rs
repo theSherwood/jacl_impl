@@ -1235,6 +1235,78 @@ fn the_shell_live_schema_completions_and_diagnostics() {
     assert!(out.contains("cap?: expected at most 1"), "missing inline line diagnostic overlay: {out}");
 }
 
+#[test]
+fn the_shell_runs_portable_closures_and_pinned_use() {
+    // #374: live Unir shell verifies:
+    //  1) `[portable {min_size} { > $it->size $min_size }]` round-trips cleanly across a real
+    //     Unir value edge (transcript push),
+    //  2) `[run-portable]` evaluates it in a zero-cap budgeted sandbox, rejects tampered impure
+    //     bodies (`# caps: pure`), and enforces fuel limits,
+    //  3) `use @alice/math#blake3:<hex> {add-ten}` via mock `$$resolver` fetches, verifies
+    //     BLAKE3-256, JIT-evaluates the module into the live REPL, and makes `add-ten` callable.
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        (
+            "def min_size 100; def pred [portable {min_size} { > $it->size $min_size }]; print [concat \"r1=\" [to-string [run-portable $pred [map \"size\" 250]]] \"|r2=\" [to-string [run-portable $pred [map \"size\" 50]]]]\r",
+            "$ ",
+            1,
+        ),
+        // Push `$pred` across the live Unir transcript value edge (`value.usc`) and check evil/fuel rejection.
+        (
+            "$pred\r",
+            "r1=true|r2=false",
+            1,
+        ),
+        (
+            "def evil [map \"__portable\" $true \"captures\" [map] \"body\" \"{ print \\\"boom\\\" }\"]; def spin [portable {} { while $true { 0 } }]; print [concat \"evil=\" [to-string [error? [run-portable $evil $nil]]] \"|fuel=\" [to-string [error? [run-portable $spin $nil 2000 0]]]]\r",
+            "__portable",
+            1,
+        ),
+        (
+            "def msrc \"proc add-ten {x} { + \\x24x 10 }; add-ten 32\"; def mhex \"1cc017fab03be14ba340a608a87dd561dc252a1298db7d70af54e026c865b722\"; proc rmock {req} { if [map-has $req \"Resolve\"] { map \"Resolved\" [map \"digest\" $mhex] } else { map \"PinBytes\" $msrc } }; def res [with-ctx {resolver $rmock} { use @alice/math#blake3:1cc017fab03be14ba340a608a87dd561dc252a1298db7d70af54e026c865b722 {add-ten} }]; print [concat \"use=\" [to-string $res]]\r",
+            "evil=true|fuel=true",
+            1,
+        ),
+        (
+            "print [concat \"call=\" [to-string [add-ten 90]]]\r",
+            "use=42",
+            1,
+        ),
+        ("quit\r", "call=100", 1),
+    ];
+
+    let (client, log2) =
+        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("shell image");
+    let out = shell_session(&client, log2, &[], temen_run::Backend::Jit, SCRIPT);
+    assert!(out.contains("r1=true|r2=false"), "{out}");
+    assert!(out.contains("__portable"), "portable map did not round-trip across transcript edge: {out}");
+    assert!(out.contains("evil=true|fuel=true"), "{out}");
+    assert!(out.contains("use=42"), "{out}");
+    assert!(out.contains("call=100"), "{out}");
+}
+
+#[test]
+fn repl_runs_portable_closures_and_pinned_use() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/services/repl_portable.jacl"
+    );
+    let (image, _) =
+        jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("repl image");
+    let inst = temen_run::instantiate(image).expect("instantiate");
+    let run = inst
+        .run(temen_run::Backend::Jit, &temen_run::RunConfig::default())
+        .expect("run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        out,
+        "true\ntrue\nfalse\ntrue\ntrue\n42\n100\n",
+        "outcome={:?}\nstdout={out}",
+        run.outcome
+    );
+}
+
+
+
 
 
 

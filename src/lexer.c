@@ -1603,6 +1603,60 @@ LexResult lexer_lex(const char* source, arena_t* arena) {
       continue;
     }
 
+    /* Content-addressed pin literal `#blake3:<hex>` (#374): lex as a word before `#` comments. */
+    if (c == '#' && memcmp(lex.source + lex.pos, "#blake3:", 8) == 0) {
+      uint32_t start = lex.pos;
+      uint32_t sline = lex.line;
+      uint32_t scol  = lex.col;
+      for (int k = 0; k < 8; k++) lexer__advance(&lex);
+      while (1) {
+        char hc = lexer__peek(&lex);
+        if ((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'z') ||
+            (hc >= 'A' && hc <= 'Z') || hc == '_' || hc == '-') {
+          lexer__advance(&lex);
+        } else {
+          break;
+        }
+      }
+      Token tok = lexer__make_token(&lex, TOKEN_WORD, start, sline, scol);
+      tok.payload.text = lex.source + start;
+      lexer__arr_push(&arr, tok);
+      continue;
+    }
+
+    /* Petname reference `@petname/path` or pinned `@petname/path#blake3:<hex>` (#374). */
+    if (c == '@' && lexer__is_word_start(lex.source[lex.pos + 1])) {
+      uint32_t start = lex.pos;
+      uint32_t sline = lex.line;
+      uint32_t scol  = lex.col;
+      lexer__advance(&lex); /* consume '@' */
+      while (1) {
+        char pc = lexer__peek(&lex);
+        if ((pc >= '0' && pc <= '9') || (pc >= 'a' && pc <= 'z') ||
+            (pc >= 'A' && pc <= 'Z') || pc == '_' || pc == '-' || pc == '/' || pc == '.') {
+          lexer__advance(&lex);
+        } else {
+          break;
+        }
+      }
+      if (lexer__peek(&lex) == '#' && memcmp(lex.source + lex.pos, "#blake3:", 8) == 0) {
+        for (int k = 0; k < 8; k++) lexer__advance(&lex);
+        while (1) {
+          char hc = lexer__peek(&lex);
+          if ((hc >= '0' && hc <= '9') || (hc >= 'a' && hc <= 'z') ||
+              (hc >= 'A' && hc <= 'Z') || hc == '_' || hc == '-') {
+            lexer__advance(&lex);
+          } else {
+            break;
+          }
+        }
+      }
+      Token tok = lexer__make_token(&lex, TOKEN_WORD, start, sline, scol);
+      tok.payload.text = lex.source + start;
+      lexer__arr_push(&arr, tok);
+      continue;
+    }
+
     /* Comments: # to end of line. (The `#{ … }` pragma form was removed — it
      * was parsed-and-ignored dead syntax.) */
     if (c == '#') {

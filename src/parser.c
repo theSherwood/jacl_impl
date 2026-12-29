@@ -876,18 +876,62 @@ int parser__is_shell_cmd_end(Parser* p) {
  * Returns AST_USE on success, AST_ERROR on failure.
  * ------------------------------------------------------------------------- */
 
+static int parser__is_hex_64(const char* s, uint32_t len) {
+  if (len != 64) return 0;
+  for (uint32_t i = 0; i < 64; i++) {
+    char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+      return 0;
+  }
+  return 1;
+}
+
 AstNode* parser__parse_use(Parser* p) {
   Token* use_tok = parser__advance(p); /* consume 'use' */
   SourcePos start = parser__token_start(use_tok);
 
-  /* Expect string literal for path */
+  /* Expect string literal, or bare `#blake3:<64-hex>` / `@petname/path#blake3:<64-hex>` (#374). */
   Token* path_tok = parser__peek(p);
-  if (path_tok->type != TOKEN_STRING) {
+  const char* path = NULL;
+  uint32_t path_len = 0;
+  if (path_tok->type == TOKEN_STRING) {
+    parser__advance(p);
+    path = path_tok->payload.text;
+    path_len = (uint32_t)strlen(path);
+  } else if (path_tok->type == TOKEN_WORD && path_tok->length > 0 &&
+             (path_tok->payload.text[0] == '#' || path_tok->payload.text[0] == '@')) {
+    parser__advance(p);
+    path_len = path_tok->length;
+    char* copy = (char*)arena_alloc(p->arena, (size_t)path_len + 1);
+    memcpy(copy, path_tok->payload.text, path_len);
+    copy[path_len] = '\0';
+    path = copy;
+  } else {
     return parser__error(p, "'use' path must be a string literal", path_tok);
   }
-  parser__advance(p);
-  const char* path = path_tok->payload.text;
-  uint32_t path_len = (uint32_t)strlen(path);
+
+  /* Validate content-addressed `#blake3:<64-hex>` and pinned `@petname/path#blake3:<64-hex>`. */
+  if (path_len > 0 && path[0] == '#') {
+    if (path_len != 8 + 64 || memcmp(path, "#blake3:", 8) != 0 ||
+        !parser__is_hex_64(path + 8, path_len - 8)) {
+      return parser__error(p, "'use' content pin must be #blake3:<64-hex>", path_tok);
+    }
+  } else if (path_len > 0 && path[0] == '@') {
+    const char* hash = NULL;
+    for (uint32_t i = 1; i < path_len; i++) {
+      if (path[i] == '#') { hash = path + i; break; }
+    }
+    if (!hash) {
+      return parser__error(
+          p, "unpinned @petname 'use' is forbidden; pin with #blake3:<64-hex> or use [resolve-pin]",
+          path_tok);
+    }
+    uint32_t rem = (uint32_t)((path + path_len) - hash);
+    if (rem != 8 + 64 || memcmp(hash, "#blake3:", 8) != 0 ||
+        !parser__is_hex_64(hash + 8, rem - 8)) {
+      return parser__error(p, "'use' petname pin must end with #blake3:<64-hex>", path_tok);
+    }
+  }
 
   /* Check what follows the path */
   Token* next_tok = parser__peek(p);
@@ -2826,7 +2870,23 @@ AstNode* parser__parse_block(Parser* p) {
       break;
     }
 
-    AstNode* cmd = parser__parse_cmd_expr(p);
+    AstNode* cmd;
+    if (parser__peek(p)->type == TOKEN_USE) {
+      cmd = parser__parse_use(p);
+      if (cmd->type == AST_USE &&
+          !(cmd->data.use_decl.path_len > 0 &&
+            (cmd->data.use_decl.path[0] == '#' || cmd->data.use_decl.path[0] == '@'))) {
+        AstNode* err = ast_alloc(p->arena);
+        err->type  = AST_ERROR;
+        err->start = cmd->start;
+        err->end   = cmd->end;
+        err->data.error.message = "'use' declarations must appear at top level";
+        p->error_count++;
+        cmd = err;
+      }
+    } else {
+      cmd = parser__parse_cmd_expr(p);
+    }
     if (cmd != NULL) {
       parser__arr_push(&commands, cmd);
     } else {
@@ -3093,13 +3153,16 @@ ParseResult parser_parse(LexResult tokens, arena_t* arena) {
 
   /* --- Post-parse validation for use declarations --- */
 
-  /* Check: use declarations must appear before any other statements */
+  /* Check: file-path `use` declarations must appear before any other statements;
+   * runtime content-addressed `#blake3:` / `@petname/path#blake3:` pins may appear anywhere (#374). */
   int seen_non_use = 0;
   for (uint32_t i = 0; i < top_level.count; i++) {
     AstNode* node = top_level.nodes[i];
     if (node->type == AST_ERROR) continue;
     if (node->type == AST_USE) {
-      if (seen_non_use) {
+      int is_pinned = node->data.use_decl.path_len > 0 &&
+                      (node->data.use_decl.path[0] == '#' || node->data.use_decl.path[0] == '@');
+      if (seen_non_use && !is_pinned) {
         /* Replace this node with an error */
         AstNode* err = ast_alloc(arena);
         err->type  = AST_ERROR;

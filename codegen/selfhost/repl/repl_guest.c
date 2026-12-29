@@ -918,7 +918,8 @@ static int repl_is_extra_known_cmd(const char *s, uint32_t n) {
   if (repl_is_shell_cmd(s, n)) return 1;
   static const char *const extras[] = {
       "open", "read-secret", "vault-put", "vault-get", "vault-list", "vault-delete",
-      "set-line-fuel", "set-line-mem", "env", "caps", "bins", "help", NULL
+      "set-line-fuel", "set-line-mem", "env", "caps", "bins", "help",
+      "portable", "run-portable", "query-ir", "resolve-pin", "use-pin", NULL
   };
   for (int i = 0; extras[i]; i++) {
     uint32_t el = (uint32_t)strlen(extras[i]);

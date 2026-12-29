@@ -45,6 +45,7 @@ ctx dyn store $nil
 ctx dyn mount $nil
 ctx dyn vault $nil
 ctx dyn pane $nil
+ctx dyn resolver $nil
 ctx dyn line_fuel 0
 ctx dyn line_mem 0
 def COL-ERR 16777217
@@ -551,7 +552,7 @@ proc draw-line {t, sv, line, cursor, env-items, bin-names, schema-cache} {
   mut disp-styles [vec]
   mut diag-ov $nil
   if [> [length $line] 0] {
-    def ana [with-ctx {store [map-get $sv "store"]; mount [map-get $sv "mount"]; vault [map-get $sv "vault"]; pane [map-get $sv "pane"]} { repl-analyze $line }]
+    def ana [with-ctx {store [map-get $sv "store"]; mount [map-get $sv "mount"]; vault [map-get $sv "vault"]; pane [map-get $sv "pane"]; resolver [map-get $sv "resolver"]} { repl-analyze $line }]
     if [not [error? $ana]] {
       def raw [map-get $ana "styles"]
       def rlen [length $raw]
@@ -698,12 +699,13 @@ proc start {t, sv, line, src, n, quiet} {
   def mount [map-get $sv "mount"]
   def vault [map-get $sv "vault"]
   def pane [map-get $sv "pane"]
+  def resolver [map-get $sv "resolver"]
   def lfuel [map-get $sv "line-fuel"]
   def lmem [map-get $sv "line-mem"]
   def fuel [deref $lfuel]
   def mem [deref $lmem]
   def t0 [now-ns]
-  def f [with-ctx {out $s; in $in; store $store; mount $mount; vault $vault; pane $pane; line_fuel $lfuel; line_mem $lmem} { spawn { repl-eval $src $fuel $mem } }]
+  def f [with-ctx {out $s; in $in; store $store; mount $mount; vault $vault; pane $pane; resolver $resolver; line_fuel $lfuel; line_mem $lmem} { spawn { repl-eval $src $fuel $mem } }]
   map "f" $f "s" $s "in" $in "line" $hdr "stopped" $false "quiet" $quiet "t0" $t0
 }
 
@@ -812,13 +814,16 @@ proc main {} {
   ## Optional encrypted secret vault (`sec/vault`, unir#683): $nil when not granted.
   def vsvc [service "sec/vault"]
   def vault [if [error? $vsvc] { $nil } else { $vsvc }]
+  ## Optional read-only content/petname resolver (`sys/resolver`, unir#801, jacl_impl#374): $nil when not granted.
+  def rsvc [service "sys/resolver"]
+  def resolver [if [error? $rsvc] { $nil } else { $rsvc }]
   def line-fuel [atom -1]
   def line-mem [atom -1]
-  def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p "line-fuel" $line-fuel "line-mem" $line-mem]
+  def sv [map "store" $s "mount" $mount "vault" $vault "pane" $p "resolver" $resolver "line-fuel" $line-fuel "line-mem" $line-mem]
   def bin-names [list-bins]
   def schema-cache [build-cap-schemas $sv]
   ## The fields a job reaches the shell's sessions by, declared for every line and the profile.
-  assert [not [error? [repl-eval "ctx dyn store \$nil; ctx dyn mount \$nil; ctx dyn vault \$nil; ctx dyn pane \$nil"]]]
+  assert [not [error? [repl-eval "ctx dyn store \$nil; ctx dyn mount \$nil; ctx dyn vault \$nil; ctx dyn pane \$nil; ctx dyn resolver \$nil"]]]
   ## Ergonomic volatile secret prompt, vault, and per-line budget helpers (#325, #216, #217).
   def secret-helpers "
 proc read-secret {label} {

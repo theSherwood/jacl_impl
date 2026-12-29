@@ -1,0 +1,134 @@
+# caps: [resolver, out]
+
+## Explicit-capture `[portable]` closures, `query.usc` pushdown, and `$$resolver` pins (#374).
+
+## 1. `[portable]` captures immutable value.usc-encodable values and packages a plain map.
+def min_size 1024
+def label "docs"
+def p1 [portable {min_size, label} { && [> $it->size $min_size] [== $it->tag $label] }]
+assert [not [error? $p1]]
+assert [== [typeof $p1] "map"]
+assert [== [map-get $p1 "__portable"] $true]
+def caps1 [map-get $p1 "captures"]
+assert [== [map-get $caps1 "min_size"] 1024]
+assert [== [map-get $caps1 "label"] "docs"]
+assert [== [typeof [map-get $p1 "body"]] "string"]
+assert [== [length [map-get $p1 "caps"]] 0]
+
+## Empty capture list works too.
+def p0 [portable {} { > $it->size 0 }]
+assert [not [error? $p0]]
+assert [== [map-get $p0 "__portable"] $true]
+
+## 2. Runtime fail-closed rejection of non-portable captures (box, atom, secret).
+def bx [box 10]
+def p_box [portable {bx} { $bx }]
+assert [error? $p_box]
+
+def at [atom 20]
+def p_atom [portable {at} { $at }]
+assert [error? $p_atom]
+
+def sec [set-secret "hunter2" "test"]
+def p_sec [portable {sec} { $sec }]
+assert [error? $p_sec]
+
+## 3. `query-ir` lowers a pure predicate into a canonical `query.usc` acyclic DAG.
+def fields [vec "size" "kind" "hidden"]
+def q [query-ir $fields { && [> $it->size $min_size] [&& [== $it->kind "file"] [not $it->hidden]] } 25]
+assert [not [error? $q]]
+assert [== [map-get $q "limit"] 25]
+def exprs [map-get $q "exprs"]
+def root [map-get $q "root"]
+assert [> [length $exprs] 4]
+assert [== $root [- [length $exprs] 1]]
+def root_node [index $exprs $root]
+assert [map-has $root_node "Binary"]
+## First node is `Field 0` ("size").
+def f0 [index $exprs 0]
+assert [== [map-get $f0 "Field"] 0]
+## Second node is `LitI64 1024`.
+def l1 [index $exprs 1]
+assert [== [map-get $l1 "LitI64"] 1024]
+
+## Unknown field fails closed.
+def q_bad [query-ir $fields { == $it->nosuch 1 }]
+assert [error? $q_bad]
+
+## 4. Content-addressed `#blake3:<hex>` and pinned `@petname/path#blake3:<hex>` via `$$resolver`.
+def mod_src "def answer 42"
+def mod_hex "6e55b03e8aabc9a0a6e225b818ca407f673fa73ee9c6992c1edb6746a495a7f0"
+def mod_pin [concat "#blake3:" $mod_hex]
+
+## Without $$resolver, both resolve-pin and use-pin fail closed.
+assert [error? [with-ctx {resolver $nil} { resolve-pin "@alice/answer" }]]
+assert [error? [with-ctx {resolver $nil} { use-pin $mod_pin }]]
+
+## Mock $$resolver implementing `Resolve` + `FetchPin` (unir#801 protocol).
+proc mock-resolver {req} {
+  if [map-has $req "Resolve"] {
+    def r [map-get $req "Resolve"]
+    if [&& [== [map-get $r "petname"] "alice"] [== [map-get $r "path"] "answer"]] {
+      map "Resolved" [map "digest" $mod_hex]
+    } else {
+      map "NotFound" $nil
+    }
+  } elif [map-has $req "FetchPin"] {
+    map "PinBytes" $mod_src
+  } else {
+    error "unknown resolver op"
+  }
+}
+
+def resolved [with-ctx {resolver $mock-resolver} { resolve-pin "@alice/answer" }]
+assert [not [error? $resolved]]
+assert [== $resolved [concat "@alice/answer#blake3:" $mod_hex]]
+
+def fetched1 [with-ctx {resolver $mock-resolver} { use-pin $mod_pin }]
+assert [not [error? $fetched1]]
+assert [== $fetched1 $mod_src]
+
+def fetched2 [with-ctx {resolver $mock-resolver} { use-pin $resolved }]
+assert [not [error? $fetched2]]
+assert [== $fetched2 $mod_src]
+
+## Pinned `use #blake3:...` and `use @alice/answer#blake3:...` syntax lowers through $$resolver.
+def u1 [with-ctx {resolver $mock-resolver} {
+  use #blake3:6e55b03e8aabc9a0a6e225b818ca407f673fa73ee9c6992c1edb6746a495a7f0 m1
+  $m1
+}]
+assert [== $u1 $mod_src]
+
+def u2 [with-ctx {resolver $mock-resolver} {
+  use @alice/answer#blake3:6e55b03e8aabc9a0a6e225b818ca407f673fa73ee9c6992c1edb6746a495a7f0 m2
+  $m2
+}]
+assert [== $u2 $mod_src]
+
+## Tampered bytes from a compromised resolver MUST fail independent BLAKE3 verification!
+proc corrupt-resolver {req} {
+  if [map-has $req "Resolve"] {
+    map "Resolved" [map "digest" $mod_hex]
+  } elif [map-has $req "FetchPin"] {
+    map "PinBytes" "def answer 999"
+  } else {
+    error "unknown"
+  }
+}
+
+assert [error? [with-ctx {resolver $corrupt-resolver} { use-pin $mod_pin }]]
+assert [error? [with-ctx {resolver $corrupt-resolver} { use-pin $resolved }]]
+
+## Petname digest mismatch against pin fails closed.
+proc wrong-digest-resolver {req} {
+  if [map-has $req "Resolve"] {
+    map "Resolved" [map "digest" "0000000000000000000000000000000000000000000000000000000000000000"]
+  } elif [map-has $req "FetchPin"] {
+    map "PinBytes" $mod_src
+  } else {
+    error "unknown"
+  }
+}
+assert [error? [with-ctx {resolver $wrong-digest-resolver} { use-pin $resolved }]]
+
+print "ok"
