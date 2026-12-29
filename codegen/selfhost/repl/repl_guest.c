@@ -58,8 +58,10 @@ static JaclVal repl_error(const char *msg) {
 typedef struct {
   const char *name;
   uint32_t name_len;
-  const char *kind;   /* "proc", "var", "struct", "field", "macro" */
+  const char *kind;   /* "proc", "var", "struct", "field", "macro", "ctx", "schema" */
   const char *detail; /* type/signature summary */
+  int16_t min_arity;  /* >= 0 for procs; -1 otherwise */
+  int16_t max_arity;  /* >= 0 for fixed-arity procs; -1 for variadic/unknown */
 } ReplEnvItem;
 
 static arena_t repl_arena;   /* the names lines define, for the session (each line's own arena is freed) */
@@ -258,7 +260,8 @@ static int repl_env_rehash(uint32_t new_cap) {
   return 1;
 }
 
-static int repl_note_env(const char *s, uint32_t n, const char *kind, const char *detail) {
+static int repl_note_env_arity(const char *s, uint32_t n, const char *kind, const char *detail,
+                               int16_t min_arity, int16_t max_arity) {
   if (!s || n == 0) return 1;
   if (repl_env_ht_cap > 0) {
     uint32_t mask = repl_env_ht_cap - 1;
@@ -269,6 +272,8 @@ static int repl_note_env(const char *s, uint32_t n, const char *kind, const char
       ReplEnvItem *e = &repl_env_items[slot - 1];
       if (e->name_len == n && memcmp(e->name, s, n) == 0 && strcmp(e->kind, kind) == 0) {
         e->detail = detail;
+        e->min_arity = min_arity;
+        e->max_arity = max_arity;
         return 1;
       }
       idx = (idx + 1) & mask;
@@ -288,7 +293,7 @@ static int repl_note_env(const char *s, uint32_t n, const char *kind, const char
   char *copy = repl_arena_strdup(s, n);
   if (!copy) return 0;
   uint32_t pos = repl_nenv++;
-  repl_env_items[pos] = (ReplEnvItem){copy, n, kind, detail};
+  repl_env_items[pos] = (ReplEnvItem){copy, n, kind, detail, min_arity, max_arity};
   uint32_t mask = repl_env_ht_cap - 1;
   uint32_t idx = repl_fnv1a(copy, n) & mask;
   while (repl_env_ht[idx]) idx = (idx + 1) & mask;
@@ -296,15 +301,38 @@ static int repl_note_env(const char *s, uint32_t n, const char *kind, const char
   return 1;
 }
 
-static int repl_env_known(const char *s, uint32_t n) {
-  if (!repl_env_ht_cap) return 0;
+static int repl_note_env(const char *s, uint32_t n, const char *kind, const char *detail) {
+  return repl_note_env_arity(s, n, kind, detail, -1, -1);
+}
+
+static const ReplEnvItem *repl_env_find(const char *s, uint32_t n, const char *kind) {
+  if (!repl_env_ht_cap) return NULL;
   uint32_t mask = repl_env_ht_cap - 1;
   uint32_t idx = repl_fnv1a(s, n) & mask;
   for (;;) {
     uint32_t slot = repl_env_ht[idx];
-    if (!slot) return 0;
+    if (!slot) return NULL;
     ReplEnvItem *e = &repl_env_items[slot - 1];
-    if (e->name_len == n && memcmp(e->name, s, n) == 0) return 1;
+    if (e->name_len == n && memcmp(e->name, s, n) == 0 &&
+        (!kind || strcmp(e->kind, kind) == 0))
+      return e;
+    idx = (idx + 1) & mask;
+  }
+}
+
+static int repl_env_known(const char *s, uint32_t n) {
+  return repl_env_find(s, n, NULL) != NULL;
+}
+
+static int repl_global_known(const char *s, uint32_t n) {
+  if (!repl_global_ht_cap) return 0;
+  uint32_t mask = repl_global_ht_cap - 1;
+  uint32_t idx = repl_fnv1a(s, n) & mask;
+  for (;;) {
+    uint32_t slot = repl_global_ht[idx];
+    if (!slot) return 0;
+    uint32_t gi = slot - 1;
+    if (repl_global_lens[gi] == n && memcmp(repl_globals[gi], s, n) == 0) return 1;
     idx = (idx + 1) & mask;
   }
 }
@@ -433,6 +461,94 @@ static int repl_note_extern(AstNode *n) {
   return 1;
 }
 
+static int repl_is_param_type_word(const char *s, uint32_t n) {
+  return (n == 3 && (memcmp(s, "i32", 3) == 0 || memcmp(s, "i64", 3) == 0 ||
+                     memcmp(s, "u32", 3) == 0 || memcmp(s, "u64", 3) == 0 ||
+                     memcmp(s, "f32", 3) == 0 || memcmp(s, "f64", 3) == 0 ||
+                     memcmp(s, "str", 3) == 0 || memcmp(s, "dyn", 3) == 0 ||
+                     memcmp(s, "mut", 3) == 0 || memcmp(s, "i16", 3) == 0 ||
+                     memcmp(s, "u16", 3) == 0 || memcmp(s, "cap", 3) == 0)) ||
+         (n == 2 && (memcmp(s, "i8", 2) == 0 || memcmp(s, "u8", 2) == 0)) ||
+         (n == 4 && memcmp(s, "bool", 4) == 0) ||
+         (n == 6 && memcmp(s, "string", 6) == 0);
+}
+
+/* Extracts parameter names and arity from a `proc` param-list node (`AST_COMMAND` or `AST_BLOCK`). */
+static uint32_t repl_extract_proc_params(AstNode *pblk, const char **names, uint32_t *lens,
+                                         uint32_t max_names, int16_t *min_out, int16_t *max_out) {
+  if (min_out) *min_out = 0;
+  if (max_out) *max_out = 0;
+  if (!pblk) return 0;
+  AstNode *parts[64];
+  uint32_t nparts = 0;
+  if (pblk->type == AST_COMMAND) {
+    AstNode *h = pblk->data.command.head;
+    if (h && !(h->type == AST_LIT_STRING && h->data.lit_string.length == 0 &&
+               pblk->data.command.arg_count == 0)) {
+      parts[nparts++] = h;
+    }
+    for (uint32_t k = 0; k < pblk->data.command.arg_count && nparts < 64; k++)
+      parts[nparts++] = pblk->data.command.args[k];
+  } else if (pblk->type == AST_BLOCK) {
+    for (uint32_t bi = 0; bi < pblk->data.block.count && nparts < 64; bi++) {
+      AstNode *item = pblk->data.block.commands[bi];
+      if (!item) continue;
+      if (item->type == AST_COMMAND) {
+        if (item->data.command.head) parts[nparts++] = item->data.command.head;
+        for (uint32_t k = 0; k < item->data.command.arg_count && nparts < 64; k++)
+          parts[nparts++] = item->data.command.args[k];
+      } else {
+        parts[nparts++] = item;
+      }
+    }
+  } else {
+    return 0;
+  }
+  uint32_t pc = 0;
+  int variadic = 0;
+  for (uint32_t i = 0; i < nparts; i++) {
+    AstNode *tok = parts[i];
+    if (!tok) continue;
+    if (tok->type == AST_SPREAD) {
+      variadic = 1;
+      AstNode *ex = tok->data.spread.expr;
+      if (ex && ex->type == AST_LIT_STRING && names && lens && pc < max_names) {
+        names[pc] = ex->data.lit_string.value;
+        lens[pc] = ex->data.lit_string.length;
+      }
+      pc++;
+      continue;
+    }
+    if (tok->type == AST_COMMAND && i + 1 < nparts && parts[i + 1]->type == AST_LIT_STRING) {
+      i++;
+      tok = parts[i];
+    } else if (tok->type == AST_LIT_STRING && i + 1 < nparts &&
+               parts[i + 1]->type == AST_LIT_STRING &&
+               repl_is_param_type_word(tok->data.lit_string.value, tok->data.lit_string.length)) {
+      i++;
+      tok = parts[i];
+    }
+    if (tok->type == AST_LIT_STRING) {
+      const char *s = tok->data.lit_string.value;
+      uint32_t l = tok->data.lit_string.length;
+      if (l >= 2 && s[0] == '.' && s[1] == '.') {
+        variadic = 1;
+        s += 2;
+        l -= 2;
+      }
+      if (names && lens && pc < max_names) {
+        names[pc] = s;
+        lens[pc] = l;
+      }
+      pc++;
+    }
+  }
+  int16_t fixed = (int16_t)(variadic && pc > 0 ? pc - 1 : pc);
+  if (min_out) *min_out = fixed;
+  if (max_out) *max_out = variadic ? (int16_t)-1 : fixed;
+  return pc;
+}
+
 /* What a line defined, for the lines after it: each top-level `def`/`mut`/`proc` name, its
  * structs (and fields), its `ctx`/`extern` decls, and its macros (#232, #260, #291, #335).
  * Returns 1 on success, 0 on OOM. */
@@ -503,11 +619,17 @@ static int repl_note(AstNode **nodes, uint32_t count) {
     uint32_t ac = n->data.command.arg_count;
     if (hid == HEAD_EXTERN && ac >= 1 && a[0]->type == AST_LIT_STRING) {
       if (!repl_note_extern(n)) return 0;
-      if (!repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "extern"))
+      int16_t mina = -1, maxa = -1;
+      if (ac >= 2) repl_extract_proc_params(a[1], NULL, NULL, 0, &mina, &maxa);
+      if (!repl_note_env_arity(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc",
+                               "extern", mina, maxa))
         return 0;
     } else if (hid == HEAD_PROC && ac >= 1 && a[0]->type == AST_LIT_STRING) {
       if (!repl_note_global(a[0]->data.lit_string.value, a[0]->data.lit_string.length)) return 0;
-      if (!repl_note_env(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc", "proc"))
+      int16_t mina = -1, maxa = -1;
+      if (ac >= 3) repl_extract_proc_params(a[1], NULL, NULL, 0, &mina, &maxa);
+      if (!repl_note_env_arity(a[0]->data.lit_string.value, a[0]->data.lit_string.length, "proc",
+                               "proc", mina, maxa))
         return 0;
     } else if ((hid == HEAD_DEF || hid == HEAD_MUT) && ac >= 2) {
       /* a leading type annotation (`def i64 x V`) puts the name second */
@@ -749,6 +871,441 @@ uint32_t jacl_repl_ctx_refs_raw(const char *src, uint32_t slen, char *out, uint3
   }
   arena_destroy(&arena);
   return pos;
+}
+
+/* Builtin arity bounds for edit-time diagnostics (#372): max == -1 means variadic. */
+static int repl_builtin_arity(uint8_t hid, int *min_out, int *max_out) {
+  switch (hid) {
+    case HEAD_PLUS: case HEAD_STAR: case HEAD_CONCAT:
+      *min_out = 2; *max_out = -1; return 1;
+    case HEAD_MINUS:
+      *min_out = 1; *max_out = -1; return 1;
+    case HEAD_SLASH: case HEAD_PERCENT:
+    case HEAD_EQ_EQ: case HEAD_BANG_EQ: case HEAD_LT: case HEAD_GT: case HEAD_LE: case HEAD_GE:
+    case HEAD_INDEX: case HEAD_VEC_PUSH: case HEAD_MAP_HAS: case HEAD_MAP_REMOVE:
+    case HEAD_SERVICE_CALL: case HEAD_SERVICE_SEND: case HEAD_SERVICE_EVENT: case HEAD_SERVICE_SCHEMA:
+      *min_out = 2; *max_out = 2; return 1;
+    case HEAD_MAP_GET: case HEAD_SLICE: case HEAD_VEC_SLICE:
+      *min_out = 2; *max_out = 3; return 1;
+    case HEAD_MAP_SET: case HEAD_TRANSCRIPT:
+      *min_out = 3; *max_out = 3; return 1;
+    case HEAD_LENGTH: case HEAD_TYPEOF: case HEAD_TO_STRING:
+    case HEAD_ERROR_Q: case HEAD_ERROR_VAL: case HEAD_DEREF: case HEAD_ATOM:
+    case HEAD_SCHEMA_INFO: case HEAD_CAP_P: case HEAD_CAP_LABEL: case HEAD_SECRET_Q:
+    case HEAD_MAP_KEYS: case HEAD_MAP_VALS: case HEAD_AWAIT: case HEAD_CANCEL:
+    case HEAD_DONE_Q: case HEAD_SLEEP:
+      *min_out = 1; *max_out = 1; return 1;
+    case HEAD_SERVICE: case HEAD_SCHEMA:
+      *min_out = 1; *max_out = 2; return 1;
+    case HEAD_PRINT: case HEAD_EMIT:
+      *min_out = 1; *max_out = -1; return 1;
+    case HEAD_TRANSCRIPT_LINE_FULL:
+      *min_out = 5; *max_out = 6; return 1;
+    case HEAD_SET:
+      *min_out = 2; *max_out = 2; return 1;
+    case HEAD_DEF: case HEAD_MUT:
+      *min_out = 2; *max_out = 3; return 1;
+    case HEAD_WHILE:
+      *min_out = 2; *max_out = 2; return 1;
+    case HEAD_WITH_CTX:
+      *min_out = 2; *max_out = 2; return 1;
+    default:
+      return 0;
+  }
+}
+
+static int repl_is_extra_known_cmd(const char *s, uint32_t n) {
+  if (repl_is_shell_cmd(s, n)) return 1;
+  static const char *const extras[] = {
+      "open", "read-secret", "vault-put", "vault-get", "vault-list", "vault-delete",
+      "set-line-fuel", "set-line-mem", "env", "caps", "bins", "help", NULL
+  };
+  for (int i = 0; extras[i]; i++) {
+    uint32_t el = (uint32_t)strlen(extras[i]);
+    if (el == n && memcmp(s, extras[i], n) == 0) return 1;
+  }
+  return 0;
+}
+
+typedef struct {
+  const char *name;
+  uint32_t len;
+  int16_t min_arity;
+  int16_t max_arity;
+} ReplDiagLocal;
+
+typedef struct {
+  uint32_t slen;
+  char *diag_out;
+  uint32_t diag_cap;
+  uint32_t *dspan_out;
+  uint32_t max_dspans;
+  uint32_t ndspans;
+  ReplDiagLocal locals[64];
+  uint32_t nlocals;
+} ReplDiagCtx;
+
+static void repl_diag_add_local(ReplDiagCtx *dc, const char *nm, uint32_t nl,
+                                int16_t mina, int16_t maxa) {
+  if (!nm || nl == 0 || dc->nlocals >= 64) return;
+  dc->locals[dc->nlocals++] = (ReplDiagLocal){nm, nl, mina, maxa};
+}
+
+static const ReplDiagLocal *repl_diag_find_local(const ReplDiagCtx *dc, const char *nm,
+                                                 uint32_t nl) {
+  for (int i = (int)dc->nlocals - 1; i >= 0; i--) {
+    if (dc->locals[i].len == nl && memcmp(dc->locals[i].name, nm, nl) == 0)
+      return &dc->locals[i];
+  }
+  return NULL;
+}
+
+static void repl_diag_emit(ReplDiagCtx *dc, uint32_t off, uint32_t len, const char *msg) {
+  if (dc->diag_out && dc->diag_cap > 0 && dc->diag_out[0] == '\0' && msg) {
+    uint32_t ml = (uint32_t)strlen(msg);
+    if (ml >= dc->diag_cap) ml = dc->diag_cap - 1;
+    memcpy(dc->diag_out, msg, ml);
+    dc->diag_out[ml] = '\0';
+  }
+  if (dc->dspan_out && dc->ndspans < dc->max_dspans && off < dc->slen) {
+    if (len == 0) len = 1;
+    if (off + len > dc->slen) len = dc->slen - off;
+    uint32_t k = dc->ndspans * 5;
+    dc->dspan_out[k + 0] = off;
+    dc->dspan_out[k + 1] = len;
+    dc->dspan_out[k + 2] = REPL_COL_SLOT(1);
+    dc->dspan_out[k + 3] = 0;
+    dc->dspan_out[k + 4] = REPL_STY_UNDERLINE;
+    dc->ndspans++;
+  }
+}
+
+static void repl_diag_walk(ReplDiagCtx *dc, AstNode *n, int depth) {
+  if (!n || depth >= 32) return;
+  switch (n->type) {
+    case AST_BLOCK: {
+      uint32_t saved = dc->nlocals;
+      for (uint32_t i = 0; i < n->data.block.count; i++)
+        repl_diag_walk(dc, n->data.block.commands[i], depth + 1);
+      dc->nlocals = saved;
+      break;
+    }
+    case AST_INTERP_STRING:
+      for (uint32_t i = 0; i < n->data.interp_string.count; i++)
+        repl_diag_walk(dc, n->data.interp_string.segments[i], depth + 1);
+      break;
+    case AST_ERROR:
+      if (n->start.offset < dc->slen && n->data.error.message) {
+        repl_diag_emit(dc, n->start.offset, 1, n->data.error.message);
+      }
+      break;
+    case AST_SPREAD:
+      repl_diag_walk(dc, n->data.spread.expr, depth + 1);
+      break;
+    case AST_RETURN:
+      repl_diag_walk(dc, n->data.return_stmt.value, depth + 1);
+      break;
+    case AST_BREAK:
+      repl_diag_walk(dc, n->data.break_stmt.value, depth + 1);
+      break;
+    case AST_SHELL_CMD:
+      repl_diag_walk(dc, n->data.shell_cmd.head, depth + 1);
+      for (uint32_t i = 0; i < n->data.shell_cmd.arg_count; i++)
+        repl_diag_walk(dc, n->data.shell_cmd.args[i], depth + 1);
+      break;
+    case AST_DEFSTRUCT:
+      repl_diag_add_local(dc, n->data.defstruct.name, n->data.defstruct.name_len, -1, -1);
+      break;
+    case AST_DEFSCHEMA:
+      repl_diag_add_local(dc, n->data.defschema.name, n->data.defschema.name_len, -1, -1);
+      break;
+    case AST_DEFMACRO:
+      repl_diag_add_local(dc, n->data.defmacro.name, n->data.defmacro.name_len, -1, -1);
+      break;
+    case AST_CTX_DECL:
+      repl_diag_add_local(dc, n->data.ctx_decl.field_name, n->data.ctx_decl.field_name_len, -1, -1);
+      repl_diag_walk(dc, n->data.ctx_decl.default_expr, depth + 1);
+      break;
+    case AST_VAR_REF: {
+      const char *nm = n->data.var_ref.name;
+      uint32_t nl = n->data.var_ref.length;
+      if (!nm || nl == 0) break;
+      uint32_t tok_end = n->end.offset;
+      if (tok_end >= dc->slen) break; /* user is still typing this var at EOF */
+      if ((nl == 3 && (memcmp(nm, "nil", 3) == 0 || memcmp(nm, "ctx", 3) == 0 ||
+                       memcmp(nm, "env", 3) == 0)) ||
+          (nl == 4 && (memcmp(nm, "true", 4) == 0 || memcmp(nm, "argv", 4) == 0)) ||
+          (nl == 5 && memcmp(nm, "false", 5) == 0) ||
+          (nl == 2 && memcmp(nm, "it", 2) == 0))
+        break;
+      if (repl_diag_find_local(dc, nm, nl) || repl_global_known(nm, nl)) break;
+      char msg[96];
+      snprintf(msg, sizeof msg, "unknown var: $%.*s", (int)(nl < 48 ? nl : 48), nm);
+      repl_diag_emit(dc, n->start.offset, n->end.offset > n->start.offset ? n->end.offset - n->start.offset : nl + 1, msg);
+      break;
+    }
+    case AST_COMMAND: {
+      uint8_t hid = n->data.command.head_id;
+      AstNode *h = n->data.command.head;
+      AstNode **a = n->data.command.args;
+      uint32_t ac = n->data.command.arg_count;
+      int incomplete = (n->end.offset > dc->slen);
+
+      /* Special forms whose sub-syntax is not ordinary command calls. */
+      if (hid == HEAD_QUOTE || hid == HEAD_SYNTAX_QUOTE) break;
+      if (hid == HEAD_PROC) {
+        if (ac >= 3 && a[0]->type == AST_LIT_STRING) {
+          int16_t mina = -1, maxa = -1;
+          const char *pns[32];
+          uint32_t pls[32];
+          uint32_t pc = repl_extract_proc_params(a[1], pns, pls, 32, &mina, &maxa);
+          repl_diag_add_local(dc, a[0]->data.lit_string.value, a[0]->data.lit_string.length, mina, maxa);
+          uint32_t saved = dc->nlocals;
+          for (uint32_t k = 0; k < pc; k++) repl_diag_add_local(dc, pns[k], pls[k], -1, -1);
+          repl_diag_walk(dc, a[ac - 1], depth + 1);
+          dc->nlocals = saved;
+        }
+        break;
+      }
+      if (hid == HEAD_DEF || hid == HEAD_MUT) {
+        int typed = (ac >= 3 && a[0]->type == AST_LIT_STRING && a[1]->type == AST_LIT_STRING);
+        uint32_t val_i = typed ? 2 : 1;
+        if (val_i < ac) repl_diag_walk(dc, a[val_i], depth + 1);
+        AstNode *nm = typed ? a[1] : (ac >= 1 ? a[0] : NULL);
+        if (nm && nm->type == AST_LIT_STRING)
+          repl_diag_add_local(dc, nm->data.lit_string.value, nm->data.lit_string.length, -1, -1);
+        break;
+      }
+      if (hid == HEAD_SET) {
+        if (ac >= 2) repl_diag_walk(dc, a[1], depth + 1);
+        break;
+      }
+      if (hid == HEAD_FOR) {
+        if (ac >= 1) repl_diag_walk(dc, a[0], depth + 1);
+        uint32_t saved = dc->nlocals;
+        if (ac >= 3 && a[1]->type == AST_LIT_STRING) {
+          repl_diag_add_local(dc, a[1]->data.lit_string.value, a[1]->data.lit_string.length, -1, -1);
+          repl_diag_walk(dc, a[2], depth + 1);
+        } else if (ac == 2) {
+          repl_diag_walk(dc, a[1], depth + 1);
+        }
+        dc->nlocals = saved;
+        break;
+      }
+      if (hid == HEAD_MATCH) {
+        if (ac >= 1) repl_diag_walk(dc, a[0], depth + 1);
+        break;
+      }
+      if (hid == HEAD_WITH_CTX) {
+        /* a[0] is `{key val; ...}` bindings block; walk values & body. */
+        if (ac >= 1 && a[0]->type == AST_BLOCK) {
+          for (uint32_t k = 0; k < a[0]->data.block.count; k++) {
+            AstNode *b = a[0]->data.block.commands[k];
+            if (b && b->type == AST_COMMAND) {
+              for (uint32_t j = 0; j < b->data.command.arg_count; j++)
+                repl_diag_walk(dc, b->data.command.args[j], depth + 1);
+            }
+          }
+        }
+        if (ac >= 2) repl_diag_walk(dc, a[1], depth + 1);
+        break;
+      }
+      if (h && h->type == AST_LIT_STRING && h->data.lit_string.length == 1 &&
+          h->data.lit_string.value[0] == '\\') {
+        for (uint32_t i = 0; i < ac; i++) repl_diag_walk(dc, a[i], depth + 1);
+        break;
+      }
+
+      /* Count args (skipping spread check complexity if AST_SPREAD is present). */
+      int has_spread = 0;
+      for (uint32_t i = 0; i < ac; i++) {
+        if (a[i] && a[i]->type == AST_SPREAD) has_spread = 1;
+      }
+
+      if (hid != HEAD_NONE) {
+        int mina = 0, maxa = -1;
+        if (!has_spread && repl_builtin_arity(hid, &mina, &maxa)) {
+          if (maxa >= 0 && (int)ac > maxa) {
+            char msg[96];
+            const char *hn = (h && h->type == AST_LIT_STRING) ? h->data.lit_string.value : "cmd";
+            uint32_t hl = (h && h->type == AST_LIT_STRING) ? h->data.lit_string.length : 3;
+            snprintf(msg, sizeof msg, "%.*s: expected at most %d arg(s), got %u",
+                     (int)(hl < 32 ? hl : 32), hn, maxa, ac);
+            uint32_t off = h ? h->start.offset : n->start.offset;
+            uint32_t len = (h && h->end.offset > h->start.offset) ? (h->end.offset - h->start.offset) : hl;
+            repl_diag_emit(dc, off, len, msg);
+          } else if (!incomplete && (int)ac < mina) {
+            char msg[96];
+            const char *hn = (h && h->type == AST_LIT_STRING) ? h->data.lit_string.value : "cmd";
+            uint32_t hl = (h && h->type == AST_LIT_STRING) ? h->data.lit_string.length : 3;
+            snprintf(msg, sizeof msg, "%.*s: expected at least %d arg(s), got %u",
+                     (int)(hl < 32 ? hl : 32), hn, mina, ac);
+            uint32_t off = h ? h->start.offset : n->start.offset;
+            uint32_t len = (h && h->end.offset > h->start.offset) ? (h->end.offset - h->start.offset) : hl;
+            repl_diag_emit(dc, off, len, msg);
+          }
+        }
+      } else if (h && h->type == AST_LIT_STRING && h->data.lit_string.length > 0 &&
+                 h->start.offset < dc->slen) {
+        const char *hn = h->data.lit_string.value;
+        uint32_t hl = h->data.lit_string.length;
+        /* Ignore quoted string literals or tokens still being typed right at EOF. */
+        int is_quoted = (h->end.offset > h->start.offset && (h->end.offset - h->start.offset) > hl);
+        if (!is_quoted && h->end.offset < dc->slen) {
+          const ReplDiagLocal *loc = repl_diag_find_local(dc, hn, hl);
+          const ReplEnvItem *env = loc ? NULL : repl_env_find(hn, hl, NULL);
+          if (loc) {
+            if (!has_spread && loc->min_arity >= 0) {
+              if (loc->max_arity >= 0 && (int)ac > loc->max_arity) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "%.*s: expected %d arg(s), got %u",
+                         (int)(hl < 32 ? hl : 32), hn, (int)loc->max_arity, ac);
+                repl_diag_emit(dc, h->start.offset, hl, msg);
+              } else if (!incomplete && (int)ac < loc->min_arity) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "%.*s: expected at least %d arg(s), got %u",
+                         (int)(hl < 32 ? hl : 32), hn, (int)loc->min_arity, ac);
+                repl_diag_emit(dc, h->start.offset, hl, msg);
+              }
+            }
+          } else if (env) {
+            if (!has_spread && env->min_arity >= 0) {
+              if (env->max_arity >= 0 && (int)ac > env->max_arity) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "%.*s: expected %d arg(s), got %u",
+                         (int)(hl < 32 ? hl : 32), hn, (int)env->max_arity, ac);
+                repl_diag_emit(dc, h->start.offset, hl, msg);
+              } else if (!incomplete && (int)ac < env->min_arity) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "%.*s: expected at least %d arg(s), got %u",
+                         (int)(hl < 32 ? hl : 32), hn, (int)env->min_arity, ac);
+                repl_diag_emit(dc, h->start.offset, hl, msg);
+              }
+            }
+          } else if (!repl_is_extra_known_cmd(hn, hl) && !repl_global_known(hn, hl) &&
+                     !(hl == 3 && memcmp(hn, "not", 3) == 0)) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "unknown command: %.*s", (int)(hl < 48 ? hl : 48), hn);
+            repl_diag_emit(dc, h->start.offset, hl, msg);
+          }
+        }
+      } else if (h) {
+        repl_diag_walk(dc, h, depth + 1);
+      }
+
+      /* Walk arguments (skipping keyword tokens like `else` / `elif` in `if`). */
+      for (uint32_t i = 0; i < ac; i++) {
+        if (hid == HEAD_IF && a[i] && a[i]->type == AST_LIT_STRING) {
+          uint32_t al = a[i]->data.lit_string.length;
+          if ((al == 4 && memcmp(a[i]->data.lit_string.value, "else", 4) == 0) ||
+              (al == 4 && memcmp(a[i]->data.lit_string.value, "elif", 4) == 0))
+            continue;
+        }
+        repl_diag_walk(dc, a[i], depth + 1);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/* Macro-free, depth-bounded, error-recovering keystroke analyzer (#372).
+ * Auto-closes unclosed strings/delimiters at EOF so half-typed lines produce an AST without
+ * contending on `repl_compiling`, running user macros, or overflowing the 64 KiB fiber stack.
+ * Writes the first diagnostic message to `diag_out` and up to `max_dspans` underline spans to
+ * `dspan_out`; returns the number of diagnostic spans written. */
+uint32_t jacl_repl_analyze_diag_raw(const char *src, uint32_t slen, char *diag_out,
+                                    uint32_t diag_cap, uint32_t *dspan_out, uint32_t max_dspans) {
+  if (diag_out && diag_cap > 0) diag_out[0] = '\0';
+  if (!src || slen == 0) return 0;
+
+  arena_t arena = {0};
+  char *copy = (char *)arena_alloc(&arena, (size_t)slen + 1);
+  if (!copy) return 0;
+  memcpy(copy, src, slen);
+  copy[slen] = 0;
+
+  LexResult toks = lexer_lex(copy, &arena);
+  char dstack[48];
+  uint32_t dtop = 0;
+  int string_open = 0;
+  int depth_overflow = 0;
+  for (uint32_t i = 0; i < toks.count; i++) {
+    Token t = toks.tokens[i];
+    if (t.type == TOKEN_EOF) break;
+    switch (t.type) {
+      case TOKEN_LBRACKET:
+      case TOKEN_DOLLAR_BRACKET:
+      case TOKEN_INTERP_EXPR_START:
+        if (dtop >= 40) { depth_overflow = 1; break; }
+        dstack[dtop++] = ']';
+        break;
+      case TOKEN_LBRACE:
+        if (dtop >= 40) { depth_overflow = 1; break; }
+        dstack[dtop++] = '}';
+        break;
+      case TOKEN_LPAREN:
+      case TOKEN_DOLLAR_PAREN:
+        if (dtop >= 40) { depth_overflow = 1; break; }
+        dstack[dtop++] = ')';
+        break;
+      case TOKEN_RBRACKET:
+      case TOKEN_RBRACE:
+      case TOKEN_RPAREN:
+      case TOKEN_INTERP_EXPR_END:
+        if (dtop > 0) dtop--;
+        break;
+      case TOKEN_STRING_BEGIN:
+        string_open++;
+        break;
+      case TOKEN_STRING_END:
+        if (string_open > 0) string_open--;
+        break;
+      case TOKEN_ERROR:
+        if (t.payload.error_msg && memcmp(t.payload.error_msg, "unterminated", 12) == 0)
+          string_open = 1;
+        break;
+      default:
+        break;
+    }
+    if (depth_overflow) break;
+  }
+  if (depth_overflow) {
+    /* Bounded stack safety: bail cleanly without recursing into deep partial lines. */
+    arena_destroy(&arena);
+    return 0;
+  }
+
+  /* Synthesize an auto-closed buffer so partial lines still parse into an AST. */
+  size_t clen = (size_t)slen + (size_t)(string_open > 0 ? 1 : 0) + (size_t)dtop;
+  char *closed = (char *)arena_alloc(&arena, clen + 1);
+  if (!closed) { arena_destroy(&arena); return 0; }
+  memcpy(closed, src, slen);
+  size_t pos = slen;
+  if (string_open > 0) closed[pos++] = '"';
+  while (dtop > 0) closed[pos++] = dstack[--dtop];
+  closed[pos] = 0;
+
+  LexResult ctoks = lexer_lex(closed, &arena);
+  ParseResult parse = parser_parse(ctoks, &arena);
+
+  ReplDiagCtx *dc = (ReplDiagCtx *)arena_alloc(&arena, sizeof *dc);
+  if (!dc) { arena_destroy(&arena); return 0; }
+  memset(dc, 0, sizeof *dc);
+  dc->slen = slen;
+  dc->diag_out = diag_out;
+  dc->diag_cap = diag_cap;
+  dc->dspan_out = dspan_out;
+  dc->max_dspans = max_dspans;
+
+  for (uint32_t i = 0; i < parse.count; i++) {
+    repl_diag_walk(dc, parse.nodes[i], 0);
+  }
+
+  uint32_t nd = dc->ndspans;
+  arena_destroy(&arena);
+  return nd;
 }
 
 /* Analyze `src[0..slen)` for static capability footprint and fail-closed `# caps:` check (#373).

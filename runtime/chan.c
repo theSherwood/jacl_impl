@@ -377,6 +377,7 @@ JaclVal jacl_schema_info(JaclVal h) { (void)h; return chan_err("schema-info: una
 JaclVal jacl_transcript(JaclVal n, JaclVal t, JaclVal l) { (void)n; (void)t; (void)l; return chan_err("transcript: unavailable without vats"); }
 JaclVal jacl_transcript_line(JaclVal t, JaclVal x) { (void)t; (void)x; return chan_err("transcript-line: unavailable without vats"); }
 JaclVal jacl_transcript_line_full(JaclVal t, JaclVal x, JaclVal c, JaclVal st, JaclVal h) { (void)t; (void)x; (void)c; (void)st; (void)h; return chan_err("transcript-line-full: unavailable without vats"); }
+JaclVal jacl_transcript_line_full_overlay(JaclVal t, JaclVal x, JaclVal c, JaclVal st, JaclVal h, JaclVal ov) { (void)t; (void)x; (void)c; (void)st; (void)h; (void)ov; return chan_err("transcript-line-full: unavailable without vats"); }
 JaclVal jacl_transcript_overlay(JaclVal t, JaclVal b, JaclVal x, JaclVal fg, JaclVal bg, JaclVal st) { (void)t; (void)b; (void)x; (void)fg; (void)bg; (void)st; return chan_err("transcript-overlay: unavailable without vats"); }
 JaclVal jacl_transcript_block(JaclVal t, JaclVal c, JaclVal j, JaclVal s) { (void)t; (void)c; (void)j; (void)s; return chan_err("transcript-block: unavailable without vats"); }
 JaclVal jacl_transcript_output(JaclVal t, JaclVal c, JaclVal j) { (void)t; (void)c; (void)j; return chan_err("transcript-output: unavailable without vats"); }

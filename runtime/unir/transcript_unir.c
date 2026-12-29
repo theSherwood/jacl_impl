@@ -307,17 +307,18 @@ JaclVal jacl_transcript_line(JaclVal t, JaclVal text) {
  * Sets the typed line with cursor byte offset (#250), syntax highlight spans (#231: flat vec of
  * 5 ints [start, len, fg, bg, style] per span, or nil), and optional completion hint (#239: map
  * {"start", "len", "selected", "candidates": vec<string>}, or nil). */
-JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
-                                  JaclVal hint) {
+static JaclVal transcript_line_full_impl(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                         JaclVal hint, JaclVal overlay) {
   int64_t cur = 0;
   if (!jaclrt_is_string(text)) return chan_err("transcript-line-full: the line is not a string");
   if (!jacl_int_val_checked(cursor, &cur) || cur < 0)
     return chan_err("transcript-line-full: cursor must be a non-negative integer");
-  JACL_KEEP(keep, 5);
+  JACL_KEEP(keep, 6);
   keep[0] = text;
   keep[1] = styles;
   keep[2] = hint;
   keep[4] = JACL_NIL;
+  keep[5] = overlay;
   uint32_t n = jacl_str_len(keep[0]);
   int32_t cap = (int32_t)n + 1;
   keep[3] = fb_alloc_nd(1, 1, &cap);
@@ -374,15 +375,58 @@ JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclV
     }
   }
 
+  /* Optional right-aligned diagnostic/status overlay (#372, unir#798): string or
+   * [map "text" <str> "fg" <u32> "bg" <u32> "style" <u32>]. */
+  char ov_buf[256];
+  uint64_t ov_len = 0;
+  uint32_t ov_fg = UNIR_COLOR_SLOT(1);
+  uint32_t ov_bg = 0;
+  uint32_t ov_sty = UNIR_STYLE_FAINT;
+  if (jaclrt_is_string(keep[5])) {
+    int64_t tl = transcript_str(keep[5], ov_buf, sizeof ov_buf);
+    if (tl > 0) ov_len = (uint64_t)tl;
+  } else if (jaclrt_type_index(keep[5]) == 0x07) {
+    JaclVal tv = jacl_map_get(keep[5], jacl_str_new("text", 4));
+    if (jaclrt_is_string(tv)) {
+      int64_t tl = transcript_str(tv, ov_buf, sizeof ov_buf);
+      if (tl > 0) ov_len = (uint64_t)tl;
+    }
+    int64_t iv = 0;
+    if (jacl_int_val_checked(jacl_map_get(keep[5], jacl_str_new("fg", 2)), &iv) && iv >= 0)
+      ov_fg = (uint32_t)iv;
+    if (jacl_int_val_checked(jacl_map_get(keep[5], jacl_str_new("bg", 2)), &iv) && iv >= 0)
+      ov_bg = (uint32_t)iv;
+    if (jacl_int_val_checked(jacl_map_get(keep[5], jacl_str_new("style", 5)), &iv) && iv >= 0)
+      ov_sty = (uint32_t)iv;
+  }
+
   JaclVal err = JACL_NIL;
   JaclTranscript *x = transcript_take(t, "transcript-line-full", &err);
   if (!x) JACL_KEEP_RETURN(keep, err);
+  unir_line_overlay ov = {
+      .text = (const uint8_t *)ov_buf,
+      .len = ov_len,
+      .fg = ov_fg,
+      .bg = ov_bg,
+      .style = ov_sty,
+  };
   unir_vat *vat = vat_take();
-  int64_t r = unir_transcript_line_full(vat, x->t, (const uint8_t *)b, n, (uint64_t)cur, sbuf, sn,
-                                        h_start, h_len, h_sel, (const uint8_t *)cbuf, clen);
+  int64_t r = unir_transcript_line_full_overlay(
+      vat, x->t, (const uint8_t *)b, n, (uint64_t)cur, sbuf, sn, h_start, h_len, h_sel,
+      (const uint8_t *)cbuf, clen, ov_len > 0 ? &ov : 0);
   vat_give();
   JACL_KEEP_RETURN(keep,
                    transcript_done(x, r < 0 ? transcript_err("transcript-line-full", r) : JACL_NIL));
+}
+
+JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                  JaclVal hint) {
+  return transcript_line_full_impl(t, text, cursor, styles, hint, JACL_NIL);
+}
+
+JaclVal jacl_transcript_line_full_overlay(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                          JaclVal hint, JaclVal overlay) {
+  return transcript_line_full_impl(t, text, cursor, styles, hint, overlay);
 }
 
 /* [transcript-overlay T BLOCK TEXT FG BG STYLE] (#240) */
@@ -1117,9 +1161,9 @@ static int32_t conn_slot_of(JaclVal v) {
 
 static unir_schema *conn_resolve_schema(JaclVal sv, unir_schema **owned) {
   *owned = 0;
-  if (jaclrt_is_i32(sv)) {
-    int32_t i = jaclrt_as_i32(sv);
-    return i >= 0 && (uint32_t)i < JACL_SCHEMAS ? jacl_schemas[i] : 0;
+  int32_t cap_i = jacl_cap_slot(sv, JACL_CAP_SCHEMA);
+  if (cap_i >= 0 && (uint32_t)cap_i < JACL_SCHEMAS) {
+    return jacl_schemas[cap_i];
   }
   if (jaclrt_type_index(sv) == 0x1E && fb_ndims(sv) == 1 && fb_esize(fb_code(sv)) == 1) {
     unir_schema *s = unir_schema_new((const uint8_t *)fb_data(sv), (uint64_t)fb_outer(sv));
@@ -1128,9 +1172,9 @@ static unir_schema *conn_resolve_schema(JaclVal sv, unir_schema **owned) {
   }
   if (jaclrt_type_index(sv) == 0x07) {
     JaclVal slot = jacl_schema(sv);
-    if (jaclrt_is_i32(slot)) {
-      int32_t i = jaclrt_as_i32(slot);
-      return i >= 0 && (uint32_t)i < JACL_SCHEMAS ? jacl_schemas[i] : 0;
+    int32_t i = jacl_cap_slot(slot, JACL_CAP_SCHEMA);
+    if (i >= 0 && (uint32_t)i < JACL_SCHEMAS) {
+      return jacl_schemas[i];
     }
   }
   return 0;

@@ -561,6 +561,8 @@ JaclVal jacl_transcript(JaclVal name, JaclVal t, JaclVal line); /* [transcript N
 JaclVal jacl_transcript_line(JaclVal t, JaclVal text);
 JaclVal jacl_transcript_line_full(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
                                   JaclVal hint);
+JaclVal jacl_transcript_line_full_overlay(JaclVal t, JaclVal text, JaclVal cursor, JaclVal styles,
+                                          JaclVal hint, JaclVal overlay);
 JaclVal jacl_transcript_overlay(JaclVal t, JaclVal block, JaclVal text, JaclVal fg, JaclVal bg,
                                 JaclVal style);
 JaclVal jacl_transcript_block(JaclVal t, JaclVal command, JaclVal job, JaclVal schema);
