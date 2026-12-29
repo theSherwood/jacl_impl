@@ -25,7 +25,6 @@ typedef enum {
   AST_INTERP_STRING, /* interpolated string: "hello $name" */
   AST_USE,           /* use "path" binding OR use "path" {name1, name2} */
   AST_DEFSTRUCT,     /* defstruct Name [field :type] ... */
-  AST_DEFSCHEMA,     /* schema Name {fields} / schema Name [sum {variants}] / schema Name Type */
   AST_DEFMACRO,      /* defmacro name {params} {body} */
   AST_QUOTE,         /* quote <expr> — unevaluated syntax */
   AST_SYNTAX_QUOTE,  /* syntax-quote <expr> — template with unquote holes */
@@ -39,7 +38,8 @@ typedef enum {
   AST_SPREAD,        /* ..expr spread in command args */
   AST_SHELL_CMD,     /* !cmd args... external shell command */
   AST_CTX_DECL,      /* ctx [mut] Type name = default_expr */
-  AST_ERROR          /* parse error with recovery */
+  AST_ERROR,         /* parse error with recovery */
+  AST_DEFSCHEMA      /* schema Name {fields} / [sum {variants}] / Type (#371) */
 } AstNodeType;
 
 /* -------------------------------------------------------------------------

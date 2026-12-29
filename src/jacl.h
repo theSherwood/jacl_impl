@@ -168,7 +168,6 @@ typedef enum {
   AST_INTERP_STRING,
   AST_USE,
   AST_DEFSTRUCT,
-  AST_DEFSCHEMA,
   AST_DEFMACRO,
   AST_QUOTE,
   AST_SYNTAX_QUOTE,
@@ -182,7 +181,8 @@ typedef enum {
   AST_SPREAD,
   AST_SHELL_CMD,
   AST_CTX_DECL,
-  AST_ERROR
+  AST_ERROR,
+  AST_DEFSCHEMA
 } AstNodeType;
 
 /* HeadId — interned identifier for well-known command head names.
