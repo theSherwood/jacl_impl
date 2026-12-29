@@ -296,6 +296,46 @@ AstNode* parser__parse_atom(Parser* p) {
       node->data.var_ref.length = tok->length - 1; /* exclude '$' */
       return node;
     }
+    case TOKEN_CTX_VAR: {
+      /* $$field → [. $ctx "field"] (#369) */
+      parser__advance(p);
+      SourcePos s = parser__token_start(tok);
+      SourcePos e = parser__token_end(tok);
+      AstNode* ctx_ref = ast_alloc(p->arena);
+      ctx_ref->type = AST_VAR_REF;
+      ctx_ref->start = s;
+      ctx_ref->end   = e;
+      ctx_ref->data.var_ref.name   = "ctx";
+      ctx_ref->data.var_ref.length = 3;
+
+      AstNode* field_lit = ast_alloc(p->arena);
+      field_lit->type = AST_LIT_STRING;
+      field_lit->start = s;
+      field_lit->end   = e;
+      field_lit->data.lit_string.value  = tok->payload.text;
+      field_lit->data.lit_string.length = tok->length - 2; /* exclude '$$' */
+
+      AstNode* dot_head = ast_alloc(p->arena);
+      dot_head->type = AST_LIT_STRING;
+      dot_head->start = s;
+      dot_head->end   = e;
+      dot_head->data.lit_string.value  = ".";
+      dot_head->data.lit_string.length = 1;
+
+      AstNode** args = ast_alloc_array(p->arena, 2);
+      args[0] = ctx_ref;
+      args[1] = field_lit;
+
+      AstNode* node = ast_alloc(p->arena);
+      node->type  = AST_COMMAND;
+      node->start = s;
+      node->end   = e;
+      node->data.command.head      = dot_head;
+      node->data.command.head_id   = HEAD_DOT;
+      node->data.command.args      = args;
+      node->data.command.arg_count = 2;
+      return node;
+    }
     case TOKEN_CARET_WORD: {
       /* ^identifier — only valid inside syntax-quote. Produces a
          var-ref AST node flagged as caret so hygiene stamping skips
@@ -552,6 +592,36 @@ AstNode* parser__maybe_arrow_access(Parser* p, AstNode* expr) {
       rhs->data.var_ref.name   = rhs_tok->payload.text;
       rhs->data.var_ref.length = rhs_tok->length - 1;
       rhs_end = rhs->end;
+    } else if (rhs_tok->type == TOKEN_CTX_VAR) {
+      /* Dynamic access with $ctx field index: $buf->$$idx */
+      parser__advance(p);
+      SourcePos ts = parser__token_start(rhs_tok);
+      SourcePos te = parser__token_end(rhs_tok);
+      AstNode* dh = ast_alloc(p->arena);
+      dh->type = AST_LIT_STRING;
+      dh->start = ts; dh->end = te;
+      dh->data.lit_string.value = ".";
+      dh->data.lit_string.length = 1;
+      AstNode* cv = ast_alloc(p->arena);
+      cv->type = AST_VAR_REF;
+      cv->start = ts; cv->end = te;
+      cv->data.var_ref.name = "ctx";
+      cv->data.var_ref.length = 3;
+      AstNode* fn = ast_alloc(p->arena);
+      fn->type = AST_LIT_STRING;
+      fn->start = ts; fn->end = te;
+      fn->data.lit_string.value = rhs_tok->payload.text;
+      fn->data.lit_string.length = rhs_tok->length - 2;
+      AstNode** da = (AstNode**)arena_alloc(p->arena, 2 * sizeof(AstNode*));
+      da[0] = cv; da[1] = fn;
+      rhs = ast_alloc(p->arena);
+      rhs->type = AST_COMMAND;
+      rhs->start = ts; rhs->end = te;
+      rhs->data.command.head = dh;
+      rhs->data.command.args = da;
+      rhs->data.command.arg_count = 2;
+      rhs->data.command.head_id = HEAD_DOT;
+      rhs_end = te;
     } else {
       return parser__error(p, "expected field name, integer index, or "
                               "$var dynamic index after '->'", arrow);
@@ -719,6 +789,7 @@ AstNode* parser__parse_expr(Parser* p) {
     case TOKEN_STRING:
     case TOKEN_OPERATOR:
     case TOKEN_VAR:
+    case TOKEN_CTX_VAR:
     case TOKEN_CARET_WORD:
     /* New operator tokens */
     case TOKEN_PIPE:
@@ -2041,7 +2112,7 @@ static AstNode* parser__parse_shell_cmd(Parser* p, int in_brackets) {
   Token* cmd_tok = parser__peek(p);
   if (cmd_tok->type != TOKEN_WORD && cmd_tok->type != TOKEN_STRING &&
       cmd_tok->type != TOKEN_STRING_BEGIN && cmd_tok->type != TOKEN_VAR &&
-      cmd_tok->type != TOKEN_DOLLAR_BRACKET) {
+      cmd_tok->type != TOKEN_CTX_VAR && cmd_tok->type != TOKEN_DOLLAR_BRACKET) {
     return parser__error(p, "expected command name after '!'", cmd_tok);
   }
 
@@ -2390,6 +2461,45 @@ AstNode* parser__parse_interp_string(Parser* p) {
       var->data.var_ref.name = tok->payload.text;
       var->data.var_ref.length = tok->length - 1; /* exclude $ */
       parser__arr_push(&segments, var);
+    }
+    else if (tok->type == TOKEN_INTERP_CTX_VAR) {
+      parser__advance(p);
+      SourcePos s = parser__token_start(tok);
+      SourcePos e = parser__token_end(tok);
+      AstNode* ctx_ref = ast_alloc(p->arena);
+      ctx_ref->type = AST_VAR_REF;
+      ctx_ref->start = s;
+      ctx_ref->end = e;
+      ctx_ref->data.var_ref.name = "ctx";
+      ctx_ref->data.var_ref.length = 3;
+
+      AstNode* field_lit = ast_alloc(p->arena);
+      field_lit->type = AST_LIT_STRING;
+      field_lit->start = s;
+      field_lit->end = e;
+      field_lit->data.lit_string.value = tok->payload.text;
+      field_lit->data.lit_string.length = tok->length - 2; /* exclude $$ */
+
+      AstNode* dot_head = ast_alloc(p->arena);
+      dot_head->type = AST_LIT_STRING;
+      dot_head->start = s;
+      dot_head->end = e;
+      dot_head->data.lit_string.value = ".";
+      dot_head->data.lit_string.length = 1;
+
+      AstNode** args = ast_alloc_array(p->arena, 2);
+      args[0] = ctx_ref;
+      args[1] = field_lit;
+
+      AstNode* node = ast_alloc(p->arena);
+      node->type = AST_COMMAND;
+      node->start = s;
+      node->end = e;
+      node->data.command.head = dot_head;
+      node->data.command.head_id = HEAD_DOT;
+      node->data.command.args = args;
+      node->data.command.arg_count = 2;
+      parser__arr_push(&segments, node);
     }
     else if (tok->type == TOKEN_INTERP_EXPR_START) {
       SourcePos cmd_start = parser__token_start(tok);

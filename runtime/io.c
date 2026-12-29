@@ -133,9 +133,49 @@ JaclVal jacl_read_line(void) {
   }
 }
 
+/* Dispatch a file operation through `$ctx->fs` when explicitly bound (#369).
+ * Returns 0 when `$ctx->fs` is unset (use default fscap / VFS).
+ * When set: nil/false denies the op; a map looks up a handler closure by op name (e.g.
+ * "read-file", "write-file", "list-dir"); a closure is invoked with (op, args...). */
+static int jacl_ctx_fs_dispatch(const char *op, uint32_t op_len, uint32_t argc,
+                                const JaclVal *argv, JaclVal *out) {
+  JaclVal ov;
+  if (!jacl_ctx_cap_lookup("fs", 2, &ov)) return 0;
+  if (jaclrt_is_error(ov)) { *out = ov; return 1; }
+  if (jaclrt_is_nil(ov) || (jaclrt_is_bool(ov) && !jaclrt_as_bool(ov))) {
+    *out = jacl_error_new(jacl_str_new("fs: denied by $ctx", 18));
+    return 1;
+  }
+  if (jaclrt_type_index(ov) == 0x07) {
+    JaclVal k = jacl_str_new(op, op_len);
+    if (!jacl_map_has(ov, k)) {
+      *out = jacl_error_new(jacl_str_new("fs: op not supported by $ctx->fs", 32));
+      return 1;
+    }
+    JaclVal fn = jacl_map_get(ov, k);
+    if (jaclrt_is_nil(fn) || (jaclrt_is_bool(fn) && !jaclrt_as_bool(fn))) {
+      *out = jacl_error_new(jacl_str_new("fs: op denied by $ctx->fs", 25));
+      return 1;
+    }
+    *out = jacl_closure_invoke(fn, argc, argv);
+    return 1;
+  }
+  if (jaclrt_type_index(ov) == 0x08) {
+    JaclVal call_args[3];
+    call_args[0] = jacl_str_new(op, op_len);
+    for (uint32_t i = 0; i < argc && i < 2; i++) call_args[i + 1] = argv[i];
+    *out = jacl_closure_invoke(ov, argc + 1, call_args);
+    return 1;
+  }
+  *out = jacl_error_new(jacl_str_new("fs: $ctx->fs must be a map, proc/closure, or nil", 48));
+  return 1;
+}
+
 JaclVal jacl_read_file(JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (!jaclrt_is_string(path)) return jaclrt_error();
+  JaclVal fs_res;
+  if (jacl_ctx_fs_dispatch("read-file", 9, 1, &path, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_read_file(path);
   JaclVal v = jacl_map_get(jacl_vfs_map(), path);
   if (jaclrt_is_nil(v)) return jaclrt_error();   /* no such file → error (try/catch-able) */
@@ -148,6 +188,8 @@ JaclVal jacl_write_file(JaclVal content, JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (jaclrt_is_secret(content)) return jaclrt_error();
   if (!jaclrt_is_string(path) || !jaclrt_is_string(content)) return jaclrt_error();
+  JaclVal fs_args[2] = {content, path}, fs_res;
+  if (jacl_ctx_fs_dispatch("write-file", 10, 2, fs_args, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_write_file(content, path);
   if (!jacl_vfs_parent_ok(path)) return jaclrt_error();
   for (;;) {
@@ -162,6 +204,8 @@ JaclVal jacl_append_file(JaclVal content, JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (jaclrt_is_secret(content)) return jaclrt_error();
   if (!jaclrt_is_string(path) || !jaclrt_is_string(content)) return jaclrt_error();
+  JaclVal fs_args[2] = {content, path}, fs_res;
+  if (jacl_ctx_fs_dispatch("append-file", 11, 2, fs_args, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_append_file(content, path);
   for (;;) {
     JaclVal seen = jacl_root_peek(&jacl_vfs), map = jacl_root_map(seen);
@@ -190,6 +234,8 @@ static int jacl_vfs_is_dir(JaclVal path) {
 JaclVal jacl_delete_file(JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (!jaclrt_is_string(path)) return jaclrt_error();
+  JaclVal fs_res;
+  if (jacl_ctx_fs_dispatch("delete-file", 11, 1, &path, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_delete_file(path);
   for (;;) {
     JaclVal seen = jacl_root_peek(&jacl_vfs), map = jacl_root_map(seen);
@@ -202,6 +248,8 @@ JaclVal jacl_delete_file(JaclVal path) {
 JaclVal jacl_file_exists(JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (!jaclrt_is_string(path)) return jaclrt_error();
+  JaclVal fs_res;
+  if (jacl_ctx_fs_dispatch("file-exists?", 12, 1, &path, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_file_exists(path);
   if (!jaclrt_is_nil(jacl_map_get(jacl_vfs_map(), path))) return jaclrt_bool(1);
   return jaclrt_bool(jacl_vfs_is_dir(path));
@@ -219,6 +267,8 @@ JaclVal jacl_file_info_map(int64_t size, int dir) {
 JaclVal jacl_file_info(JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (!jaclrt_is_string(path)) return jaclrt_error();
+  JaclVal fs_res;
+  if (jacl_ctx_fs_dispatch("file-info", 9, 1, &path, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_file_info(path);
   JaclVal v = jacl_map_get(jacl_vfs_map(), path);
   if (!jaclrt_is_nil(v)) return jacl_file_info_map(jacl_str_len(v), 0);
@@ -232,6 +282,8 @@ JaclVal jacl_file_info(JaclVal path) {
 JaclVal jacl_list_dir(JaclVal path) {
   if (jaclrt_is_error(path)) return path;
   if (!jaclrt_is_string(path)) return jaclrt_error();
+  JaclVal fs_res;
+  if (jacl_ctx_fs_dispatch("list-dir", 8, 1, &path, &fs_res)) return fs_res;
   if (jacl_fs_granted()) return jacl_fscap_list_dir(path);
   if (!jacl_vfs_is_dir(path)) return jaclrt_error();
   char prefix[8];

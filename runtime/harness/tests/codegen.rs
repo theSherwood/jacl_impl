@@ -3097,6 +3097,26 @@ fn syntax_tour_runs_clean_on_temen() {
     );
 }
 
+const CTX_SHORTHAND_JACL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../test/jacl/ctx_shorthand_and_caps.jacl"
+);
+
+#[test]
+fn ctx_shorthand_and_caps_runs_clean_on_temen() {
+    let (ret, stdout) = run_jacl_file(CTX_SHORTHAND_JACL);
+    assert!(
+        !is_jacl_error(ret),
+        "ctx_shorthand_and_caps.jacl returned a JACL error (0x{:016x})",
+        ret as u64
+    );
+    assert!(
+        stdout.is_empty(),
+        "ctx_shorthand_and_caps.jacl must not print; got: {:?}",
+        String::from_utf8_lossy(&stdout)
+    );
+}
+
 const PANE_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/pane.jacl");
 
 /// The scripted terminal for `pane.jacl`: each step's keys, typed once the terminal has been sent

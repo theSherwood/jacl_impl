@@ -25,8 +25,19 @@ static int64_t jacl_clock_now_ns(void) {
 #endif
 }
 
-/* `[clock]` — nanoseconds since the host's epoch. */
+/* `[clock]` — nanoseconds since the host's epoch (overridable/attenuable via `$ctx->clock`, #369). */
 JaclVal jacl_clock(void) {
+  JaclVal ov;
+  if (jacl_ctx_cap_lookup("clock", 5, &ov)) {
+    if (jaclrt_is_error(ov)) return ov;
+    if (jaclrt_is_nil(ov) || (jaclrt_is_bool(ov) && !jaclrt_as_bool(ov))) {
+      return jacl_error_new(jacl_str_new("clock: denied by $ctx", 21));
+    }
+    if (jaclrt_type_index(ov) == 0x08) {
+      return jacl_closure_invoke(ov, 0, NULL);
+    }
+    return ov;
+  }
   int64_t ns = jacl_clock_now_ns();
   if (ns < 0) return jacl_error_new(jacl_str_new("clock: no clock granted", 23));
   return jacl_i64_box(ns);

@@ -65,6 +65,18 @@ JaclVal jacl_exec_capture(JaclVal argv) {
     ab[alen++] = 0;
   }
 
+  JaclVal ov;
+  if (jacl_ctx_cap_lookup("exec", 4, &ov)) {
+    if (jaclrt_is_error(ov)) return ov;
+    if (jaclrt_is_nil(ov) || (jaclrt_is_bool(ov) && !jaclrt_as_bool(ov))) {
+      return jacl_error_new(jacl_str_new("exec: denied by $ctx", 20));
+    }
+    if (jaclrt_type_index(ov) == 0x08) {
+      return jacl_closure_invoke(ov, 1, &argv);
+    }
+    return jacl_error_new(jacl_str_new("exec: $ctx->exec must be a proc/closure or nil", 46));
+  }
+
   int h = jacl_exec_h();
   if (h < 0) return jaclrt_error();
 

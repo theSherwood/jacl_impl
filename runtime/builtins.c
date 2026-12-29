@@ -1054,6 +1054,16 @@ JaclVal jacl_ctx_set_field(JaclVal name, JaclVal v) {
   jacl_ctx_cur = jacl_map_set(jacl_ctx_get(), name, v);
   return v;
 }
+/* Look up an explicitly bound capability key in `$ctx` (#369).
+ * Returns 0 when `$ctx` is empty or the key is absent (fall back to the vat's default host cap).
+ * Returns 1 and writes `*out` when explicitly bound (nil/false = attenuated/denied; closure/map = override). */
+int jacl_ctx_cap_lookup(const char *name, uint32_t len, JaclVal *out) {
+  if (jaclrt_is_nil(jacl_ctx_cur)) return 0;
+  JaclVal k = jacl_str_new(name, len);
+  if (!jacl_map_has(jacl_ctx_cur, k)) return 0;
+  *out = jacl_map_get(jacl_ctx_cur, k);
+  return 1;
+}
 
 /* ---- module globals — top-level def/mut names visible from any proc/closure ----
  * A persistent map keyed by name; like $ctx, the global holds a heap value so it is a GC
@@ -2011,7 +2021,15 @@ static JaclVal jacl_caps_collect(int bins_only) {
 }
 
 JaclVal jacl_caps(void) { return jacl_caps_collect(0); }
-JaclVal jacl_bins(void) { return jacl_caps_collect(1); }
+JaclVal jacl_bins(void) {
+  JaclVal ov;
+  if (jacl_ctx_cap_lookup("bin", 3, &ov)) {
+    if (jaclrt_is_error(ov)) return ov;
+    if (jaclrt_is_nil(ov) || (jaclrt_is_bool(ov) && !jaclrt_as_bool(ov))) return jacl_map_empty();
+    if (jaclrt_type_index(ov) == 0x07) return ov;
+  }
+  return jacl_caps_collect(1);
+}
 
 JaclVal jacl_cap_label(JaclVal cap) {
   int32_t handle = -1;

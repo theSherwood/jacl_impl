@@ -467,6 +467,13 @@ static int repl_note(AstNode **nodes, uint32_t count) {
     }
     if (n->type == AST_CTX_DECL) {
       if (!repl_note_ctx_decl(n)) return 0;
+      const char *det = "ctx";
+      if (n->data.ctx_decl.type_name && n->data.ctx_decl.type_name_len > 0) {
+        char *tc = repl_arena_strdup(n->data.ctx_decl.type_name, n->data.ctx_decl.type_name_len);
+        if (tc) det = tc;
+      }
+      if (!repl_note_env(n->data.ctx_decl.field_name, n->data.ctx_decl.field_name_len, "ctx", det))
+        return 0;
       continue;
     }
     if (n->type == AST_DEFMACRO) {
@@ -624,6 +631,8 @@ uint32_t jacl_repl_analyze_raw(const char *src, uint32_t slen, uint32_t *spans_o
         break;
       case TOKEN_VAR:
       case TOKEN_INTERP_VAR:
+      case TOKEN_CTX_VAR:
+      case TOKEN_INTERP_CTX_VAR:
         fg = REPL_COL_SLOT(6);
         break;
       case TOKEN_INT:
@@ -831,6 +840,7 @@ static int repl_name_in_list(const char *const *names, const uint32_t *lens, uin
 static int repl_typecheck_line(ReplLine *ln, AstNode **nodes, uint32_t count) {
   static const char *const builtin_ctx[] = {
     "out", "in", "store", "mount", "vault", "pane", "env",
+    "clock", "entropy", "fs", "exec", "bin", "resolver",
     "line_fuel", "line_mem", "fuel", "mem",
   };
   const uint32_t nbuiltin_ctx = (uint32_t)(sizeof builtin_ctx / sizeof builtin_ctx[0]);
