@@ -222,6 +222,7 @@ typedef enum {
   HEAD_AS_SLICE, HEAD_SLICE_LEN, HEAD_SLICE_GET, HEAD_SLICE_SET,
   HEAD_OUTPUT, HEAD_FRAME_VIEW,
   HEAD_SCHEMA_OF, HEAD_SCHEMA_DESC,
+  HEAD_SCHEMA_INFO, HEAD_CAP_P,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -290,6 +291,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "caps", 4) == 0) return HEAD_CAPS;
       if (memcmp(s, "bins", 4) == 0) return HEAD_BINS;
       if (memcmp(s, "find", 4) == 0) return HEAD_STR_FIND;
+      if (memcmp(s, "cap?", 4) == 0) return HEAD_CAP_P;
       return HEAD_NONE;
     case 5:
       if (memcmp(s, "while", 5) == 0) return HEAD_WHILE;
@@ -470,6 +472,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-present", 11) == 0) return HEAD_TUI_PRESENT;
       if (memcmp(s, "clear-taint", 11) == 0) return HEAD_CLEAR_TAINT;
       if (memcmp(s, "schema-desc", 11) == 0) return HEAD_SCHEMA_DESC;
+      if (memcmp(s, "schema-info", 11) == 0) return HEAD_SCHEMA_INFO;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;

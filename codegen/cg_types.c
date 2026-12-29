@@ -1305,6 +1305,8 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       {HEAD_SERVICE_EVENT, "jacl_service_event", 2},
       {HEAD_SERVICE_SEND, "jacl_service_send", 2},
       {HEAD_SERVICE_SCHEMA, "jacl_service_schema", 2},
+      {HEAD_SCHEMA_INFO, "jacl_schema_info", 1},
+      {HEAD_CAP_P,      "jacl_cap_p",      1},
       {HEAD_MUX,        "jacl_mux",        1},
       {HEAD_MUX,        "jacl_mux_n",      2},
       {HEAD_MUX,        "jacl_mux_opts",   3},

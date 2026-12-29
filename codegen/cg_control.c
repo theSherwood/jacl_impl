@@ -2021,20 +2021,23 @@ static IrVal compile_shell_stages(Cx *cx, AstNode *node) {
     node = node->data.command.args[1];
   }
   if (cx->failed) return 0;
+  int pin_stages = pin_push(cx, stages);
   IrVal empty[] = {cx->sp};
   IrVal argv = emit_rt_call(cx, "jacl_vec_empty", empty, 1);
-  IrVal headv = compile_expr(cx, node->data.shell_cmd.head);
-  if (cx->failed) return 0;
+  IrVal headv = compile_elem_pinned(cx, node->data.shell_cmd.head, &argv);
+  if (cx->failed) { pin_drop(cx, pin_stages); return 0; }
   { IrVal a[] = {cx->sp, argv, headv}; argv = emit_rt_call(cx, "jacl_vec_push", a, 3); }
   for (uint32_t i = 0; i < node->data.shell_cmd.arg_count; i++) {
     /* `..$args` splices the vector's elements, one argument each. */
     AstNode *an = node->data.shell_cmd.args[i];
     int spread = an->type == AST_SPREAD;
     IrVal e = compile_elem_pinned(cx, spread ? an->data.spread.expr : an, &argv);
-    if (cx->failed) return 0;
+    if (cx->failed) { pin_drop(cx, pin_stages); return 0; }
     IrVal a[] = {cx->sp, argv, e};
     argv = emit_rt_call(cx, spread ? "jacl_vec_concat" : "jacl_vec_push", a, 3);
   }
+  stages = pin_get(cx, pin_stages);
+  pin_drop(cx, pin_stages);
   IrVal a[] = {cx->sp, stages, argv};
   return emit_rt_call(cx, "jacl_vec_push", a, 3);
 }

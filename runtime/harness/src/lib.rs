@@ -518,6 +518,7 @@ pub fn program_uses_unir(program: &temen_ir::Module) -> bool {
         "jacl_chan_",
         "jacl_pipe",
         "jacl_service",
+        "jacl_schema",
         "jacl_mux",
         "jacl_job",
         "jacl_transcript",

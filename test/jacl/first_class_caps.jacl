@@ -1,0 +1,33 @@
+## First-class capability handles (`cap?`), mock closure dispatch, and fail-closed
+## integer rejection (#370).
+
+ctx dyn store $nil
+ctx dyn pane $nil
+
+## Non-cap values report false for cap?
+assert [not [cap? 42]]
+assert [not [cap? $nil]]
+assert [not [cap? "store"]]
+assert [not [cap? [map "a" 1]]]
+
+## Raw integer handles fail closed in service-call, service-send, service-event, schema-info
+assert [error? [service-call 0 [map "Head" "x"]]]
+assert [error? [service-send 0 [map "show" "x"]]]
+assert [error? [service-event 0 $false]]
+assert [error? [schema-info 0]]
+assert [error? [schema-info "not-a-cap"]]
+
+## Mock closure dispatch in service-call / service-send via with-ctx + $$cap
+def got [with-ctx {store [\ map "Mocked" $it]} {
+  service-call $$store [map "Head" "notes"]
+}]
+assert [not [error? $got]]
+assert [== [map-get $got "Mocked"] [map "Head" "notes"]]
+
+def sent [with-ctx {pane [\ map "Ack" $it]} {
+  service-send $$pane [map "prompt" "hi"]
+}]
+assert [not [error? $sent]]
+assert [== [map-get $sent "Ack"] [map "prompt" "hi"]]
+
+print "ok"

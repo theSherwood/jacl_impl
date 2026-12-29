@@ -294,16 +294,24 @@ void unir_service_close(unir_vat *vat, unir_service *s);
  * entry 0, so a shell can show what the entry carries as a transcript block typed as the service
  * sent it (decision #282.5). NULL if there is no such entry; else unir_schema_free it. */
 unir_schema *unir_service_schema(const unir_service *s, const uint8_t *name, uint64_t len);
+/* Read-only reflection (#798): encodes `s`'s agreed ConnectionSchema (`types` and `substreams`)
+ * as a runtime value frame of `s`'s value schema, copied into `out` if it fits `cap`. Returns
+ * its length either way so callers can size a buffer and retry; negative error on failure. */
+int64_t unir_service_describe(const unir_service *s, uint8_t *out, uint64_t cap);
 
 /* A runtime's values as schemas and messages (issue #160), converted by structure as a
  * service's are; `values` is the runtime's value schema. unir_schema_from_value: the
  * connection schema the value frame `frame` describes, as the meta-schema's ConnectionSchema
  * (`types`, each a Type variant such as "text" or {"struct": {name, fields}}, and `substreams`,
- * each {name, type, profile, class}); NULL if it is not a valid one. unir_value_message: the
+ * each {name, type, profile, class}); NULL if it is not a valid one. unir_schema_describe
+ * (#798): the symmetric inverse, encoding `schema`'s ConnectionSchema as a runtime value frame
+ * of `values` into `out` if it fits `cap` (returns length either way). unir_value_message: the
  * value as a message of `schema`'s entry `entry`, copied to `out` if it fits `cap`; returns its
  * length either way, UNIR_EMISMATCH if it does not fit the type, or UNIR_EINVALID. */
 unir_schema *unir_schema_from_value(const unir_schema *values, const uint8_t *frame,
                                     uint64_t len);
+int64_t unir_schema_describe(const unir_schema *values, const unir_schema *schema, uint8_t *out,
+                             uint64_t cap);
 int64_t unir_value_message(const unir_schema *values, const uint8_t *frame, uint64_t len,
                            const unir_schema *schema, uint32_t entry, uint8_t *out,
                            uint64_t cap);
@@ -338,6 +346,16 @@ int64_t unir_transcript_line_full(unir_vat *vat, unir_transcript *t, const uint8
                                   uint64_t styles_n, uint64_t hint_start, uint64_t hint_len,
                                   uint64_t hint_selected, const uint8_t *candidates,
                                   uint64_t candidates_len);
+/* unir_transcript_line_full plus an optional right-aligned diagnostic/status overlay (#798),
+ * committed atomically in the same version of the line document. Pass overlay_len == 0 for none. */
+int64_t unir_transcript_line_full_overlay(unir_vat *vat, unir_transcript *t, const uint8_t *text,
+                                          uint64_t len, uint64_t cursor,
+                                          const unir_line_style *styles, uint64_t styles_n,
+                                          uint64_t hint_start, uint64_t hint_len,
+                                          uint64_t hint_selected, const uint8_t *candidates,
+                                          uint64_t candidates_len, const uint8_t *overlay_text,
+                                          uint64_t overlay_len, uint32_t overlay_fg,
+                                          uint32_t overlay_bg, uint32_t overlay_style);
 /* A block of job `job`'s values, messages of `schema`'s entry `entry`; live (each value
  * replacing the last) if the entry is latest-wins. */
 int64_t unir_transcript_begin(unir_transcript *t, const uint8_t *command, uint64_t len,

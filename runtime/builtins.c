@@ -439,6 +439,12 @@ int jacl_val_equal(JaclVal a, JaclVal b) {
     }
     return 1;
   }
+  if (t == 0x11) {                                       /* CAP: equal iff same kind & slot */
+    JaclVal va = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(a));
+    JaclVal vb = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(b));
+    return jaclrt_as_i32(jacl_vec_get(va, 0)) == jaclrt_as_i32(jacl_vec_get(vb, 0)) &&
+           jaclrt_as_i32(jacl_vec_get(va, 1)) == jaclrt_as_i32(jacl_vec_get(vb, 1));
+  }
   return 0;
 }
 /* Immediate-scalar `==`: 1/0 for a pair the tag alone settles, -1 when the generic
@@ -532,6 +538,7 @@ JaclVal jacl_typeof(JaclVal v) {
     case 0x04: case 0x05: case 0x14: return jacl_str_new("string", 6);
     case 0x06: return jacl_str_new("vec", 3);
     case 0x07: return jacl_str_new("map", 3);
+    case 0x11: return jacl_str_new("cap", 3);
     case 0x13: return jacl_fstruct_typeof(v);
     case 0x15: return jacl_str_new("stream", 6);
     case 0x16: return jacl_str_new("slice", 5);
@@ -1887,6 +1894,27 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
     repr_put(rb, "<closure>", 9);
     return;
   }
+  if (t == 0x11) {                                       /* CAP: #<service store> etc. */
+    JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(v));
+    int32_t kind = jaclrt_as_i32(jacl_vec_get(vec, 0));
+    JaclVal label = jacl_vec_get(vec, 2);
+    const char *kname = kind == JACL_CAP_SERVICE ? "service"
+                      : kind == JACL_CAP_SCHEMA ? "schema"
+                      : kind == JACL_CAP_TRANSCRIPT ? "transcript"
+                      : kind == JACL_CAP_MUX ? "mux"
+                      : kind == JACL_CAP_STREAM_FS ? "stream-fs"
+                      : "cap";
+    uint32_t klen = 0;
+    while (kname[klen]) klen++;
+    repr_put(rb, "#<", 2);
+    repr_put(rb, kname, klen);
+    if (jaclrt_is_string(label) && jacl_str_len(label) > 0) {
+      repr_put(rb, " ", 1);
+      repr_val(rb, label, 0, 1);
+    }
+    repr_put(rb, ">", 1);
+    return;
+  }
   if (t == 0x1C) {                                       /* TYPED PTR: Ptr<name>(0xADDR) */
     JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(v));
     JaclVal addr = jacl_vec_get(vec, 0);
@@ -1961,7 +1989,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
 JaclVal jacl_to_string(JaclVal v) {
   if (jaclrt_is_string(v)) return v;
   uint32_t t = jaclrt_type_index(v);
-  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x12 && t != 0x13 && t != 0x16 && t != 0x17 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
+  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x11 && t != 0x12 && t != 0x13 && t != 0x16 && t != 0x17 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
   char buf[2048];
   JaclRepr rb = {buf, 0, sizeof buf, jaclrt_data_flags(v)};
   repr_val(&rb, v, 1, 0);
@@ -2032,6 +2060,10 @@ JaclVal jacl_bins(void) {
 }
 
 JaclVal jacl_cap_label(JaclVal cap) {
+  if (jaclrt_is_cap(cap) && !jaclrt_is_error(cap)) {
+    JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(cap));
+    return jacl_vec_get(vec, 2);
+  }
   int32_t handle = -1;
   if (jaclrt_is_i32(cap)) {
     handle = jaclrt_as_i32(cap);
@@ -2047,4 +2079,35 @@ JaclVal jacl_cap_label(JaclVal cap) {
   if ((uint32_t)n > (uint32_t)sizeof buf) n = (int)sizeof buf;
   return jacl_str_new(buf, (uint32_t)n);
 }
+
+/* First-class Unir capability handle (JACL_TAG_CAP = 0x11, #370):
+ * 3-slot traced vector { kind(i32), slot(i32), label(string) }. */
+JaclVal jacl_cap_new(int32_t kind, int32_t slot, const char *label, uint32_t len) {
+  JACL_KEEP(keep, 2);
+  keep[0] = (label && len > 0) ? jacl_str_new(label, len) : jacl_str_new("", 0);
+  keep[1] = jacl_vec_empty();
+  keep[1] = jacl_vec_push(keep[1], jaclrt_i32(kind));
+  keep[1] = jacl_vec_push(keep[1], jaclrt_i32(slot));
+  keep[1] = jacl_vec_push(keep[1], keep[0]);
+  JACL_KEEP_RETURN(keep, jaclrt_from_ptr(JACL_TAG_CAP, jaclrt_as_ptr(keep[1])));
+}
+
+int32_t jacl_cap_kind(JaclVal v) {
+  if (!jaclrt_is_cap(v) || jaclrt_is_error(v)) return 0;
+  JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(v));
+  return jaclrt_as_i32(jacl_vec_get(vec, 0));
+}
+
+int32_t jacl_cap_slot(JaclVal v, int32_t expected_kind) {
+  if (!jaclrt_is_cap(v) || jaclrt_is_error(v)) return -1;
+  JaclVal vec = jaclrt_from_ptr(JACL_TAG_VECTOR, jaclrt_as_ptr(v));
+  if (jaclrt_as_i32(jacl_vec_get(vec, 0)) != expected_kind) return -1;
+  return jaclrt_as_i32(jacl_vec_get(vec, 1));
+}
+
+JaclVal jacl_cap_p(JaclVal v) {
+  if (jaclrt_is_error(v)) return v;
+  return jaclrt_bool(jaclrt_is_cap(v));
+}
+
 
