@@ -1,0 +1,85 @@
+# expect: ok
+
+## Tests for #369: $$foo shorthand for $ctx->foo and unified host capabilities in $ctx.
+
+ctx mut i32 verbosity 1
+ctx mut dyn cfg [map "host" "localhost" "port" 8080]
+
+# 1. Basic $$foo read, chained ->, set, and string interpolation
+assert [== $$verbosity 1]
+assert [== $$cfg->host "localhost"]
+assert [== $$cfg->port 8080]
+assert [== "v=$$verbosity" "v=1"]
+assert [== "lit=$$" "lit=$$"]
+
+set $$verbosity 5
+assert [== $$verbosity 5]
+assert [== $ctx->verbosity 5]
+assert [== "v=$$verbosity,ok" "v=5,ok"]
+assert [== "next=$[+ $$verbosity 1]" "next=6"]
+
+with-ctx {verbosity 9} {
+  assert [== $$verbosity 9]
+  assert [== "in=$$verbosity" "in=9"]
+}
+assert [== $$verbosity 5]
+
+# 2. Unified $ctx->clock override and denial
+def clk-res [with-ctx {clock [proc {} { 1700000000 }]} { clock }]
+assert [== $clk-res 1700000000]
+def clk-const [with-ctx {clock 42} { clock }]
+assert [== $clk-const 42]
+def clk-denied [with-ctx {clock $nil} { try { clock } e { "denied" } }]
+assert [== $clk-denied "denied"]
+
+# 3. Unified $ctx->entropy override and denial
+def ent-res [with-ctx {entropy [proc {} { 123456 }]} { entropy }]
+assert [== $ent-res 123456]
+def ent-denied [with-ctx {entropy $nil} { try { entropy } e { "denied" } }]
+assert [== $ent-denied "denied"]
+
+# 4. Unified $ctx->fs override (map of ops + single closure dispatcher) and denial
+def store [box [map]]
+def mock-fs [map \
+  "write-file" [proc {content, path} { reset $store [map-set [deref $store] $path $content]; $nil }] \
+  "read-file"  [\ map-get [deref $store] $it] \
+  "file-exists?" [\ map-has [deref $store] $it] \
+]
+with-ctx {fs $mock-fs} {
+  write-file "hello" "/virtual/a.txt"
+  assert [file-exists? "/virtual/a.txt"]
+  assert [== [read-file "/virtual/a.txt"] "hello"]
+  assert [error? [list-dir "/virtual"]]
+}
+def fs-fn-res [with-ctx {fs [proc {op, path} { concat $op ":" $path }]} {
+  read-file "/x"
+}]
+assert [== $fs-fn-res "read-file:/x"]
+def fs-denied [with-ctx {fs $nil} { try { read-file "/a" } e { "denied" } }]
+assert [== $fs-denied "denied"]
+
+# 5. Unified $ctx->exec override and denial
+def exec-res [with-ctx {exec [\ concat [index $it 0] ":" [index $it 1]]} {
+  !echo hi
+}]
+assert [== $exec-res "echo:hi"]
+def exec-denied [with-ctx {exec $nil} { try { !echo hi } e { "denied" } }]
+assert [== $exec-denied "denied"]
+
+# 6. Unified $ctx->bin override and denial
+def bin-res [with-ctx {bin [map "grep" 1]} { map-get [bins] "grep" }]
+assert [== $bin-res 1]
+def bin-denied [with-ctx {bin $nil} { length [bins] }]
+assert [== $bin-denied 0]
+
+# 7. $ctx restoration after error inside with-ctx
+def err-caught [try {
+  with-ctx {clock [proc {} { 777 }]} {
+    assert [== [clock] 777]
+    error "boom"
+  }
+} e {
+  error-val $e
+}]
+assert [== $err-caught "boom"]
+assert [== $$clock $nil]

@@ -612,6 +612,8 @@ JaclVal jacl_assert_failed(JaclVal v, JaclVal msg); /* a failed [assert PRED] ->
 JaclVal jacl_ctx_get(void);                        /* the ambient \$ctx map */
 JaclVal jacl_ctx_swap(JaclVal m);                  /* replace \$ctx, returning the old */
 JaclVal jacl_ctx_set_field(JaclVal name, JaclVal v);
+int     jacl_ctx_cap_lookup(const char *name, uint32_t len, JaclVal *out);
+JaclVal jacl_closure_invoke(JaclVal c, uint32_t argc, const JaclVal *argv);
 JaclVal jacl_wide_new(uint32_t tidx, int64_t bits); /* heap i64/u64/f64 cell */
 /* ---- bigint: the third representation of a dynamic integer (bigint.c, jacl #106) ----
  * Canonical form is an invariant: a bigint whose value fits an i64 does not exist, so `==`,

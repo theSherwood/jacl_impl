@@ -104,3 +104,46 @@ JaclVal jacl_cell_set(JaclVal c, JaclVal v) {
   *(int64_t *)jacl_obj_payload((JaclObj *)jaclrt_as_ptr(c)) = (int64_t)v;
   return v;
 }
+
+/* Invoke a JACL closure from C runtime code (e.g. $ctx capability overrides, #369).
+ * Handles fixed 0..3 arity, variadic JACL_CLOSURE_REST (packed into one vector per #280),
+ * and 0-arg → 1-arg(nil) fallback so `[\ expr]` works for 0-arg hooks like `clock`/`entropy`. */
+JaclVal jacl_closure_invoke(JaclVal c, uint32_t argc, const JaclVal *argv) {
+  if (jaclrt_is_error(c)) return c;
+  if (jaclrt_type_index(c) != 0x08) {
+    return jacl_error_new(jacl_str_new("expected a proc or closure", 26));
+  }
+  uint32_t call_argc = argc;
+  JaclVal fallback_arg = JACL_NIL;
+  const JaclVal *call_argv = argv;
+  JaclVal fr = jacl_closure_fn_for(c, (JaclVal)argc);
+  if (fr == (JaclVal)-1 && argc == 0) {
+    fr = jacl_closure_fn_for(c, (JaclVal)1);
+    if (fr != (JaclVal)-1) {
+      call_argc = 1;
+      call_argv = &fallback_arg;
+    }
+  }
+  if (fr == (JaclVal)-1) return jacl_closure_arity_error(JACL_NIL, c, (JaclVal)argc);
+  if (((uint64_t)fr >> 32) != 0) {
+    JACL_KEEP(keep, 2);
+    keep[0] = c;
+    keep[1] = jacl_vec_empty();
+    for (uint32_t i = 0; i < call_argc; i++) {
+      keep[1] = jacl_vec_push(keep[1], call_argv[i]);
+    }
+    JaclVal (*fn)(JaclVal, JaclVal) =
+        (JaclVal (*)(JaclVal, JaclVal))(uintptr_t)(uint64_t)((uint32_t)(uint64_t)fr);
+    JaclVal res = fn(keep[0], keep[1]);
+    JACL_KEEP_RETURN(keep, res);
+  }
+  uintptr_t addr = (uintptr_t)(uint64_t)fr;
+  switch (call_argc) {
+    case 0: return ((JaclVal (*)(JaclVal))addr)(c);
+    case 1: return ((JaclVal (*)(JaclVal, JaclVal))addr)(c, call_argv[0]);
+    case 2: return ((JaclVal (*)(JaclVal, JaclVal, JaclVal))addr)(c, call_argv[0], call_argv[1]);
+    case 3: return ((JaclVal (*)(JaclVal, JaclVal, JaclVal, JaclVal))addr)(
+                c, call_argv[0], call_argv[1], call_argv[2]);
+    default: return jacl_closure_arity_error(JACL_NIL, c, (JaclVal)argc);
+  }
+}

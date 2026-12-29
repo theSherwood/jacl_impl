@@ -959,6 +959,31 @@ static uint32_t typer__register_ctx_struct(TyperCtx* tc, AstNode** nodes, uint32
     ctx->field_buf_lens[fi]    = fsp.buf_len;
     ctx->field_is_mut[fi]      = n->data.ctx_decl.is_mutable != 0;
   }
+
+  /* Builtin host capability ctx fields (#369): always readable via $$name / $ctx->name and
+   * overridable via with-ctx. Seeded after user ctx decls so explicit declarations still win. */
+  static const char* const cap_fields[] = {
+    "clock", "entropy", "fs", "exec", "bin", "resolver",
+  };
+  for (uint32_t ci = 0; ci < (uint32_t)(sizeof(cap_fields) / sizeof(cap_fields[0])); ci++) {
+    const char* cn = cap_fields[ci];
+    uint32_t cl = (uint32_t)strlen(cn);
+    bool present = false;
+    for (uint8_t k = 0; k < ctx->field_count; k++) {
+      if (ctx->field_name_lens[k] == cl && memcmp(ctx->field_names[k], cn, cl) == 0) {
+        present = true;
+        break;
+      }
+    }
+    if (!present && ctx->field_count < TYPER_MAX_STRUCT_FIELDS) {
+      uint8_t fi = ctx->field_count++;
+      ctx->field_names[fi]       = cn;
+      ctx->field_name_lens[fi]   = cl;
+      ctx->field_types[fi]       = TYPE_DYN;
+      ctx->field_struct_idxs[fi] = UINT32_MAX;
+      ctx->field_is_mut[fi]      = false;
+    }
+  }
   return 1;
 }
 

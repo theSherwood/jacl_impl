@@ -71,6 +71,8 @@ typedef enum {
   TOKEN_CTX,              /* ctx */
   TOKEN_EXTERN,           /* extern */
   TOKEN_CARET_WORD,       /* ^identifier (caller-scope inside syntax-quote) */
+  TOKEN_CTX_VAR,          /* $$identifier ($ctx->identifier shorthand) */
+  TOKEN_INTERP_CTX_VAR,   /* $$identifier inside an interpolated string */
   TOKEN_NEWLINE,          /* newline (\n or \r\n) */
   TOKEN_ERROR,            /* lexer error with descriptive message */
   TOKEN_EOF               /* end of input */
@@ -745,11 +747,12 @@ void lexer__lex_string_body(Lexer* lex, TokenArray* arr,
       continue;
     }
 
-    /* Interpolation: $var, $[expr], or $(expr) */
+    /* Interpolation: $var, $$ctx_field, $[expr], or $(expr) */
     if (ch == '$') {
       char next_ch = lex->source[lex->pos + 1];
+      int is_ctx_interp = (next_ch == '$' && lexer__is_word_start(lex->source[lex->pos + 2]));
 
-      if (lexer__is_word_start(next_ch) || next_ch == '[' || next_ch == '(') {
+      if (lexer__is_word_start(next_ch) || next_ch == '[' || next_ch == '(' || is_ctx_interp) {
         /* Emit current text segment as STRING_BEGIN or STRING_PART */
         strbuf_push(&sb, '\0');
         {
@@ -792,6 +795,21 @@ void lexer__lex_string_body(Lexer* lex, TokenArray* arr,
             lexer__arr_push(arr, dp_tok);
           }
           lexer__lex_interp_infix(lex, arr, error_count);
+        } else if (is_ctx_interp) {
+          /* $$field interpolation ($ctx->field shorthand) */
+          uint32_t var_start = lex->pos;
+          uint32_t var_line  = lex->line;
+          uint32_t var_col   = lex->col;
+          lexer__advance(lex); /* consume first '$' */
+          lexer__advance(lex); /* consume second '$' */
+          while (lexer__is_word_char_no_arrow(lex))
+            lexer__advance(lex);
+          {
+            Token var_tok = lexer__make_token(lex, TOKEN_INTERP_CTX_VAR,
+                                               var_start, var_line, var_col);
+            var_tok.payload.text = lex->source + var_start + 2; /* skip '$$' */
+            lexer__arr_push(arr, var_tok);
+          }
         } else {
           /* $var interpolation */
           uint32_t var_start = lex->pos;
@@ -1100,6 +1118,15 @@ void lexer__lex_interp_expr(Lexer* lex, TokenArray* arr,
         lexer__arr_push(arr, tok);
         continue;
       }
+      if (next == '$' && lexer__is_word_start(lex->source[lex->pos + 1])) {
+        lexer__advance(lex); /* consume second '$' */
+        while (lexer__is_word_char_no_arrow(lex))
+          lexer__advance(lex);
+        Token tok = lexer__make_token(lex, TOKEN_CTX_VAR, s, sl, sc);
+        tok.payload.text = lex->source + s + 2;
+        lexer__arr_push(arr, tok);
+        continue;
+      }
       if (lexer__is_word_start(next)) {
         while (lexer__is_word_char_no_arrow(lex))
           lexer__advance(lex);
@@ -1386,6 +1413,15 @@ void lexer__lex_interp_infix(Lexer* lex, TokenArray* arr,
       if (next == '[') {
         lexer__advance(lex);
         Token tok = lexer__make_token(lex, TOKEN_DOLLAR_BRACKET, s, sl, sc);
+        lexer__arr_push(arr, tok);
+        continue;
+      }
+      if (next == '$' && lexer__is_word_start(lex->source[lex->pos + 1])) {
+        lexer__advance(lex); /* consume second '$' */
+        while (lexer__is_word_char_no_arrow(lex))
+          lexer__advance(lex);
+        Token tok = lexer__make_token(lex, TOKEN_CTX_VAR, s, sl, sc);
+        tok.payload.text = lex->source + s + 2;
         lexer__arr_push(arr, tok);
         continue;
       }
@@ -1851,6 +1887,26 @@ LexResult lexer_lex(const char* source, arena_t* arena) {
         lexer__advance(&lex); /* consume '(' */
         Token tok = lexer__make_token(&lex, TOKEN_DOLLAR_PAREN, start, sline, scol);
         lexer__arr_push(&arr, tok);
+        continue;
+      }
+
+      /* $$identifier → CTX_VAR ($ctx->identifier shorthand, #369) */
+      if (next == '$') {
+        if (lexer__is_word_start(lex.source[lex.pos + 1])) {
+          lexer__advance(&lex); /* consume second '$' */
+          while (lexer__is_word_char_no_arrow(&lex)) {
+            lexer__advance(&lex);
+          }
+          Token tok = lexer__make_token(&lex, TOKEN_CTX_VAR, start, sline, scol);
+          tok.payload.text = lex.source + start + 2; /* skip '$$' */
+          lexer__arr_push(&arr, tok);
+          continue;
+        }
+        lexer__advance(&lex); /* consume second '$' */
+        Token tok = lexer__make_token(&lex, TOKEN_ERROR, start, sline, scol);
+        tok.payload.error_msg = "expected identifier after '$$'";
+        lexer__arr_push(&arr, tok);
+        error_count++;
         continue;
       }
 

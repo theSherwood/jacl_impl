@@ -181,6 +181,9 @@ proc words {line} {
 ## Core keywords and builtins offered alongside compiled env symbols in completion.
 def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "jobs" "fg" "bg" "kill" "quit"]
 
+## Builtin $ctx field names offered for `$$` completion (#369).
+def ctx-fields [vec "out" "in" "store" "mount" "vault" "pane" "env" "pwd" "clock" "entropy" "fs" "exec" "bin" "resolver" "line_fuel" "line_mem"]
+
 ## Computes completion candidates for LINE at CURSOR using ENV-ITEMS and BIN-NAMES.
 ## Returns nil if no hint applies, else [map "start" tok_start "len" tok_len "cands" [vec ...]].
 proc compute-hint {line, cursor, env-items, bin-names} {
@@ -189,10 +192,13 @@ proc compute-hint {line, cursor, env-items, bin-names} {
     def ss [seg-start $line $cursor]
     mut ts $cursor
     while [&& [> $ts $ss] [word-char? [index $line [- $ts 1]]]] { set ts [- $ts 1] }
-    ## Determine completion mode: `$var`, `->field`, `!bin`, or general command/symbol.
+    ## Determine completion mode: `$$ctx`, `$var`, `->field`, `!bin`, or general command/symbol.
     mut mode "any"
     mut rep-start $ts
-    if [&& [> $ts $ss] [== [index $line [- $ts 1]] "\x24"]] {
+    if [&& [>= [- $ts $ss] 2] [== [slice $line [- $ts 2] $ts] "\x24\x24"]] {
+      set mode "ctx"
+      set rep-start [- $ts 2]
+    } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "\x24"]] {
       set mode "var"
       set rep-start [- $ts 1]
     } elif [&& [> $ts $ss] [== [index $line [- $ts 1]] "!"]] {
@@ -205,10 +211,27 @@ proc compute-hint {line, cursor, env-items, bin-names} {
     def prefix [slice $line $rep-start $cursor]
     def wlen [- $cursor $ts]
     if [&& [== $mode "any"] [== $wlen 0]] { $nil } else {
-      if [&& [!= $mode "field"] [== [length $prefix] 0]] { $nil } else {
+      if [&& [!= $mode "field"] [!= $mode "ctx"] [== [length $prefix] 0]] { $nil } else {
         mut seen [map]
         mut cands [vec]
-        if [== $mode "var"] {
+        if [== $mode "ctx"] {
+          for $ctx-fields cf {
+            def cand [concat "\x24\x24" $cf]
+            if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+              set seen [map-set $seen $cand 1]
+              set cands [vec-push $cands $cand]
+            }
+          }
+          for $env-items item {
+            if [== [map-get $item "kind"] "ctx"] {
+              def cand [concat "\x24\x24" [map-get $item "name"]]
+              if [&& [starts-with? $cand $prefix] [not [map-has $seen $cand]]] {
+                set seen [map-set $seen $cand 1]
+                set cands [vec-push $cands $cand]
+              }
+            }
+          }
+        } elif [== $mode "var"] {
           for $env-items item {
             if [== [map-get $item "kind"] "var"] {
               def cand [concat "\x24" [map-get $item "name"]]
