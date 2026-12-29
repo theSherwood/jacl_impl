@@ -840,18 +840,22 @@ static uint8_t pipe_in_classify(JaclVal input, JaclVal *err_out) {
 }
 
 static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal input) {
+  JACL_KEEP(pay, 4 + JACL_STAGES_MAX);
+  pay[0] = stages;
+  pay[3 + JACL_STAGES_MAX] = has_input ? input : JACL_NIL;
   uint8_t in_kind = PIPE_IN_NONE;
   if (has_input) {
     JaclVal in_err = JACL_NIL;
-    in_kind = pipe_in_classify(input, &in_err);
-    if (in_kind == PIPE_IN_NONE) return in_err;
+    in_kind = pipe_in_classify(pay[3 + JACL_STAGES_MAX], &in_err);
+    if (in_kind == PIPE_IN_NONE) JACL_KEEP_RETURN(pay, in_err);
   }
-  int32_t n = jaclrt_as_i32(jacl_len(stages));
-  if (n < 1 || n > JACL_STAGES_MAX) return pipe_err("1..16 stages", JACL_NIL, JACL_NIL);
+  int32_t n = jaclrt_as_i32(jacl_len(pay[0]));
+  if (n < 1 || n > JACL_STAGES_MAX)
+    JACL_KEEP_RETURN(pay, pipe_err("1..16 stages", JACL_NIL, JACL_NIL));
   unir_vat *vat = vat_take();
   vat_give();
   if (n == 1 && !has_input) {
-    JaclVal argv0 = jacl_vec_get_at(stages, jaclrt_i32(0));
+    JaclVal argv0 = jacl_vec_get_at(pay[0], jaclrt_i32(0));
     JaclVal name0 = jacl_vec_get_at(argv0, jaclrt_i32(0));
     if (jaclrt_is_string(name0)) {
       uint32_t nl = jacl_str_len(name0);
@@ -871,6 +875,7 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
         }
         if (tmod >= 0) {
           /* Full-screen job granted under `tui.<name>` (#363, theSherwood/nisaba#54). */
+          argv0 = jacl_vec_get_at(pay[0], jaclrt_i32(0));
           int32_t argc = jaclrt_as_i32(jacl_len(argv0));
           char ab[1024];
           uint32_t al = 0;
@@ -891,7 +896,8 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
           tk[2] = jacl_int_result(100000000000LL);
           tk[3] = jacl_int_result(1073741824LL);
           JaclVal res = full_screen_job("full-screen", tk[0], tk[1], tk[2], tk[3], 0);
-          JACL_KEEP_RETURN(tk, res);
+          JACL_KEEP_END(tk);
+          JACL_KEEP_RETURN(pay, res);
         }
       }
     }
@@ -900,11 +906,13 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
   int64_t in_edge = -1;
   char nb[4 + JACL_STAGE_NAME] = "bin.";
   for (int32_t i = 0; i < n; i++) {
-    JaclVal argv = jacl_vec_get_at(stages, jaclrt_i32(i));
+    JaclVal argv = jacl_vec_get_at(pay[0], jaclrt_i32(i));
     JaclVal name = jacl_vec_get_at(argv, jaclrt_i32(0));
-    if (!jaclrt_is_string(name)) return pipe_err("a program name must be a string", JACL_NIL, JACL_NIL);
+    if (!jaclrt_is_string(name))
+      JACL_KEEP_RETURN(pay, pipe_err("a program name must be a string", JACL_NIL, JACL_NIL));
     uint32_t nl = jacl_str_len(name);
-    if (nl >= JACL_STAGE_NAME) return pipe_err("program name too long: ", name, JACL_NIL);
+    if (nl >= JACL_STAGE_NAME)
+      JACL_KEEP_RETURN(pay, pipe_err("program name too long: ", name, JACL_NIL));
     jacl_str_bytes(name, nb + 4, JACL_STAGE_NAME);
     if (vat) vat_take();
     nb[3] = '.';
@@ -916,16 +924,15 @@ static JaclVal jacl_pipeline_stream_ex(JaclVal stages, int has_input, JaclVal in
     }
     if (vat) vat_give();
     if (module[i] < 0) {
-      if (n == 1 && !has_input) return jacl_exec_capture(argv);
-      return pipe_err("no program ", name, JACL_NIL);
+      argv = jacl_vec_get_at(pay[0], jaclrt_i32(i));
+      name = jacl_vec_get_at(argv, jaclrt_i32(0));
+      if (n == 1 && !has_input) JACL_KEEP_RETURN(pay, jacl_exec_capture(argv));
+      JACL_KEEP_RETURN(pay, pipe_err("no program ", name, JACL_NIL));
     }
   }
   /* Each stage's payload, `[argv env]` encoded (docs/CTX_ENV.md), before anything starts; kept
    * in `pay` (shadow-rooted across spawns). `pay[3 + JACL_STAGES_MAX]` roots `input`. */
-  JACL_KEEP(pay, 4 + JACL_STAGES_MAX);
-  pay[0] = stages;
   pay[1] = pipe_env();
-  pay[3 + JACL_STAGES_MAX] = has_input ? input : JACL_NIL;
   if (jaclrt_is_error(pay[1])) JACL_KEEP_RETURN(pay, pay[1]);
   for (int32_t i = 0; i < n; i++) {
     pay[2 + i] = stage_payload(jacl_vec_get_at(pay[0], jaclrt_i32(i)), pay[1]);
