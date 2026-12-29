@@ -1084,8 +1084,9 @@ static IrVal emit_field_default(Cx *cx, const char *tn, uint32_t tl, int depth) 
   if (!tn || tl == 0) return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
   /* A struct field of type `[Buf N T]` is stored by the parser as "Buf{N,T}"; zero-init
    * it as a fresh N-element buffer (recursively defaulting each element). */
-  if (tl > 4 && memcmp(tn, "Buf{", 4) == 0 && depth < 8) {
-    int32_t n = 0; uint32_t i = 4;
+  if (((tl > 4 && memcmp(tn, "Buf{", 4) == 0) ||
+       (tl > 6 && memcmp(tn, "array{", 6) == 0)) && depth < 8) {
+    int32_t n = 0; uint32_t i = (tn[0] == 'B') ? 4u : 6u;
     while (i < tl && tn[i] >= '0' && tn[i] <= '9') { n = n * 10 + (tn[i] - '0'); i++; }
     if (i < tl && tn[i] == ',') i++;
     const char *et = tn + i; uint32_t etl = 0;

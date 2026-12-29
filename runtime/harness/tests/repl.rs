@@ -1110,6 +1110,49 @@ main
     }
 }
 
+#[test]
+fn repl_schema_and_match_persist_across_lines() {
+    let dir = std::env::temp_dir().join(format!("jacl_repl_schema_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let prog = dir.join("repl_schema.jacl");
+    std::fs::write(
+        &prog,
+        r##"
+proc main {} {
+  def r1 [repl-eval "schema Pt {i32 x, i32 y}"]
+  print [error? $r1]
+  def r2 [repl-eval "def p [Pt x 7 y 11]; + \$p->x \$p->y"]
+  print $r2
+  def r3 [repl-eval "schema Reply [sum {Ok, Error text}]"]
+  print [error? $r3]
+  def r4 [repl-eval "match Reply [map \"Error\" \"boom\"] { Ok { \"ok\" }; Error e { \$e } }"]
+  print $r4
+  # Non-exhaustive schema-checked match in REPL is caught by the typer.
+  def r5 [repl-eval "match Reply \"Ok\" { Ok { \"ok\" } }"]
+  print [error? $r5]
+  0
+}
+main
+"##,
+    )
+    .expect("write repl_schema.jacl");
+
+    let (image, _) = jacl_runtime_harness::repl::shell_image(&prog, false).expect("shell image");
+    let _ = std::fs::remove_dir_all(&dir);
+    for backend in [temen_run::Backend::Bytecode, temen_run::Backend::Jit] {
+        let inst = temen_run::instantiate(image.clone()).expect("instantiate");
+        let run = inst
+            .run(backend, &temen_run::RunConfig::default())
+            .expect("run");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "false\n18\nfalse\nboom\ntrue\n",
+            "{backend:?}: {:?}",
+            run.outcome
+        );
+    }
+}
+
 
 
 

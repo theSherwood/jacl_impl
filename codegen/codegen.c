@@ -257,6 +257,7 @@ typedef struct {
   int repl;          /* compiling a REPL line (temen_codegen_repl): a global may hold a closure an
                       * earlier line defined, so a command headed by one calls it. */
   int in_repl_proc;  /* inside a non-generator REPL proc body: balance jacl_repl_call_enter/leave */
+  SchemaRegistry schema_reg; /* unified schema declarations (#371) */
 } Cx;
 typedef struct SDef SDef;
 
@@ -346,15 +347,21 @@ static SDef *sdef_push(Cx *cx, AstNode *node, uint32_t tidx) {
   }
   SDef *sd = &cx->sdefs[cx->nsdefs++];
   memset(sd, 0, sizeof *sd);
-  sd->name = node->data.defstruct.name;
-  sd->len = node->data.defstruct.name_len;
+  int is_schema = (node->type == AST_DEFSCHEMA);
+  sd->name = is_schema ? node->data.defschema.name : node->data.defstruct.name;
+  sd->len  = is_schema ? node->data.defschema.name_len : node->data.defstruct.name_len;
   sd->tidx = tidx;
   sd->nf = 0;
-  for (uint32_t k = 0; k < node->data.defstruct.field_count && sd->nf < CG_MAX_PARAMS; k++) {
-    sd->fn[sd->nf] = node->data.defstruct.field_names[k];
-    sd->fl[sd->nf] = node->data.defstruct.field_name_lens[k];
-    sd->ft[sd->nf] = node->data.defstruct.field_types ? node->data.defstruct.field_types[k] : NULL;
-    sd->ftl[sd->nf] = node->data.defstruct.field_type_lens ? node->data.defstruct.field_type_lens[k] : 0;
+  uint32_t fc = is_schema ? node->data.defschema.entry_count : node->data.defstruct.field_count;
+  const char **fnames = is_schema ? node->data.defschema.entry_names : node->data.defstruct.field_names;
+  uint32_t    *fnlens = is_schema ? node->data.defschema.entry_name_lens : node->data.defstruct.field_name_lens;
+  const char **ftypes = is_schema ? node->data.defschema.entry_types : node->data.defstruct.field_types;
+  uint32_t    *ftlens = is_schema ? node->data.defschema.entry_type_lens : node->data.defstruct.field_type_lens;
+  for (uint32_t k = 0; k < fc && sd->nf < CG_MAX_PARAMS; k++) {
+    sd->fn[sd->nf] = fnames[k];
+    sd->fl[sd->nf] = fnlens[k];
+    sd->ft[sd->nf] = ftypes ? ftypes[k] : NULL;
+    sd->ftl[sd->nf] = ftlens ? ftlens[k] : 0;
     sd->flay[sd->nf].child_sdef_idx = -1;
     sd->nf++;
   }
@@ -366,7 +373,10 @@ static int sdef_index(Cx *cx, const char *name, uint32_t len) {
   if (cx->repl_env) {
     for (uint32_t i = cx->repl_env->nstructs; i > 0; i--) {
       AstNode *n = cx->repl_env->structs[i - 1];
-      if (n->data.defstruct.name_len == len && memcmp(n->data.defstruct.name, name, len) == 0) {
+      const char *nn = (n->type == AST_DEFSCHEMA) ? n->data.defschema.name : n->data.defstruct.name;
+      uint32_t nl = (n->type == AST_DEFSCHEMA) ? n->data.defschema.name_len : n->data.defstruct.name_len;
+      if (n->type == AST_DEFSCHEMA && !n->data.defschema.is_flat) continue;
+      if (nl == len && memcmp(nn, name, len) == 0) {
         if (sdef_push(cx, n, UINT32_MAX)) return cx->nsdefs - 1;
         return -1;
       }
@@ -379,9 +389,10 @@ static SDef *sdef_lookup(Cx *cx, const char *name, uint32_t len) {
   return idx >= 0 ? &cx->sdefs[idx] : NULL;
 }
 static void sdef_register(Cx *cx, AstNode *node, uint32_t tidx) {
+  const char *nn = (node->type == AST_DEFSCHEMA) ? node->data.defschema.name : node->data.defstruct.name;
+  uint32_t nl = (node->type == AST_DEFSCHEMA) ? node->data.defschema.name_len : node->data.defstruct.name_len;
   for (int i = 0; i < cx->nsdefs; i++)
-    if (cx->sdefs[i].len == node->data.defstruct.name_len &&
-        memcmp(cx->sdefs[i].name, node->data.defstruct.name, node->data.defstruct.name_len) == 0)
+    if (cx->sdefs[i].len == nl && memcmp(cx->sdefs[i].name, nn, nl) == 0)
       return;
   (void)sdef_push(cx, node, tidx);
 }
@@ -1159,6 +1170,11 @@ static IrVal compile_expr_node(Cx *cx, AstNode *node) {
 
     case AST_DEFSTRUCT:   /* a nested declaration: the typer indexes only top-level ones */
       sdef_register(cx, node, UINT32_MAX);
+      return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+
+    case AST_DEFSCHEMA:
+      schema_reg_add(&cx->schema_reg, node);
+      if (node->data.defschema.is_flat) sdef_register(cx, node, node->inferred_struct_idx);
       return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
 
     case AST_DEFMACRO:
@@ -1983,8 +1999,15 @@ IrModule *temen_codegen_program(AstNode **nodes, uint32_t count, int module_mode
   IrFunc *mainf = inline_guest ? entry : irb_func_new(m, direct_main ? i64_1 : i64_2, direct_main ? 1 : 2, r1, 1);
   IrBlock main_block = inline_guest ? entry_block : irb_block(mainf, direct_main ? i64_1 : i64_2, direct_main ? 1 : 2);
 
-  for (uint32_t i = 0; i < count; i++)                /* pass 0: struct declarations */
+  schema_reg_init(&cx.schema_reg);
+  schema_reg_collect(&cx.schema_reg, nodes, count);
+  for (uint32_t i = 0; i < count; i++) {              /* pass 0: struct & flat schema declarations */
     if (nodes[i]->type == AST_DEFSTRUCT) sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
+    else if (nodes[i]->type == AST_DEFSCHEMA && schema_is_flat_struct(&cx.schema_reg, nodes[i])) {
+      nodes[i]->data.defschema.is_flat = 1;
+      sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
+    }
+  }
   register_externs(&cx, nodes, count);  /* pass 0b: extern (FFI) declarations */
   scan_top_globals(&cx, nodes, count); /* top-level def/mut names → module globals */
   for (uint32_t i = 0; i < count; i++) mark_proc_global_refs(&cx, nodes[i]); /* …the ones procs touch */
@@ -2089,8 +2112,16 @@ IrModule *temen_codegen_repl(AstNode **nodes, uint32_t count, const TemenReplEnv
    * unit names one of them (a slot each, temen §22 unit-own funcrefs); in a leaf it does nothing. */
   IrFunc *reg = irb_func_new(m, i64_2, 2, r1, 1);
 
-  for (uint32_t i = 0; i < count; i++)
+  schema_reg_init(&cx.schema_reg);
+  if (env && env->nstructs) schema_reg_collect(&cx.schema_reg, env->structs, env->nstructs);
+  schema_reg_collect(&cx.schema_reg, nodes, count);
+  for (uint32_t i = 0; i < count; i++) {
     if (nodes[i]->type == AST_DEFSTRUCT) sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
+    else if (nodes[i]->type == AST_DEFSCHEMA && schema_is_flat_struct(&cx.schema_reg, nodes[i])) {
+      nodes[i]->data.defschema.is_flat = 1;
+      sdef_register(&cx, nodes[i], nodes[i]->inferred_struct_idx);
+    }
+  }
   if (env && env->nexterns) register_externs(&cx, env->externs, env->nexterns);
   register_externs(&cx, nodes, count);
   scan_top_globals(&cx, nodes, count);

@@ -3470,4 +3470,12 @@ print [sum_loop 10]\n";
     assert_eq!(String::from_utf8_lossy(&stdout), "20\n");
 }
 
+#[test]
+fn schema_and_match_runs_clean_on_temen() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("../../test/jacl/schema_and_match.jacl");
+    let (_, stdout) = run_jacl_file(path.to_str().unwrap());
+    assert_eq!(String::from_utf8_lossy(&stdout), "ok\n");
+}
+
 

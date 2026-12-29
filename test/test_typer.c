@@ -1515,6 +1515,117 @@ static void test_caps_footprints_and_manifests(void) {
   }
 }
 
+static void test_schema_and_match(void) {
+  current_test = "test_schema_and_match";
+
+  /* 1. Flat schema has identical LP64 sizeof/alignof to struct. */
+  {
+    const char *src =
+      "struct S {u8 a, i64 b}\n"
+      "schema P {u8 a, i64 b}\n"
+      "def s1 [sizeof S]\n"
+      "def s2 [sizeof P]\n"
+      "def a1 [alignof S]\n"
+      "def a2 [alignof P]\n";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    TyperResult tr = {0};
+    typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+    if (tr.error_count != 0 ||
+        pr.nodes[2]->data.command.args[1]->inferred_buf_len != 16 ||
+        pr.nodes[3]->data.command.args[1]->inferred_buf_len != 16 ||
+        pr.nodes[4]->data.command.args[1]->inferred_buf_len != 8 ||
+        pr.nodes[5]->data.command.args[1]->inferred_buf_len != 8) {
+      fprintf(stderr, "  FAIL %s (flat layout): errs=%u (%s)\n",
+              current_test, tr.error_count, tr.first_error);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 2. Rich recursive & sum schemas produce exact pre-order SchemaTable matching unir-schemac. */
+  {
+    const char *src =
+      "schema Node {text name, [list Node] children}\n"
+      "schema Shape [sum {Square u32, Empty}]\n"
+      "schema Thing {Shape shape, bytes hash}\n"
+      "schema Sec {secret<text> tok, Decimal64(2) amt, Decimal128(4) bal}\n";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    TyperResult tr = {0};
+    typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+    SchemaRegistry reg;
+    schema_reg_init(&reg);
+    schema_reg_collect(&reg, pr.nodes, pr.count);
+    SchemaTable nt, tt, st;
+    char err[128] = {0};
+    bool ok = tr.error_count == 0 &&
+              schema_build_table(&reg, "Node", 4, &nt, err, sizeof err) &&
+              nt.count == 3 && nt.entries[0].tag == STYPE_STRUCT &&
+              nt.entries[1].tag == STYPE_PRIM && nt.entries[2].tag == STYPE_LIST &&
+              nt.entries[2].elem_idx == 0 &&
+              schema_build_table(&reg, "Thing", 5, &tt, err, sizeof err) &&
+              tt.count == 4 && tt.entries[1].tag == STYPE_SUM &&
+              tt.entries[1].member_count == 2 && tt.entries[1].member_has_type[0] == 1 &&
+              tt.entries[1].member_has_type[1] == 0 &&
+              schema_build_table(&reg, "Sec", 3, &st, err, sizeof err) &&
+              st.count == 5 && st.entries[1].tag == STYPE_SECRET &&
+              st.entries[3].tag == STYPE_DECIMAL64 && st.entries[3].array_len == 2 &&
+              st.entries[4].tag == STYPE_DECIMAL128 && st.entries[4].array_len == 4;
+    if (!ok) {
+      fprintf(stderr, "  FAIL %s (preorder tables): errs=%u (%s) err='%s'\n",
+              current_test, tr.error_count, tr.first_error, err);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+
+  /* 3. Schema-checked match catches unknown variant, arity mismatch, and missing variant. */
+  {
+    const char *bad_cases[3] = {
+      "schema Reply [sum {Ok, Error text}]\nmatch Reply \"Ok\" { Ooops { 1 }; else { 0 } }",
+      "schema Reply [sum {Ok, Error text}]\nmatch Reply \"Ok\" { Ok x { 1 }; Error e { 2 } }",
+      "schema Reply [sum {Ok, Error text}]\nmatch Reply \"Ok\" { Ok { 1 } }",
+    };
+    const char *want[3] = { "unknown variant", "carries no payload", "non-exhaustive" };
+    for (int i = 0; i < 3; i++) {
+      arena_t a = {0};
+      LexResult lx = lexer_lex(bad_cases[i], &a);
+      ParseResult pr = parser_parse(lx, &a);
+      TyperResult tr = {0};
+      typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+      if (tr.error_count == 0 || !strstr(tr.first_error, want[i])) {
+        fprintf(stderr, "  FAIL %s (bad match %d): errs=%u err='%s' want='%s'\n",
+                current_test, i, tr.error_count, tr.first_error, want[i]);
+        failures++;
+      } else { passes++; }
+      arena_destroy(&a);
+    }
+  }
+
+  /* 4. Open match and exhaustive schema-checked match pass with 0 errors. */
+  {
+    const char *src =
+      "schema Reply [sum {Ok, Error text}]\n"
+      "def a [match \"Ok\" { Ok { 1 }; else x { 2 } }]\n"
+      "def b [match Reply \"Ok\" { Ok { 1 }; Error _ { 2 } }]\n"
+      "def c [match \"Ok\" as Reply { Ok { 1 }; else { 2 } }]\n";
+    arena_t a = {0};
+    LexResult lx = lexer_lex(src, &a);
+    ParseResult pr = parser_parse(lx, &a);
+    TyperResult tr = {0};
+    typer_infer(pr.nodes, pr.count, &tr, NULL, 0, NULL, 0);
+    if (tr.error_count != 0) {
+      fprintf(stderr, "  FAIL %s (good match): errs=%u (%s)\n",
+              current_test, tr.error_count, tr.first_error);
+      failures++;
+    } else { passes++; }
+    arena_destroy(&a);
+  }
+}
+
 int main(void) {
   printf("=== test_typer ===\n");
 
@@ -1598,6 +1709,7 @@ int main(void) {
   test_int_const_overflow_commitment_sites();
   test_type_system_v2_border_and_layout();
   test_caps_footprints_and_manifests();
+  test_schema_and_match();
 
   printf("\n%d/%d passed", passes, passes + failures);
   if (failures > 0) {

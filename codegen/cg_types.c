@@ -31,11 +31,15 @@ static int sdef_find_field(const SDef *sd, const char *name, uint32_t len) {
   return -1;
 }
 
-/* Parse a flat `Buf{N,T}` (possibly nested `Buf{N,Buf{M,scalar}}`) field string. */
+/* Parse a flat `Buf{N,T}` or `array{N,T}` (possibly nested) field string. */
 static int cg_parse_flat_buf_str(const char *s, uint32_t l, uint32_t *out_total_count,
                                  int *out_ec, uint32_t *out_esz, uint32_t *out_eal) {
-  if (!s || l <= 5 || memcmp(s, "Buf{", 4) != 0 || s[l - 1] != '}') return 0;
-  uint32_t i = 4, n = 0;
+  uint32_t i = 0;
+  if (!s || s[l - 1] != '}') return 0;
+  if (l > 5 && memcmp(s, "Buf{", 4) == 0) i = 4;
+  else if (l > 7 && memcmp(s, "array{", 6) == 0) i = 6;
+  else return 0;
+  uint32_t n = 0;
   while (i < l - 1 && s[i] >= '0' && s[i] <= '9') { n = n * 10u + (uint32_t)(s[i] - '0'); i++; }
   if (n == 0 || i >= l - 1 || s[i] != ',') return 0;
   const char *el = s + i + 1;
@@ -86,7 +90,9 @@ static int sdef_ensure_flat(Cx *cx, int sidx) {
       tc = 12; fsz = 16; fal = 8; aux = (uint64_t)(uint32_t)ec;
     } else if (ft && ftl > 7 && memcmp(ft, "FnPtr{", 6) == 0 && ft[ftl - 1] == '}') {
       tc = 13; fsz = 8; fal = 8;
-    } else if (ft && ftl > 5 && memcmp(ft, "Buf{", 4) == 0 && ft[ftl - 1] == '}') {
+    } else if (ft && ft[ftl - 1] == '}' &&
+               ((ftl > 5 && memcmp(ft, "Buf{", 4) == 0) ||
+                (ftl > 7 && memcmp(ft, "array{", 6) == 0))) {
       uint32_t cnt = 0, esz = 0, eal = 0; int ec = -1;
       if (!cg_parse_flat_buf_str(ft, ftl, &cnt, &ec, &esz, &eal)) { all_flat = 0; break; }
       tc = 15; fsz = cnt * esz; fal = eal;
@@ -691,6 +697,243 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
   /* `output S` — compile-time Unir stream output schema declaration (#210): no-op at runtime. */
   if (hid == HEAD_OUTPUT) {
     return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+  }
+
+  /* `[schema-desc Name]` / `[schema-of Name]` / `[emit $v Name]` (#371):
+   * lower a declared `schema` (or flat `struct`) into its canonical pre-order
+   * Unir ConnectionSchema map (matching unir-schemac's type order & fingerprint). */
+  if (((hid == HEAD_SCHEMA_DESC || hid == HEAD_SCHEMA_OF) && node->data.command.arg_count == 1 &&
+       node->data.command.args[0]->type == AST_LIT_STRING) ||
+      (hid == HEAD_EMIT && node->data.command.arg_count == 2 &&
+       node->data.command.args[1]->type == AST_LIT_STRING &&
+       schema_reg_find(&cx->schema_reg, node->data.command.args[1]->data.lit_string.value,
+                       node->data.command.args[1]->data.lit_string.length) != NULL)) {
+    AstNode *sn = (hid == HEAD_EMIT) ? node->data.command.args[1] : node->data.command.args[0];
+    SchemaTable tbl;
+    char serr[192];
+    serr[0] = '\0';
+    if (!schema_build_table(&cx->schema_reg, sn->data.lit_string.value,
+                            sn->data.lit_string.length, &tbl, serr, sizeof(serr))) {
+      cx_fail(cx, serr[0] ? serr : "unknown schema");
+      return 0;
+    }
+
+    int pv = -1;
+    IrVal emit_val = 0;
+    if (hid == HEAD_EMIT) {
+      emit_val = compile_expr(cx, node->data.command.args[0]);
+      if (cx->failed) return 0;
+      pv = pin_push(cx, emit_val);
+    }
+
+    /* Build `types` vec in exact pre-order. */
+    IrVal va[] = {cx->sp};
+    IrVal types_v = emit_rt_call(cx, "jacl_vec_empty", va, 1);
+    int pt = pin_push(cx, types_v);
+
+    for (uint32_t ti = 0; ti < tbl.count; ti++) {
+      const SchemaTypeEntry *ent = &tbl.entries[ti];
+      IrVal entry_v = 0;
+      if (ent->tag == STYPE_PRIM) {
+        entry_v = compile_string_literal(cx, ent->name, ent->name_len);
+      } else if (ent->tag == STYPE_LIST || ent->tag == STYPE_OPTIONAL ||
+                 ent->tag == STYPE_SECRET || ent->tag == STYPE_DECIMAL64 ||
+                 ent->tag == STYPE_DECIMAL128) {
+        const char *kname = (ent->tag == STYPE_LIST)       ? "list"
+                          : (ent->tag == STYPE_OPTIONAL)   ? "optional"
+                          : (ent->tag == STYPE_SECRET)     ? "secret"
+                          : (ent->tag == STYPE_DECIMAL64)  ? "decimal64"
+                                                           : "decimal128";
+        int32_t kval = (ent->tag == STYPE_DECIMAL64 || ent->tag == STYPE_DECIMAL128)
+                         ? (int32_t)ent->array_len : (int32_t)ent->elem_idx;
+        IrVal ma[] = {cx->sp};
+        IrVal m = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int pm = pin_push(cx, m);
+        IrVal ks = compile_string_literal(cx, kname, (uint32_t)strlen(kname));
+        m = pin_get(cx, pm); pin_drop(cx, pm);
+        IrVal sa[] = {cx->sp, m, ks, irb_const_i64(cx->f, cx->cur, jaclval_i32(kval))};
+        entry_v = emit_rt_call(cx, "jacl_map_set", sa, 4);
+      } else if (ent->tag == STYPE_ARRAY) {
+        IrVal ma[] = {cx->sp};
+        IrVal am = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int pam = pin_push(cx, am);
+        IrVal ke = compile_string_literal(cx, "elem", 4);
+        am = pin_get(cx, pam); pin_drop(cx, pam);
+        IrVal s1[] = {cx->sp, am, ke, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)ent->elem_idx))};
+        am = emit_rt_call(cx, "jacl_map_set", s1, 4);
+        pam = pin_push(cx, am);
+        IrVal kl = compile_string_literal(cx, "len", 3);
+        am = pin_get(cx, pam); pin_drop(cx, pam);
+        IrVal s2[] = {cx->sp, am, kl, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)ent->array_len))};
+        am = emit_rt_call(cx, "jacl_map_set", s2, 4);
+        pam = pin_push(cx, am);
+        IrVal ow = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int pow = pin_push(cx, ow);
+        IrVal ka = compile_string_literal(cx, "array", 5);
+        ow = pin_get(cx, pow); pin_drop(cx, pow);
+        am = pin_get(cx, pam); pin_drop(cx, pam);
+        IrVal s3[] = {cx->sp, ow, ka, am};
+        entry_v = emit_rt_call(cx, "jacl_map_set", s3, 4);
+      } else if (ent->tag == STYPE_STRUCT) {
+        IrVal ma[] = {cx->sp};
+        IrVal fvec = emit_rt_call(cx, "jacl_vec_empty", ma, 1);
+        int pfv = pin_push(cx, fvec);
+        for (uint32_t fi = 0; fi < ent->member_count; fi++) {
+          IrVal fm = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+          int pfm = pin_push(cx, fm);
+          IrVal kn = compile_string_literal(cx, "name", 4);
+          int pkn = pin_push(cx, kn);
+          IrVal vn = compile_string_literal(cx, ent->member_names[fi], ent->member_name_lens[fi]);
+          kn = pin_get(cx, pkn); pin_drop(cx, pkn);
+          fm = pin_get(cx, pfm); pin_drop(cx, pfm);
+          IrVal s1[] = {cx->sp, fm, kn, vn};
+          fm = emit_rt_call(cx, "jacl_map_set", s1, 4);
+          pfm = pin_push(cx, fm);
+          IrVal kt = compile_string_literal(cx, "type", 4);
+          fm = pin_get(cx, pfm); pin_drop(cx, pfm);
+          IrVal s2[] = {cx->sp, fm, kt, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)ent->member_type_idxs[fi]))};
+          fm = emit_rt_call(cx, "jacl_map_set", s2, 4);
+          fvec = pin_get(cx, pfv);
+          IrVal vp[] = {cx->sp, fvec, fm};
+          fvec = emit_rt_call(cx, "jacl_vec_push", vp, 3);
+          pin_drop(cx, pfv);
+          pfv = pin_push(cx, fvec);
+        }
+        IrVal sm = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int psm = pin_push(cx, sm);
+        IrVal kn = compile_string_literal(cx, "name", 4);
+        int pkn = pin_push(cx, kn);
+        IrVal vn = compile_string_literal(cx, ent->name, ent->name_len);
+        kn = pin_get(cx, pkn); pin_drop(cx, pkn);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        IrVal s1[] = {cx->sp, sm, kn, vn};
+        sm = emit_rt_call(cx, "jacl_map_set", s1, 4);
+        psm = pin_push(cx, sm);
+        IrVal kf = compile_string_literal(cx, "fields", 6);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        fvec = pin_get(cx, pfv); pin_drop(cx, pfv);
+        IrVal s2[] = {cx->sp, sm, kf, fvec};
+        sm = emit_rt_call(cx, "jacl_map_set", s2, 4);
+        psm = pin_push(cx, sm);
+        IrVal ow = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int pow = pin_push(cx, ow);
+        IrVal ks = compile_string_literal(cx, "struct", 6);
+        ow = pin_get(cx, pow); pin_drop(cx, pow);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        IrVal s3[] = {cx->sp, ow, ks, sm};
+        entry_v = emit_rt_call(cx, "jacl_map_set", s3, 4);
+      } else if (ent->tag == STYPE_SUM) {
+        IrVal ma[] = {cx->sp};
+        IrVal vvec = emit_rt_call(cx, "jacl_vec_empty", ma, 1);
+        int pvv = pin_push(cx, vvec);
+        for (uint32_t vi = 0; vi < ent->member_count; vi++) {
+          IrVal vm = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+          int pvm = pin_push(cx, vm);
+          IrVal kn = compile_string_literal(cx, "name", 4);
+          int pkn = pin_push(cx, kn);
+          IrVal vn = compile_string_literal(cx, ent->member_names[vi], ent->member_name_lens[vi]);
+          kn = pin_get(cx, pkn); pin_drop(cx, pkn);
+          vm = pin_get(cx, pvm); pin_drop(cx, pvm);
+          IrVal s1[] = {cx->sp, vm, kn, vn};
+          vm = emit_rt_call(cx, "jacl_map_set", s1, 4);
+          if (ent->member_has_type[vi]) {
+            pvm = pin_push(cx, vm);
+            IrVal kt = compile_string_literal(cx, "type", 4);
+            vm = pin_get(cx, pvm); pin_drop(cx, pvm);
+            IrVal s2[] = {cx->sp, vm, kt, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)ent->member_type_idxs[vi]))};
+            vm = emit_rt_call(cx, "jacl_map_set", s2, 4);
+          }
+          vvec = pin_get(cx, pvv);
+          IrVal vp[] = {cx->sp, vvec, vm};
+          vvec = emit_rt_call(cx, "jacl_vec_push", vp, 3);
+          pin_drop(cx, pvv);
+          pvv = pin_push(cx, vvec);
+        }
+        IrVal sm = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int psm = pin_push(cx, sm);
+        IrVal kn = compile_string_literal(cx, "name", 4);
+        int pkn = pin_push(cx, kn);
+        IrVal vn = compile_string_literal(cx, ent->name, ent->name_len);
+        kn = pin_get(cx, pkn); pin_drop(cx, pkn);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        IrVal s1[] = {cx->sp, sm, kn, vn};
+        sm = emit_rt_call(cx, "jacl_map_set", s1, 4);
+        psm = pin_push(cx, sm);
+        IrVal kt = compile_string_literal(cx, "tag", 3);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        IrVal s2[] = {cx->sp, sm, kt, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)ent->tag_bytes))};
+        sm = emit_rt_call(cx, "jacl_map_set", s2, 4);
+        psm = pin_push(cx, sm);
+        IrVal kv = compile_string_literal(cx, "variants", 8);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        vvec = pin_get(cx, pvv); pin_drop(cx, pvv);
+        IrVal s3[] = {cx->sp, sm, kv, vvec};
+        sm = emit_rt_call(cx, "jacl_map_set", s3, 4);
+        psm = pin_push(cx, sm);
+        IrVal ow = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+        int pow = pin_push(cx, ow);
+        IrVal ks = compile_string_literal(cx, "sum", 3);
+        ow = pin_get(cx, pow); pin_drop(cx, pow);
+        sm = pin_get(cx, psm); pin_drop(cx, psm);
+        IrVal s4[] = {cx->sp, ow, ks, sm};
+        entry_v = emit_rt_call(cx, "jacl_map_set", s4, 4);
+      }
+      types_v = pin_get(cx, pt);
+      IrVal vp[] = {cx->sp, types_v, entry_v};
+      types_v = emit_rt_call(cx, "jacl_vec_push", vp, 3);
+      pin_drop(cx, pt);
+      pt = pin_push(cx, types_v);
+    }
+
+    /* Build `substreams: [{ "name": "values", "type": root_idx, "profile": profile }]`. */
+    IrVal ma[] = {cx->sp};
+    IrVal sub = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+    int psub = pin_push(cx, sub);
+    IrVal kn = compile_string_literal(cx, "name", 4);
+    int pkn = pin_push(cx, kn);
+    IrVal vn = compile_string_literal(cx, "values", 6);
+    kn = pin_get(cx, pkn); pin_drop(cx, pkn);
+    sub = pin_get(cx, psub); pin_drop(cx, psub);
+    IrVal ss1[] = {cx->sp, sub, kn, vn};
+    sub = emit_rt_call(cx, "jacl_map_set", ss1, 4);
+    psub = pin_push(cx, sub);
+    IrVal kt = compile_string_literal(cx, "type", 4);
+    sub = pin_get(cx, psub); pin_drop(cx, psub);
+    IrVal ss2[] = {cx->sp, sub, kt, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)tbl.root_idx))};
+    sub = emit_rt_call(cx, "jacl_map_set", ss2, 4);
+    psub = pin_push(cx, sub);
+    IrVal kp = compile_string_literal(cx, "profile", 7);
+    sub = pin_get(cx, psub); pin_drop(cx, psub);
+    IrVal ss3[] = {cx->sp, sub, kp, irb_const_i64(cx->f, cx->cur, jaclval_i32((int32_t)tbl.profile))};
+    sub = emit_rt_call(cx, "jacl_map_set", ss3, 4);
+    psub = pin_push(cx, sub);
+    IrVal svec = emit_rt_call(cx, "jacl_vec_empty", ma, 1);
+    sub = pin_get(cx, psub); pin_drop(cx, psub);
+    IrVal svp[] = {cx->sp, svec, sub};
+    svec = emit_rt_call(cx, "jacl_vec_push", svp, 3);
+    int psv = pin_push(cx, svec);
+
+    IrVal desc = emit_rt_call(cx, "jacl_map_empty", ma, 1);
+    int pd = pin_push(cx, desc);
+    IrVal kty = compile_string_literal(cx, "types", 5);
+    desc = pin_get(cx, pd); pin_drop(cx, pd);
+    types_v = pin_get(cx, pt); pin_drop(cx, pt);
+    IrVal ds1[] = {cx->sp, desc, kty, types_v};
+    desc = emit_rt_call(cx, "jacl_map_set", ds1, 4);
+    pd = pin_push(cx, desc);
+    IrVal kss = compile_string_literal(cx, "substreams", 10);
+    desc = pin_get(cx, pd); pin_drop(cx, pd);
+    svec = pin_get(cx, psv); pin_drop(cx, psv);
+    IrVal ds2[] = {cx->sp, desc, kss, svec};
+    desc = emit_rt_call(cx, "jacl_map_set", ds2, 4);
+
+    if (hid == HEAD_SCHEMA_DESC) return desc;
+    IrVal sca[] = {cx->sp, desc};
+    IrVal sch = emit_rt_call(cx, "jacl_schema", sca, 2);
+    if (hid == HEAD_SCHEMA_OF) return sch;
+    emit_val = pin_get(cx, pv); pin_drop(cx, pv);
+    IrVal ea[] = {cx->sp, emit_val, sch};
+    return emit_rt_call(cx, "jacl_emit_as", ea, 3);
   }
 
   /* `[frame-view S $bytes]` — validate byte length and decode Unir flat frame into struct S (#210). */

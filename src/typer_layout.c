@@ -119,6 +119,7 @@ typedef struct {
   TyperResult*       result;
   StructTypeRegistry shape_reg;
   StructTypeRegistry* shared_reg;
+  SchemaRegistry     schema_reg;
 } TyperCtx;
 
 /* --- Error reporting --- */
@@ -806,16 +807,54 @@ static uint32_t typer__register_inline_struct(TyperCtx* tc, const char* type_str
 
 /* --- Pre-pass: register structs, ctx, procs, externs --- */
 
+/* Rewrite `array{N,T}` to `Buf{N,T}` into a stack buffer for Type System v2 layout parsing. */
+static void typer__schema_type_to_v2(const char* ft, uint32_t ftl, char* out, size_t cap,
+                                     const char** res, uint32_t* res_len) {
+  const char* inner = NULL; uint32_t ilen = 0;
+  if (schema__split_wrapper(ft, ftl, "array", &inner, &ilen)) {
+    uint32_t n = 0; const char* elem = NULL; uint32_t elen = 0;
+    if (schema__split_array_args(inner, ilen, &n, &elem, &elen)) {
+      char sub_buf[256];
+      const char* sub = elem; uint32_t slen = elen;
+      typer__schema_type_to_v2(elem, elen, sub_buf, sizeof(sub_buf), &sub, &slen);
+      int r = snprintf(out, cap, "Buf{%u,%.*s}", n, (int)slen, sub);
+      if (r > 0 && (size_t)r < cap) {
+        *res = out;
+        *res_len = (uint32_t)r;
+        return;
+      }
+    }
+  }
+  *res = ft;
+  *res_len = ftl;
+}
+
 static void typer__register_structs(TyperCtx* tc, AstNode** nodes, uint32_t count) {
-  /* Pass 1: register struct names so forward / pointer self-references resolve. */
+  /* Collect all declared schemas and structs for cross-reference & flat checks (#371). */
+  schema_reg_init(&tc->schema_reg);
+  schema_reg_collect(&tc->schema_reg, nodes, count);
+
+  /* Pass 1: register struct names (and all-flat schema structs) so forward / pointer self-references resolve. */
   uint32_t indices[TYPER_MAX_STRUCTS];
   uint32_t def_map_n = 0;
   AstNode* def_nodes[TYPER_MAX_STRUCTS];
 
   for (uint32_t i = 0; i < count; i++) {
     AstNode* n = nodes[i];
-    if (!n || n->type != AST_DEFSTRUCT) continue;
-    uint32_t existing = typer__struct_index(tc, n->data.defstruct.name, n->data.defstruct.name_len);
+    if (!n) continue;
+    const char* sname = NULL;
+    uint32_t sname_len = 0;
+    if (n->type == AST_DEFSTRUCT) {
+      sname = n->data.defstruct.name;
+      sname_len = n->data.defstruct.name_len;
+    } else if (n->type == AST_DEFSCHEMA && schema_is_flat_struct(&tc->schema_reg, n)) {
+      sname = n->data.defschema.name;
+      sname_len = n->data.defschema.name_len;
+      n->data.defschema.is_flat = 1;
+    } else {
+      continue;
+    }
+    uint32_t existing = typer__struct_index(tc, sname, sname_len);
     uint32_t sidx;
     if (existing != UINT32_MAX && tc->structs[existing].field_count == 0) {
       sidx = existing;
@@ -825,8 +864,8 @@ static void typer__register_structs(TyperCtx* tc, AstNode** nodes, uint32_t coun
     }
     TyperStruct* s = &tc->structs[sidx];
     memset(s, 0, sizeof(*s));
-    s->name     = n->data.defstruct.name;
-    s->name_len = n->data.defstruct.name_len;
+    s->name     = sname;
+    s->name_len = sname_len;
     n->inferred_type       = TYPE_STRUCT;
     n->inferred_struct_idx = sidx;
     if (def_map_n < TYPER_MAX_STRUCTS) {
@@ -841,17 +880,22 @@ static void typer__register_structs(TyperCtx* tc, AstNode** nodes, uint32_t coun
     AstNode* n = def_nodes[di];
     uint32_t sidx = indices[di];
     TyperStruct* s = &tc->structs[sidx];
-    uint32_t fc = n->data.defstruct.field_count;
+    bool is_schema = (n->type == AST_DEFSCHEMA);
+    uint32_t fc = is_schema ? n->data.defschema.entry_count : n->data.defstruct.field_count;
     if (fc > TYPER_MAX_STRUCT_FIELDS) fc = TYPER_MAX_STRUCT_FIELDS;
     s->field_count = (uint8_t)fc;
     for (uint32_t fi = 0; fi < fc; fi++) {
-      const char* fn = n->data.defstruct.field_names[fi];
-      uint32_t    fl = n->data.defstruct.field_name_lens[fi];
-      const char* ft = n->data.defstruct.field_types[fi];
-      uint32_t    ftl = n->data.defstruct.field_type_lens[fi];
+      const char* fn  = is_schema ? n->data.defschema.entry_names[fi] : n->data.defstruct.field_names[fi];
+      uint32_t    fl  = is_schema ? n->data.defschema.entry_name_lens[fi] : n->data.defstruct.field_name_lens[fi];
+      const char* ft  = is_schema ? n->data.defschema.entry_types[fi] : n->data.defstruct.field_types[fi];
+      uint32_t    ftl = is_schema ? n->data.defschema.entry_type_lens[fi] : n->data.defstruct.field_type_lens[fi];
+      char v2_buf[256];
+      if (is_schema) {
+        typer__schema_type_to_v2(ft, ftl, v2_buf, sizeof(v2_buf), &ft, &ftl);
+      }
       s->field_names[fi]     = fn;
       s->field_name_lens[fi] = fl;
-      s->field_is_mut[fi]    = n->data.defstruct.field_mutable[fi] != 0;
+      s->field_is_mut[fi]    = (is_schema ? n->data.defschema.entry_mutable[fi] : n->data.defstruct.field_mutable[fi]) != 0;
       s->field_struct_idxs[fi] = UINT32_MAX;
       s->field_buf_lens[fi]    = 0;
 
@@ -886,6 +930,19 @@ static void typer__register_structs(TyperCtx* tc, AstNode** nodes, uint32_t coun
   /* Pass 3: compute deterministic LP64 LE layout (detecting recursive cycles). */
   for (uint32_t di = 0; di < def_map_n; di++) {
     typer__compute_struct_layout(tc, indices[di], def_nodes[di]->start);
+  }
+
+  /* Pass 4: validate every `schema` declaration resolves to a valid Unir table (#371). */
+  for (uint32_t i = 0; i < count; i++) {
+    AstNode* n = nodes[i];
+    if (!n || n->type != AST_DEFSCHEMA) continue;
+    SchemaTable tbl;
+    char err[192];
+    err[0] = '\0';
+    if (!schema_build_table(&tc->schema_reg, n->data.defschema.name, n->data.defschema.name_len,
+                            &tbl, err, sizeof(err))) {
+      typer__errorf(tc, n->start, "schema error: %s", err[0] ? err : "invalid schema");
+    }
   }
 }
 

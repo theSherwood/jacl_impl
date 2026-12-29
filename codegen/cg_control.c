@@ -31,6 +31,17 @@ static void collect_bound(AstNode *node, const char **ns, uint32_t *ls, int *n) 
     if ((hid == HEAD_DEF || hid == HEAD_MUT || hid == HEAD_FOR) &&
         argc >= 1 && args[0]->type == AST_LIT_STRING)
       set_add(ns, ls, n, args[0]->data.lit_string.value, args[0]->data.lit_string.length);
+    if (hid == HEAD_MATCH && argc >= 2 && args[argc - 1]->type == AST_BLOCK) {
+      AstNode *arms = args[argc - 1];
+      for (uint32_t i = 0; i < arms->data.block.count; i++) {
+        AstNode *arm = arms->data.block.commands[i];
+        if (arm && arm->type == AST_COMMAND && arm->data.command.arg_count == 2 &&
+            arm->data.command.args[0]->type == AST_LIT_STRING) {
+          set_add(ns, ls, n, arm->data.command.args[0]->data.lit_string.value,
+                  arm->data.command.args[0]->data.lit_string.length);
+        }
+      }
+    }
     for (uint32_t i = 0; i < argc; i++) collect_bound(args[i], ns, ls, n);
   }
 }
@@ -405,6 +416,133 @@ static IrVal compile_if_chain(Cx *cx, AstNode **args, uint32_t argc, uint32_t st
 
 static IrVal compile_if(Cx *cx, AstNode *node) {
   return compile_if_chain(cx, node->data.command.args, node->data.command.arg_count, 0);
+}
+
+#define MATCH_SCRUT "\x01""m-scrut"
+#define MATCH_SCRUT_LEN 8
+
+static IrVal compile_match_arm(Cx *cx, AstNode **arms, uint32_t count, uint32_t idx) {
+  if (idx >= count) return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+  AstNode *arm = arms[idx];
+  if (!arm || arm->type != AST_COMMAND || arm->data.command.arg_count < 1 ||
+      arm->data.command.arg_count > 2) {
+    cx_fail(cx, "invalid match arm (expected `Pattern [bind] { body }`)"); return 0;
+  }
+  uint32_t ac = arm->data.command.arg_count;
+  AstNode *pat = arm->data.command.head;
+  AstNode *bind = (ac == 2) ? arm->data.command.args[0] : NULL;
+  AstNode *body = arm->data.command.args[ac - 1];
+  if (!body || body->type != AST_BLOCK) {
+    cx_fail(cx, "match arm expects a { body } block"); return 0;
+  }
+
+  int is_else = pat && (kw_is(pat, "else", 4) || kw_is(pat, "_", 1));
+  if (is_else) {
+    scope_enter(cx);
+    if (bind && bind->type == AST_LIT_STRING && !kw_is(bind, "_", 1)) {
+      Binding *bs = env_lookup(cx, MATCH_SCRUT, MATCH_SCRUT_LEN);
+      env_define(cx, bind->data.lit_string.value, bind->data.lit_string.length,
+                 bs->value, 0, bind->scope_mark);
+    }
+    IrVal res = compile_expr(cx, body);
+    scope_exit(cx);
+    return res;
+  }
+
+  if (!frame_guard(cx)) return 0;
+
+  IrVal truth = 0;
+  if (bind) {
+    /* Tagged payload variant: `Variant bind { body }` matches 1-entry map `{"Variant": payload}`. */
+    if (!pat || pat->type != AST_LIT_STRING || bind->type != AST_LIT_STRING) {
+      cx_fail(cx, "match variant arm expects `Variant bind { body }`"); return 0;
+    }
+    IrVal tag_s = compile_string_literal(cx, pat->data.lit_string.value, pat->data.lit_string.length);
+    Binding *bs = env_lookup(cx, MATCH_SCRUT, MATCH_SCRUT_LEN);
+    IrVal ha[] = {cx->sp, bs->value, tag_s};
+    IrVal has_v = emit_rt_call(cx, "jacl_map_has_v", ha, 3);
+    int ph = pin_push(cx, has_v);
+    bs = env_lookup(cx, MATCH_SCRUT, MATCH_SCRUT_LEN);
+    IrVal la[] = {cx->sp, bs->value};
+    IrVal len_v = emit_rt_call(cx, "jacl_len", la, 2);
+    has_v = pin_get(cx, ph); pin_drop(cx, ph);
+    IrVal is_has = irb_intcmp(cx->f, cx->cur, IRB_I64, IRB_EQ, has_v,
+                              irb_const_i64(cx->f, cx->cur, JACLVAL_TRUE));
+    IrVal is_one = irb_intcmp(cx->f, cx->cur, IRB_I64, IRB_EQ, len_v,
+                              irb_const_i64(cx->f, cx->cur, jaclval_i32(1)));
+    truth = irb_intbin(cx->f, cx->cur, IRB_I32, IRB_AND, is_has, is_one);
+  } else {
+    /* Unit variant (`Ok`) or scalar/string/bool literal (`0`, `"hi"`, `$true`). */
+    IrVal pat_v = compile_expr(cx, pat);
+    if (cx->failed) return 0;
+    Binding *bs = env_lookup(cx, MATCH_SCRUT, MATCH_SCRUT_LEN);
+    IrVal eq_v = emit_binop_call(cx, "jacl_eq", bs->value, pat_v);
+    truth = irb_intcmp(cx->f, cx->cur, IRB_I64, IRB_EQ, eq_v,
+                       irb_const_i64(cx->f, cx->cur, JACLVAL_TRUE));
+  }
+
+  int w = frame_width(cx);
+  IrBlock then_blk = new_i64_block(cx, w);
+  IrBlock else_blk = new_i64_block(cx, w);
+  IrBlock join_blk = new_i64_block(cx, w + 1);
+  IrVal frame[IRB_MAX_FRAME + 2];
+  fill_frame(cx, frame);
+  irb_br_if(cx->f, cx->cur, truth, then_blk, frame, w, else_blk, frame, w);
+
+  /* then: bind payload (if any) and run body */
+  enter_frame_block(cx, then_blk);
+  scope_enter(cx);
+  if (bind && !kw_is(bind, "_", 1)) {
+    IrVal tag_s = compile_string_literal(cx, pat->data.lit_string.value, pat->data.lit_string.length);
+    Binding *bs = env_lookup(cx, MATCH_SCRUT, MATCH_SCRUT_LEN);
+    IrVal ga[] = {cx->sp, bs->value, tag_s};
+    IrVal payload = emit_rt_call(cx, "jacl_map_get", ga, 3);
+    env_define(cx, bind->data.lit_string.value, bind->data.lit_string.length,
+               payload, 0, bind->scope_mark);
+  }
+  IrVal then_res = compile_expr(cx, body);
+  scope_exit(cx);
+  if (cx->failed) return 0;
+  IrVal targs[IRB_MAX_FRAME + 2];
+  fill_frame(cx, targs); targs[w] = then_res;
+  irb_br(cx->f, cx->cur, join_blk, targs, w + 1);
+
+  /* else: try remaining arms */
+  enter_frame_block(cx, else_blk);
+  IrVal else_res = compile_match_arm(cx, arms, count, idx + 1);
+  if (cx->failed) return 0;
+  IrVal eargs[IRB_MAX_FRAME + 2];
+  fill_frame(cx, eargs); eargs[w] = else_res;
+  irb_br(cx->f, cx->cur, join_blk, eargs, w + 1);
+
+  enter_frame_block(cx, join_blk);
+  return (IrVal)w;
+}
+
+static IrVal compile_match(Cx *cx, AstNode *node) {
+  uint32_t argc = node->data.command.arg_count;
+  AstNode **args = node->data.command.args;
+  AstNode *scrut = NULL;
+  AstNode *arms_blk = NULL;
+  if (argc == 2 && args[1]->type == AST_BLOCK) {
+    scrut = args[0]; arms_blk = args[1];
+  } else if (argc == 3 && args[0]->type == AST_LIT_STRING && args[2]->type == AST_BLOCK) {
+    scrut = args[1]; arms_blk = args[2];
+  } else if (argc == 4 && kw_is(args[1], "as", 2) && args[3]->type == AST_BLOCK) {
+    scrut = args[0]; arms_blk = args[3];
+  } else {
+    cx_fail(cx, "match expects `match $expr { ... }` or `match Schema $expr { ... }`");
+    return 0;
+  }
+
+  scope_enter(cx);
+  IrVal sv = compile_expr(cx, scrut);
+  if (cx->failed) { scope_exit(cx); return 0; }
+  env_define(cx, MATCH_SCRUT, MATCH_SCRUT_LEN, sv, 0, 0);
+  IrVal res = compile_match_arm(cx, arms_blk->data.block.commands,
+                                arms_blk->data.block.count, 0);
+  scope_exit(cx);
+  return res;
 }
 
 /* Short-circuit `&&` / `||` over two operands: `a && b` → `if a { b } { false }`,

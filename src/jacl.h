@@ -181,7 +181,8 @@ typedef enum {
   AST_SPREAD,
   AST_SHELL_CMD,
   AST_CTX_DECL,
-  AST_ERROR
+  AST_ERROR,
+  AST_DEFSCHEMA
 } AstNodeType;
 
 /* HeadId — interned identifier for well-known command head names.
@@ -345,10 +346,11 @@ typedef enum {
   /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
   HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
 
-  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210) */
+  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210, #371) */
   HEAD_SIZEOF, HEAD_ALIGNOF,
   HEAD_AS_SLICE, HEAD_SLICE_LEN, HEAD_SLICE_GET, HEAD_SLICE_SET,
   HEAD_OUTPUT, HEAD_FRAME_VIEW,
+  HEAD_SCHEMA_OF, HEAD_SCHEMA_DESC,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -394,6 +396,16 @@ struct AstNode {
              const char** field_types; uint32_t* field_type_lens;
              uint8_t* field_mutable;
              uint32_t field_count; }                              defstruct;
+    struct { const char* name; uint32_t name_len;
+             uint8_t kind;
+             uint8_t profile;
+             uint8_t tag_bytes;
+             uint8_t is_flat;
+             const char** entry_names; uint32_t* entry_name_lens;
+             const char** entry_types; uint32_t* entry_type_lens;
+             uint8_t* entry_mutable;
+             uint32_t entry_count;
+             const char* target_type; uint32_t target_type_len; } defschema;
     struct { const char* name; uint32_t name_len;
              const char** param_names; uint32_t* param_name_lens;
              uint32_t param_count; bool variadic;
@@ -893,5 +905,71 @@ extern void     jacl_caps_parse_manifest(const char *src, JaclCapManifest *out);
 extern bool     jacl_caps_check(const JaclCapFootprint *fp, const JaclCapManifest *m,
                                 char *err_out, uint32_t err_cap);
 extern uint32_t jacl_caps_format_json(const JaclCapFootprint *fp, char *buf, uint32_t cap);
+
+/* --- unified schema declarations & pre-order Unir table builder (schema.c, #371) --- */
+#define SCHEMA_MAX_DECLS    128
+#define SCHEMA_MAX_TYPES    256
+#define SCHEMA_MAX_MEMBERS  64
+#define SCHEMA_KEY_MAX      192
+
+typedef enum {
+  SCHEMA_KIND_STRUCT = 0,
+  SCHEMA_KIND_SUM    = 1,
+  SCHEMA_KIND_ALIAS  = 2
+} SchemaKind;
+
+typedef enum {
+  STYPE_PRIM = 0,
+  STYPE_STRUCT,
+  STYPE_SUM,
+  STYPE_LIST,
+  STYPE_ARRAY,
+  STYPE_OPTIONAL,
+  STYPE_SECRET,
+  STYPE_DECIMAL64,
+  STYPE_DECIMAL128
+} SchemaTypeTag;
+
+typedef struct {
+  SchemaTypeTag tag;
+  const char*   name;
+  uint32_t      name_len;
+  uint32_t      elem_idx;
+  uint32_t      array_len;
+  uint8_t       tag_bytes;
+  uint32_t      member_count;
+  const char*   member_names[SCHEMA_MAX_MEMBERS];
+  uint32_t      member_name_lens[SCHEMA_MAX_MEMBERS];
+  uint8_t       member_has_type[SCHEMA_MAX_MEMBERS];
+  uint32_t      member_type_idxs[SCHEMA_MAX_MEMBERS];
+} SchemaTypeEntry;
+
+typedef struct {
+  SchemaTypeEntry entries[SCHEMA_MAX_TYPES];
+  char            keys[SCHEMA_MAX_TYPES][SCHEMA_KEY_MAX];
+  uint32_t        key_lens[SCHEMA_MAX_TYPES];
+  uint32_t        count;
+  uint8_t         profile;
+  uint32_t        root_idx;
+} SchemaTable;
+
+typedef struct {
+  const char* name;
+  uint32_t    name_len;
+  AstNode*    node;
+} SchemaDeclRef;
+
+typedef struct {
+  SchemaDeclRef decls[SCHEMA_MAX_DECLS];
+  uint32_t      count;
+} SchemaRegistry;
+
+extern void     schema_reg_init(SchemaRegistry* reg);
+extern void     schema_reg_add(SchemaRegistry* reg, AstNode* node);
+extern void     schema_reg_collect(SchemaRegistry* reg, AstNode** nodes, uint32_t count);
+extern AstNode* schema_reg_find(const SchemaRegistry* reg, const char* name, uint32_t len);
+extern bool     schema_is_flat_struct(const SchemaRegistry* reg, AstNode* node);
+extern bool     schema_build_table(const SchemaRegistry* reg, const char* name, uint32_t name_len,
+                                   SchemaTable* out, char* err, size_t err_cap);
 
 #endif /* JACL_H */

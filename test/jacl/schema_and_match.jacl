@@ -1,0 +1,144 @@
+## Unified `schema` declarations + open-by-default `match` (#371)
+
+## 1. All-flat schema bridges seamlessly to Type System v2 LP64 LE struct.
+struct RefPt {i32 x, i32 y}
+schema Pt    {i32 x, i32 y}
+schema Pad   {u8 a, i64 b}
+struct RefPad {u8 a, i64 b}
+schema Fixed {[array 4 u8] bytes, i32 tag}
+
+assert [== [sizeof Pt] [sizeof RefPt]]
+assert [== [alignof Pt] [alignof RefPt]]
+assert [== [sizeof Pad] [sizeof RefPad]]
+assert [== [alignof Pad] [alignof RefPad]]
+assert [== [sizeof Fixed] 8]
+
+def p [Pt x 10 y 25]
+assert [== $p->x 10]
+assert [== $p->y 25]
+def raw [fstruct-to-bytes $p]
+def p2 [frame-view Pt $raw]
+assert [== $p2->x 10]
+assert [== $p2->y 25]
+
+## 2. Rich Unir schemas emit exact pre-order ConnectionSchema descriptors matching unir-schemac.
+schema File    {text name, i64 size, bool dir}
+schema Version {u64 version, timestamp at, u64 lines, u64 bytes}
+schema Note    {[optional u64] line, text note}
+schema Node    {text name, [list Node] children}
+schema Shape   [sum {Square u32, Empty}]
+schema Thing   {Shape shape, bytes hash}
+schema Reply   [sum {Ok, Info File, Error text}]
+schema Steps   [latest-wins text]
+schema SecretRow {[secret text] token, [Decimal64 2] amount, [Decimal128 4] balance}
+
+## Pre-order check for File:
+##   0: struct File {name:1, size:2, dir:3}
+##   1: "text", 2: "i64", 3: "bool"
+def file_d [schema-desc File]
+def file_types [map-get $file_d "types"]
+assert [== [vec-len $file_types] 4]
+assert [== [vec-get $file_types 1] "text"]
+assert [== [vec-get $file_types 2] "i64"]
+assert [== [vec-get $file_types 3] "bool"]
+def f0 [map-get [vec-get $file_types 0] "struct"]
+assert [== [map-get $f0 "name"] "File"]
+def fsub [vec-get [map-get $file_d "substreams"] 0]
+assert [== [map-get $fsub "name"] "values"]
+assert [== [map-get $fsub "type"] 0]
+assert [== [map-get $fsub "profile"] 1]
+
+## Pre-order check for recursive Node:
+##   0: struct Node {name:1, children:2}
+##   1: "text"
+##   2: {"list": 0}
+def node_d [schema-desc Node]
+def node_types [map-get $node_d "types"]
+assert [== [vec-len $node_types] 3]
+assert [== [vec-get $node_types 1] "text"]
+assert [== [map-get [vec-get $node_types 2] "list"] 0]
+
+## Pre-order check for latest-wins Steps:
+def steps_d [schema-desc Steps]
+assert [== [vec-get [map-get $steps_d "types"] 0] "text"]
+assert [== [map-get [vec-get [map-get $steps_d "substreams"] 0] "profile"] 3]
+
+## Pre-order check for Thing (nested sum Shape + bytes):
+##   0: struct Thing {shape:1, hash:3}
+##   1: sum Shape {Square:2, Empty}
+##   2: "u32"
+##   3: "bytes"
+def thing_d [schema-desc Thing]
+def thing_types [map-get $thing_d "types"]
+assert [== [vec-len $thing_types] 4]
+assert [== [vec-get $thing_types 2] "u32"]
+assert [== [vec-get $thing_types 3] "bytes"]
+def s1 [map-get [vec-get $thing_types 1] "sum"]
+assert [== [map-get $s1 "name"] "Shape"]
+assert [== [map-get $s1 "tag"] 1]
+
+## Secret & Decimal descriptors:
+def sec_d [schema-desc SecretRow]
+def sec_types [map-get $sec_d "types"]
+assert [== [map-get [vec-get $sec_types 1] "secret"] 2]
+assert [== [vec-get $sec_types 2] "text"]
+assert [== [map-get [vec-get $sec_types 3] "decimal64"] 2]
+assert [== [map-get [vec-get $sec_types 4] "decimal128"] 4]
+
+## 3. Open-by-default `match` on dynamic sums, scalars, wildcard, and `else`.
+proc handle_open {reply} {
+  match $reply {
+    Ok      { "done" }
+    Info v  { map-get $v "name" }
+    Error e { concat "err:" $e }
+    else x  { concat "other:" [to-string $x] }
+  }
+}
+
+assert [== [handle_open "Ok"] "done"]
+assert [== [handle_open [map "Info" [map "name" "readme.md" "size" 10]]] "readme.md"]
+assert [== [handle_open [map "Error" "nope"]] "err:nope"]
+assert [== [handle_open "FutureVariant"] "other:FutureVariant"]
+
+## Open match without else returns nil on unmatched values.
+def unmatched [match "Unknown" {
+  Ok { 1 }
+  Error _ { 2 }
+}]
+assert [== $unmatched $nil]
+
+## Scalar & literal match + ignore payload with `_`.
+proc classify {n} {
+  match $n {
+    0     { "zero" }
+    1     { "one" }
+    "hi"  { "greet" }
+    $true { "yes" }
+    _     { "rest" }
+  }
+}
+assert [== [classify 0] "zero"]
+assert [== [classify 1] "one"]
+assert [== [classify "hi"] "greet"]
+assert [== [classify $true] "yes"]
+assert [== [classify 99] "rest"]
+
+## 4. Schema-checked `match` (both `match Schema $v` and `match $v as Schema`).
+proc handle_checked {reply} {
+  match Reply $reply {
+    Ok      { 1 }
+    Info v  { map-get $v "size" }
+    Error _ { -1 }
+  }
+}
+assert [== [handle_checked "Ok"] 1]
+assert [== [handle_checked [map "Info" [map "size" 77]]] 77]
+assert [== [handle_checked [map "Error" "bad"]] -1]
+
+def r2 [match [map "Square" 9] as Shape {
+  Square s { * $s $s }
+  else     { 0 }
+}]
+assert [== $r2 81]
+
+print "ok"

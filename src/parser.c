@@ -1384,6 +1384,429 @@ AstNode* parser__parse_defstruct(Parser* p) {
 }
 
 /* -------------------------------------------------------------------------
+ * Internal: Parse unified `schema` declaration (#371)
+ *
+ * Forms:
+ *   schema Pt    {i32 x, i32 y}
+ *   schema File  {text name, i64 size, bool dir}
+ *   schema Note  {[optional u64] line, text note}
+ *   schema Reply [sum {Ok, Info File, Error text}]
+ *   schema Steps [latest-wins text]
+ *   schema Texts text
+ * ------------------------------------------------------------------------- */
+
+static bool parser__is_op_str(Token* tok, const char* op, uint32_t len) {
+  return tok && tok->type == TOKEN_OPERATOR && tok->length == len &&
+         memcmp(tok->payload.text, op, len) == 0;
+}
+
+static const char* parser__parse_schema_type(Parser* p, uint32_t* out_len) {
+  Token* tok = parser__peek(p);
+  char buf[256];
+  int n = -1;
+
+  if (tok->type == TOKEN_WORD) {
+    const char* w = tok->payload.text;
+    uint32_t wl = tok->length;
+    parser__advance(p);
+
+    /* Angle-bracket generic shorthands: secret<T>, optional<T>, list<T>, array<T, N>. */
+    if (!parser__at_end(p) && parser__is_op_str(parser__peek(p), "<", 1) &&
+        ((wl == 6 && memcmp(w, "secret", 6) == 0) ||
+         (wl == 8 && memcmp(w, "optional", 8) == 0) ||
+         (wl == 4 && memcmp(w, "list", 4) == 0) ||
+         (wl == 5 && memcmp(w, "array", 5) == 0))) {
+      parser__advance(p); /* consume '<' */
+      if (wl == 5 && memcmp(w, "array", 5) == 0) {
+        /* Support both array<N, T> and array<T, N>. */
+        uint32_t arr_n = 0;
+        const char* elem = NULL; uint32_t elen = 0;
+        if (parser__peek(p)->type == TOKEN_INT) {
+          arr_n = (uint32_t)parser__peek(p)->payload.int_val;
+          parser__advance(p);
+          if (parser__peek(p)->type == TOKEN_COMMA) parser__advance(p);
+          elem = parser__parse_schema_type(p, &elen);
+          if (!elem) return NULL;
+        } else {
+          elem = parser__parse_schema_type(p, &elen);
+          if (!elem) return NULL;
+          if (parser__peek(p)->type == TOKEN_COMMA) parser__advance(p);
+          if (parser__peek(p)->type != TOKEN_INT) {
+            parser__error(p, "expected integer length in array<T, N>", parser__peek(p));
+            return NULL;
+          }
+          arr_n = (uint32_t)parser__peek(p)->payload.int_val;
+          parser__advance(p);
+        }
+        if (!parser__is_op_str(parser__peek(p), ">", 1)) {
+          parser__error(p, "expected '>' to close array<...>", parser__peek(p));
+          return NULL;
+        }
+        parser__advance(p);
+        n = snprintf(buf, sizeof(buf), "array{%u,%.*s}", arr_n, (int)elen, elem);
+      } else {
+        uint32_t ilen = 0;
+        const char* inner = parser__parse_schema_type(p, &ilen);
+        if (!inner) return NULL;
+        if (!parser__is_op_str(parser__peek(p), ">", 1)) {
+          parser__error(p, "expected '>' to close generic schema type", parser__peek(p));
+          return NULL;
+        }
+        parser__advance(p);
+        n = snprintf(buf, sizeof(buf), "%.*s{%.*s}", (int)wl, w, (int)ilen, inner);
+      }
+    } else if (!parser__at_end(p) && parser__peek(p)->type == TOKEN_LPAREN &&
+               ((wl == 9 && (memcmp(w, "Decimal64", 9) == 0 || memcmp(w, "decimal64", 9) == 0)) ||
+                (wl == 10 && (memcmp(w, "Decimal128", 10) == 0 || memcmp(w, "decimal128", 10) == 0)))) {
+      /* Decimal64(S) / Decimal128(S) shorthand. */
+      parser__advance(p); /* '(' */
+      Token* sc = parser__peek(p);
+      if (sc->type != TOKEN_INT || sc->payload.int_val < 0) {
+        parser__error(p, "expected non-negative integer scale in Decimal(S)", sc);
+        return NULL;
+      }
+      int64_t scale = sc->payload.int_val;
+      parser__advance(p);
+      if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RPAREN) {
+        parser__error(p, "expected ')' to close Decimal(S)", parser__peek(p));
+        return NULL;
+      }
+      parser__advance(p);
+      n = snprintf(buf, sizeof(buf), "%s{%lld}",
+                   wl == 9 ? "decimal64" : "decimal128", (long long)scale);
+    } else {
+      *out_len = wl;
+      return w;
+    }
+  } else if (tok->type == TOKEN_LBRACKET) {
+    /* Bracketed schema types: [optional T], [list T], [secret T], [array N T],
+     * [Decimal64 S], [Decimal128 S], or Type System v2 [Buf N T]/[Ptr T]/[Slice T]/[Arr T]/[FnPtr ...]/[struct ...]. */
+    if (p->pos + 1 < p->count && p->tokens[p->pos + 1].type == TOKEN_WORD) {
+      const char* h = p->tokens[p->pos + 1].payload.text;
+      uint32_t hl = p->tokens[p->pos + 1].length;
+      if ((hl == 8 && memcmp(h, "optional", 8) == 0) ||
+          (hl == 4 && memcmp(h, "list", 4) == 0) ||
+          (hl == 6 && memcmp(h, "secret", 6) == 0)) {
+        parser__advance(p); /* '[' */
+        parser__advance(p); /* head */
+        uint32_t ilen = 0;
+        const char* inner = parser__parse_schema_type(p, &ilen);
+        if (!inner) return NULL;
+        if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+          parser__error(p, "expected ']' to close schema type", parser__peek(p));
+          return NULL;
+        }
+        parser__advance(p);
+        n = snprintf(buf, sizeof(buf), "%.*s{%.*s}", (int)hl, h, (int)ilen, inner);
+      } else if (hl == 5 && memcmp(h, "array", 5) == 0) {
+        parser__advance(p); /* '[' */
+        parser__advance(p); /* 'array' */
+        Token* nt = parser__peek(p);
+        if (nt->type != TOKEN_INT || nt->payload.int_val < 0) {
+          parser__error(p, "[array N T] N must be a non-negative integer", nt);
+          return NULL;
+        }
+        uint32_t arr_n = (uint32_t)nt->payload.int_val;
+        parser__advance(p);
+        uint32_t ilen = 0;
+        const char* inner = parser__parse_schema_type(p, &ilen);
+        if (!inner) return NULL;
+        if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+          parser__error(p, "expected ']' to close [array N T]", parser__peek(p));
+          return NULL;
+        }
+        parser__advance(p);
+        n = snprintf(buf, sizeof(buf), "array{%u,%.*s}", arr_n, (int)ilen, inner);
+      } else if ((hl == 9 && (memcmp(h, "Decimal64", 9) == 0 || memcmp(h, "decimal64", 9) == 0)) ||
+                 (hl == 10 && (memcmp(h, "Decimal128", 10) == 0 || memcmp(h, "decimal128", 10) == 0))) {
+        parser__advance(p); /* '[' */
+        parser__advance(p); /* head */
+        Token* sc = parser__peek(p);
+        if (sc->type != TOKEN_INT || sc->payload.int_val < 0) {
+          parser__error(p, "expected non-negative integer scale for Decimal", sc);
+          return NULL;
+        }
+        int64_t scale = sc->payload.int_val;
+        parser__advance(p);
+        if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+          parser__error(p, "expected ']' to close Decimal type", parser__peek(p));
+          return NULL;
+        }
+        parser__advance(p);
+        n = snprintf(buf, sizeof(buf), "%s{%lld}",
+                     hl == 9 ? "decimal64" : "decimal128", (long long)scale);
+      } else if (p->tokens[p->pos + 1].type == TOKEN_STRUCT ||
+                 (hl == 6 && memcmp(h, "struct", 6) == 0)) {
+        return parser__parse_inline_struct_type(p, out_len);
+      } else {
+        return parser__parse_compound_field_type(p, out_len);
+      }
+    } else {
+      return parser__parse_compound_field_type(p, out_len);
+    }
+  } else {
+    parser__error(p, "expected schema type expression", tok);
+    return NULL;
+  }
+
+  if (n < 0 || (uint32_t)n >= sizeof(buf)) {
+    parser__error(p, "schema type canonical form too long", tok);
+    return NULL;
+  }
+  char* res = (char*)arena_alloc(p->arena, (uint32_t)n + 1);
+  memcpy(res, buf, (uint32_t)n);
+  res[n] = '\0';
+  *out_len = (uint32_t)n;
+  return res;
+}
+
+static bool parser__profile_name(const char* s, uint32_t len, uint8_t* out_profile) {
+  if (len == 3 && memcmp(s, "raw", 3) == 0) { *out_profile = 0; return true; }
+  if (len == 9 && memcmp(s, "sequenced", 9) == 0) { *out_profile = 1; return true; }
+  if (len == 15 && memcmp(s, "lossy-sequenced", 15) == 0) { *out_profile = 2; return true; }
+  if (len == 11 && memcmp(s, "latest-wins", 11) == 0) { *out_profile = 3; return true; }
+  if (len == 11 && memcmp(s, "coordinated", 11) == 0) { *out_profile = 4; return true; }
+  if (len == 12 && memcmp(s, "differential", 12) == 0) { *out_profile = 5; return true; }
+  return false;
+}
+
+static bool parser__is_schema_decl(Parser* p) {
+  Token* t0 = parser__peek(p);
+  if (t0->type != TOKEN_WORD || t0->length != 6 || memcmp(t0->payload.text, "schema", 6) != 0)
+    return false;
+  if (p->pos + 2 >= p->count) return false;
+  Token* t1 = &p->tokens[p->pos + 1];
+  Token* t2 = &p->tokens[p->pos + 2];
+  if (t1->type != TOKEN_WORD) return false;
+  return t2->type == TOKEN_LBRACE || t2->type == TOKEN_LBRACKET || t2->type == TOKEN_WORD;
+}
+
+static AstNode* parser__parse_defschema(Parser* p) {
+  Token* kw_tok = parser__advance(p); /* consume 'schema' */
+  SourcePos start = parser__token_start(kw_tok);
+
+  Token* name_tok = parser__peek(p);
+  if (name_tok->type != TOKEN_WORD) {
+    return parser__error(p, "expected schema name after 'schema'", name_tok);
+  }
+  parser__advance(p);
+  const char* sname = name_tok->payload.text;
+  uint32_t sname_len = name_tok->length;
+
+  uint8_t profile = 1; /* sequenced default */
+  bool wrapped_profile = false;
+  Token* profile_open = NULL;
+
+  /* Optional outer profile wrapper: `[latest-wins ...]` / `[sequenced ...]` / etc. */
+  if (parser__peek(p)->type == TOKEN_LBRACKET && p->pos + 1 < p->count &&
+      p->tokens[p->pos + 1].type == TOKEN_WORD &&
+      parser__profile_name(p->tokens[p->pos + 1].payload.text,
+                           p->tokens[p->pos + 1].length, &profile)) {
+    profile_open = parser__advance(p); /* '[' */
+    parser__advance(p);                /* profile name */
+    wrapped_profile = true;
+  }
+
+  AstNode* node = ast_alloc(p->arena);
+  node->type = AST_DEFSCHEMA;
+  node->start = start;
+  node->data.defschema.name = sname;
+  node->data.defschema.name_len = sname_len;
+  node->data.defschema.profile = profile;
+  node->data.defschema.tag_bytes = 1;
+
+  SourcePos last_end = parser__token_end(name_tok);
+
+  if (!parser__at_end(p) && parser__peek(p)->type == TOKEN_LBRACE) {
+    /* Struct schema: `{ [mut] Type name, ... }` */
+    Token* open = parser__advance(p);
+    const char* tmp_names[DEFSTRUCT_MAX_FIELDS];
+    uint32_t tmp_nlens[DEFSTRUCT_MAX_FIELDS];
+    const char* tmp_types[DEFSTRUCT_MAX_FIELDS];
+    uint32_t tmp_tlens[DEFSTRUCT_MAX_FIELDS];
+    uint8_t tmp_mut[DEFSTRUCT_MAX_FIELDS];
+    uint32_t fc = 0;
+
+    while (!parser__at_end(p) && parser__peek(p)->type != TOKEN_RBRACE) {
+      while (!parser__at_end(p) &&
+             (parser__peek(p)->type == TOKEN_COMMA ||
+              parser__peek(p)->type == TOKEN_NEWLINE ||
+              parser__peek(p)->type == TOKEN_SEMICOLON)) {
+        parser__advance(p);
+      }
+      if (parser__at_end(p) || parser__peek(p)->type == TOKEN_RBRACE) break;
+
+      uint8_t is_mut = 0;
+      if (parser__peek(p)->type == TOKEN_MUT) {
+        parser__advance(p);
+        is_mut = 1;
+      }
+
+      uint32_t tlen = 0;
+      const char* tstr = parser__parse_schema_type(p, &tlen);
+      if (!tstr) return parser__error(p, "invalid field type in schema", parser__peek(p));
+
+      Token* fname = parser__peek(p);
+      if (fname->type != TOKEN_WORD) {
+        return parser__error(p, "expected field name after type in schema", fname);
+      }
+      parser__advance(p);
+
+      if (fc >= DEFSTRUCT_MAX_FIELDS) {
+        return parser__error(p, "too many fields in schema (max 64)", kw_tok);
+      }
+      for (uint32_t i = 0; i < fc; i++) {
+        if (tmp_nlens[i] == fname->length &&
+            memcmp(tmp_names[i], fname->payload.text, fname->length) == 0) {
+          return parser__error(p, "duplicate field name in schema", fname);
+        }
+      }
+      tmp_names[fc] = fname->payload.text;
+      tmp_nlens[fc] = fname->length;
+      tmp_types[fc] = tstr;
+      tmp_tlens[fc] = tlen;
+      tmp_mut[fc] = is_mut;
+      fc++;
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACE) {
+      return parser__error(p, "expected '}' to close schema fields", open);
+    }
+    Token* close = parser__advance(p);
+    last_end = parser__token_end(close);
+
+    node->data.defschema.kind = 0; /* SCHEMA_KIND_STRUCT */
+    node->data.defschema.entry_count = fc;
+    if (fc > 0) {
+      node->data.defschema.entry_names = (const char**)arena_alloc(p->arena, sizeof(const char*) * fc);
+      node->data.defschema.entry_name_lens = (uint32_t*)arena_alloc(p->arena, sizeof(uint32_t) * fc);
+      node->data.defschema.entry_types = (const char**)arena_alloc(p->arena, sizeof(const char*) * fc);
+      node->data.defschema.entry_type_lens = (uint32_t*)arena_alloc(p->arena, sizeof(uint32_t) * fc);
+      node->data.defschema.entry_mutable = (uint8_t*)arena_alloc(p->arena, sizeof(uint8_t) * fc);
+      for (uint32_t i = 0; i < fc; i++) {
+        node->data.defschema.entry_names[i] = tmp_names[i];
+        node->data.defschema.entry_name_lens[i] = tmp_nlens[i];
+        node->data.defschema.entry_types[i] = tmp_types[i];
+        node->data.defschema.entry_type_lens[i] = tmp_tlens[i];
+        node->data.defschema.entry_mutable[i] = tmp_mut[i];
+      }
+    }
+  } else if (parser__peek(p)->type == TOKEN_LBRACKET && p->pos + 1 < p->count &&
+             p->tokens[p->pos + 1].type == TOKEN_WORD &&
+             p->tokens[p->pos + 1].length == 3 &&
+             memcmp(p->tokens[p->pos + 1].payload.text, "sum", 3) == 0) {
+    /* Sum schema: `[sum [u8|u16|u32] { Variant [Type], ... }]` */
+    Token* sopen = parser__advance(p); /* '[' */
+    parser__advance(p);                /* 'sum' */
+
+    uint8_t tag_bytes = 1;
+    if (parser__peek(p)->type == TOKEN_WORD) {
+      Token* tt = parser__peek(p);
+      if (tt->length == 2 && memcmp(tt->payload.text, "u8", 2) == 0) { tag_bytes = 1; parser__advance(p); }
+      else if (tt->length == 3 && memcmp(tt->payload.text, "u16", 3) == 0) { tag_bytes = 2; parser__advance(p); }
+      else if (tt->length == 3 && memcmp(tt->payload.text, "u32", 3) == 0) { tag_bytes = 4; parser__advance(p); }
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_LBRACE) {
+      return parser__error(p, "expected '{' after 'sum' in schema", parser__peek(p));
+    }
+    Token* bopen = parser__advance(p); /* '{' */
+
+    const char* tmp_names[DEFSTRUCT_MAX_FIELDS];
+    uint32_t tmp_nlens[DEFSTRUCT_MAX_FIELDS];
+    const char* tmp_types[DEFSTRUCT_MAX_FIELDS];
+    uint32_t tmp_tlens[DEFSTRUCT_MAX_FIELDS];
+    uint32_t vc = 0;
+
+    while (!parser__at_end(p) && parser__peek(p)->type != TOKEN_RBRACE) {
+      while (!parser__at_end(p) &&
+             (parser__peek(p)->type == TOKEN_COMMA ||
+              parser__peek(p)->type == TOKEN_NEWLINE ||
+              parser__peek(p)->type == TOKEN_SEMICOLON)) {
+        parser__advance(p);
+      }
+      if (parser__at_end(p) || parser__peek(p)->type == TOKEN_RBRACE) break;
+
+      Token* vname = parser__peek(p);
+      if (vname->type != TOKEN_WORD) {
+        return parser__error(p, "expected variant name in sum schema", vname);
+      }
+      parser__advance(p);
+
+      /* Optional payload type before ',', ';', '\n', or '}'. */
+      const char* vtype = NULL;
+      uint32_t vtlen = 0;
+      Token* nxt = parser__peek(p);
+      if (nxt->type != TOKEN_COMMA && nxt->type != TOKEN_NEWLINE &&
+          nxt->type != TOKEN_SEMICOLON && nxt->type != TOKEN_RBRACE &&
+          nxt->type != TOKEN_EOF) {
+        vtype = parser__parse_schema_type(p, &vtlen);
+        if (!vtype) return parser__error(p, "invalid variant payload type in sum schema", nxt);
+      }
+
+      if (vc >= DEFSTRUCT_MAX_FIELDS) {
+        return parser__error(p, "too many variants in sum schema (max 64)", kw_tok);
+      }
+      for (uint32_t i = 0; i < vc; i++) {
+        if (tmp_nlens[i] == vname->length &&
+            memcmp(tmp_names[i], vname->payload.text, vname->length) == 0) {
+          return parser__error(p, "duplicate variant name in sum schema", vname);
+        }
+      }
+      tmp_names[vc] = vname->payload.text;
+      tmp_nlens[vc] = vname->length;
+      tmp_types[vc] = vtype;
+      tmp_tlens[vc] = vtlen;
+      vc++;
+    }
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACE) {
+      return parser__error(p, "expected '}' to close sum variants", bopen);
+    }
+    parser__advance(p); /* '}' */
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+      return parser__error(p, "expected ']' to close [sum {...}]", sopen);
+    }
+    Token* sclose = parser__advance(p);
+    last_end = parser__token_end(sclose);
+
+    if (vc == 0) {
+      return parser__error(p, "sum schema must have at least one variant", name_tok);
+    }
+    node->data.defschema.kind = 1; /* SCHEMA_KIND_SUM */
+    node->data.defschema.tag_bytes = tag_bytes;
+    node->data.defschema.entry_count = vc;
+    node->data.defschema.entry_names = (const char**)arena_alloc(p->arena, sizeof(const char*) * vc);
+    node->data.defschema.entry_name_lens = (uint32_t*)arena_alloc(p->arena, sizeof(uint32_t) * vc);
+    node->data.defschema.entry_types = (const char**)arena_alloc(p->arena, sizeof(const char*) * vc);
+    node->data.defschema.entry_type_lens = (uint32_t*)arena_alloc(p->arena, sizeof(uint32_t) * vc);
+    for (uint32_t i = 0; i < vc; i++) {
+      node->data.defschema.entry_names[i] = tmp_names[i];
+      node->data.defschema.entry_name_lens[i] = tmp_nlens[i];
+      node->data.defschema.entry_types[i] = tmp_types[i];
+      node->data.defschema.entry_type_lens[i] = tmp_tlens[i];
+    }
+  } else {
+    /* Alias / primitive / compound stream schema: `schema Texts text`, `schema Steps [latest-wins text]` */
+    uint32_t tlen = 0;
+    const char* tstr = parser__parse_schema_type(p, &tlen);
+    if (!tstr) return parser__error(p, "invalid target type in schema", parser__peek(p));
+    last_end = parser__token_end(&p->tokens[p->pos > 0 ? p->pos - 1 : 0]);
+    node->data.defschema.kind = 2; /* SCHEMA_KIND_ALIAS */
+    node->data.defschema.target_type = tstr;
+    node->data.defschema.target_type_len = tlen;
+  }
+
+  if (wrapped_profile) {
+    if (parser__at_end(p) || parser__peek(p)->type != TOKEN_RBRACKET) {
+      return parser__error(p, "expected ']' to close profile wrapper in schema", profile_open);
+    }
+    Token* pclose = parser__advance(p);
+    last_end = parser__token_end(pclose);
+  }
+
+  node->end = last_end;
+  return node;
+}
+
+/* -------------------------------------------------------------------------
  * Internal: Check if an AST node is a compile-time constant expression
  *
  * Compile-time constants: literal int/float/bool/string, or command with
@@ -2638,6 +3061,8 @@ ParseResult parser_parse(LexResult tokens, arena_t* arena) {
       cmd = parser__parse_use(&p);
     } else if (parser__peek(&p)->type == TOKEN_STRUCT) {
       cmd = parser__parse_defstruct(&p);
+    } else if (parser__is_schema_decl(&p)) {
+      cmd = parser__parse_defschema(&p);
     } else if (parser__peek(&p)->type == TOKEN_DEFMACRO) {
       cmd = parser__parse_defmacro(&p);
     } else if (parser__peek(&p)->type == TOKEN_CTX) {
