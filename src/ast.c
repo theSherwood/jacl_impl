@@ -25,6 +25,7 @@ typedef enum {
   AST_INTERP_STRING, /* interpolated string: "hello $name" */
   AST_USE,           /* use "path" binding OR use "path" {name1, name2} */
   AST_DEFSTRUCT,     /* defstruct Name [field :type] ... */
+  AST_DEFSCHEMA,     /* schema Name {fields} / schema Name [sum {variants}] / schema Name Type */
   AST_DEFMACRO,      /* defmacro name {params} {body} */
   AST_QUOTE,         /* quote <expr> — unevaluated syntax */
   AST_SYNTAX_QUOTE,  /* syntax-quote <expr> — template with unquote holes */
@@ -213,10 +214,11 @@ typedef enum {
   /* String search, split, replace, and prefix/suffix predicates (jacl_impl#261) */
   HEAD_STR_FIND, HEAD_SPLIT, HEAD_REPLACE, HEAD_STARTS_WITH, HEAD_ENDS_WITH,
 
-  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210) */
+  /* Type System v2 C-ABI layout, slices, and Unir schema interop (#337, #340, #210, #371) */
   HEAD_SIZEOF, HEAD_ALIGNOF,
   HEAD_AS_SLICE, HEAD_SLICE_LEN, HEAD_SLICE_GET, HEAD_SLICE_SET,
   HEAD_OUTPUT, HEAD_FRAME_VIEW,
+  HEAD_SCHEMA_OF, HEAD_SCHEMA_DESC,
 
   HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
 } HeadId;
@@ -418,6 +420,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "slice-len", 9) == 0) return HEAD_SLICE_LEN;
       if (memcmp(s, "slice-get", 9) == 0) return HEAD_SLICE_GET;
       if (memcmp(s, "slice-set", 9) == 0) return HEAD_SLICE_SET;
+      if (memcmp(s, "schema-of", 9) == 0) return HEAD_SCHEMA_OF;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -456,6 +459,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-pending", 11) == 0) return HEAD_TUI_PENDING;
       if (memcmp(s, "tui-present", 11) == 0) return HEAD_TUI_PRESENT;
       if (memcmp(s, "clear-taint", 11) == 0) return HEAD_CLEAR_TAINT;
+      if (memcmp(s, "schema-desc", 11) == 0) return HEAD_SCHEMA_DESC;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
@@ -709,6 +713,16 @@ struct AstNode {
              const char** field_types; uint32_t* field_type_lens;
              uint8_t* field_mutable;
              uint32_t field_count; }                              defstruct;
+    struct { const char* name; uint32_t name_len;
+             uint8_t kind;        /* 0=struct, 1=sum, 2=alias */
+             uint8_t profile;     /* 0..5, default 1 (sequenced) */
+             uint8_t tag_bytes;   /* 1, 2, or 4 for sum */
+             uint8_t is_flat;     /* 1 if registered as Type System v2 flat struct */
+             const char** entry_names; uint32_t* entry_name_lens;
+             const char** entry_types; uint32_t* entry_type_lens;
+             uint8_t* entry_mutable;
+             uint32_t entry_count;
+             const char* target_type; uint32_t target_type_len; } defschema;
     struct { const char* name; uint32_t name_len;
              const char** param_names; uint32_t* param_name_lens;
              uint32_t param_count; bool variadic;
@@ -1098,6 +1112,42 @@ void ast__pp_node(AstStrBuf* b, AstNode* node) {
                      node->data.defstruct.field_name_lens[i]);
       }
       ast__buf_char(b, '}');
+      break;
+    }
+    case AST_DEFSCHEMA: {
+      ast__buf_cstr(b, "schema ");
+      ast__buf_str(b, node->data.defschema.name, node->data.defschema.name_len);
+      if (node->data.defschema.kind == 0) {
+        ast__buf_cstr(b, " {");
+        for (uint32_t i = 0; i < node->data.defschema.entry_count; i++) {
+          if (i > 0) ast__buf_char(b, ',');
+          ast__buf_char(b, ' ');
+          ast__buf_str(b, node->data.defschema.entry_types[i],
+                       node->data.defschema.entry_type_lens[i]);
+          ast__buf_char(b, ' ');
+          ast__buf_str(b, node->data.defschema.entry_names[i],
+                       node->data.defschema.entry_name_lens[i]);
+        }
+        ast__buf_char(b, '}');
+      } else if (node->data.defschema.kind == 1) {
+        ast__buf_cstr(b, " [sum {");
+        for (uint32_t i = 0; i < node->data.defschema.entry_count; i++) {
+          if (i > 0) ast__buf_char(b, ',');
+          ast__buf_char(b, ' ');
+          ast__buf_str(b, node->data.defschema.entry_names[i],
+                       node->data.defschema.entry_name_lens[i]);
+          if (node->data.defschema.entry_type_lens[i] > 0) {
+            ast__buf_char(b, ' ');
+            ast__buf_str(b, node->data.defschema.entry_types[i],
+                         node->data.defschema.entry_type_lens[i]);
+          }
+        }
+        ast__buf_cstr(b, "}]");
+      } else {
+        ast__buf_char(b, ' ');
+        ast__buf_str(b, node->data.defschema.target_type,
+                     node->data.defschema.target_type_len);
+      }
       break;
     }
     case AST_DEFMACRO: {

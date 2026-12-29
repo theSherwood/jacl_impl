@@ -402,7 +402,8 @@ static void typer__register_procs(TyperCtx* tc, AstNode** nodes, uint32_t count)
 static bool typer__stmt_is_control_or_void(const AstNode* stmt) {
   if (!stmt) return true;
   if (stmt->type == AST_BREAK || stmt->type == AST_CONTINUE || stmt->type == AST_RETURN ||
-      stmt->type == AST_DEFSTRUCT || stmt->type == AST_DEFMACRO || stmt->type == AST_CTX_DECL)
+      stmt->type == AST_DEFSTRUCT || stmt->type == AST_DEFSCHEMA ||
+      stmt->type == AST_DEFMACRO || stmt->type == AST_CTX_DECL)
     return true;
   if (stmt->type != AST_COMMAND) return false;
   uint8_t hid = stmt->data.command.head_id;
@@ -509,6 +510,8 @@ static bool typer__check_builtin_arity(TyperCtx* tc, AstNode* node, uint8_t hid,
     { HEAD_ALIGNOF,     "alignof",    1,  1 },
     { HEAD_OUTPUT,      "output",     1,  1 },
     { HEAD_FRAME_VIEW,  "frame-view", 2,  2 },
+    { HEAD_SCHEMA_OF,   "schema-of",  1,  1 },
+    { HEAD_SCHEMA_DESC, "schema-desc",1,  1 },
     { HEAD_TRANSFORM,   "transform",  2,  2 },
     { HEAD_FILTER,      "filter",     2,  2 },
     { HEAD_TRY,         "try",        3,  3 },
@@ -1638,6 +1641,35 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
     return;
   }
 
+  /* #371: `[schema-of Name]` and `[schema-desc Name]` — compile-time Unir schema resolution. */
+  if (hid == HEAD_SCHEMA_OF || hid == HEAD_SCHEMA_DESC) {
+    node->inferred_type = TYPE_DYN;
+    if (argc == 1) {
+      if (args[0]->type != AST_LIT_STRING ||
+          !schema_reg_find(&tc->schema_reg, args[0]->data.lit_string.value,
+                           args[0]->data.lit_string.length)) {
+        typer__errorf(tc, args[0]->start,
+                      "type error: %s expects a declared schema or struct name",
+                      hid == HEAD_SCHEMA_OF ? "schema-of" : "schema-desc");
+      }
+    }
+    return;
+  }
+
+  /* #371: `[emit $val SchemaName]` — allow a declared schema name directly as the 2nd arg. */
+  if (hid == HEAD_EMIT) {
+    if (argc >= 1) typer__infer_node(tc, args[0]);
+    if (argc >= 2) {
+      if (!(args[1]->type == AST_LIT_STRING &&
+            schema_reg_find(&tc->schema_reg, args[1]->data.lit_string.value,
+                            args[1]->data.lit_string.length))) {
+        typer__infer_node(tc, args[1]);
+      }
+    }
+    node->inferred_type = TYPE_DYN;
+    return;
+  }
+
   /* #210: `[frame-view T $bytes]` — verified zero-copy view over a Unir frame. */
   if (hid == HEAD_FRAME_VIEW) {
     if (argc == 2) {
@@ -1817,6 +1849,163 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
     if (!has_else && argc == 3 && args[1]->type == AST_BLOCK && args[2]->type == AST_BLOCK)
       has_else = true;
     if (has_else && have_branch) {
+      node->inferred_type       = (uint8_t)common;
+      node->inferred_struct_idx = common_idx;
+      node->inferred_buf_len    = common_bl;
+    } else {
+      node->inferred_type = TYPE_DYN;
+    }
+    return;
+  }
+
+  /* #371: Open-by-default `match` (with optional schema-checked sum validation).
+   *   match $scrut { Pat [bind] { body } ... [else [x] { body }] }
+   *   match SchemaName $scrut { ... }
+   *   match $scrut as SchemaName { ... } */
+  if (hid == HEAD_MATCH) {
+    AstNode* scrut = NULL;
+    AstNode* arms_blk = NULL;
+    AstNode* schema_node = NULL;
+    const char* sname = NULL;
+    uint32_t sname_len = 0;
+
+    if (argc == 2 && args[1]->type == AST_BLOCK) {
+      scrut = args[0];
+      arms_blk = args[1];
+    } else if (argc == 3 && args[0]->type == AST_LIT_STRING && args[2]->type == AST_BLOCK) {
+      sname = args[0]->data.lit_string.value;
+      sname_len = args[0]->data.lit_string.length;
+      scrut = args[1];
+      arms_blk = args[2];
+    } else if (argc == 4 && typer__word_eq(args[1], "as", 2) &&
+               args[2]->type == AST_LIT_STRING && args[3]->type == AST_BLOCK) {
+      scrut = args[0];
+      sname = args[2]->data.lit_string.value;
+      sname_len = args[2]->data.lit_string.length;
+      arms_blk = args[3];
+    } else {
+      typer__errorf(tc, node->start,
+                    "type error: match expects `match $expr { ... }` or `match Schema $expr { ... }`");
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+
+    typer__infer_node(tc, scrut);
+
+    if (sname) {
+      schema_node = schema_reg_find(&tc->schema_reg, sname, sname_len);
+      if (!schema_node || schema_node->type != AST_DEFSCHEMA ||
+          schema_node->data.defschema.kind != SCHEMA_KIND_SUM) {
+        typer__errorf(tc, node->start,
+                      "type error: match schema '%.*s' is not a declared sum schema",
+                      (int)sname_len, sname);
+        schema_node = NULL;
+      }
+    }
+
+    bool covered[SCHEMA_MAX_MEMBERS];
+    memset(covered, 0, sizeof(covered));
+    bool has_fallback = false;
+    JaclType common = TYPE_DYN;
+    uint32_t common_idx = UINT32_MAX;
+    uint32_t common_bl = 0;
+    bool have_branch = false;
+
+    for (uint32_t i = 0; i < arms_blk->data.block.count; i++) {
+      AstNode* arm = arms_blk->data.block.commands[i];
+      if (!arm || arm->type != AST_COMMAND || arm->data.command.arg_count < 1) {
+        typer__errorf(tc, arm ? arm->start : arms_blk->start,
+                      "type error: invalid match arm (expected `Pattern [bind] { body }`)");
+        continue;
+      }
+      uint32_t ac = arm->data.command.arg_count;
+      AstNode* pat = arm->data.command.head;
+      AstNode* body = arm->data.command.args[ac - 1];
+      if (!body || body->type != AST_BLOCK || ac > 2) {
+        typer__errorf(tc, arm->start,
+                      "type error: match arm expects `Pattern [bind] { body }`");
+        continue;
+      }
+      bool is_else = pat && (typer__word_eq(pat, "else", 4) || typer__word_eq(pat, "_", 1));
+      AstNode* bind_tok = (ac == 2) ? arm->data.command.args[0] : NULL;
+      if (bind_tok && bind_tok->type != AST_LIT_STRING) {
+        typer__errorf(tc, bind_tok->start, "type error: match arm binding must be a variable name");
+        bind_tok = NULL;
+      }
+
+      if (is_else) {
+        has_fallback = true;
+      } else if (schema_node && pat && pat->type == AST_LIT_STRING) {
+        const char* vn = pat->data.lit_string.value;
+        uint32_t vl = pat->data.lit_string.length;
+        int found = -1;
+        for (uint32_t vi = 0; vi < schema_node->data.defschema.entry_count; vi++) {
+          if (schema_node->data.defschema.entry_name_lens[vi] == vl &&
+              memcmp(schema_node->data.defschema.entry_names[vi], vn, vl) == 0) {
+            found = (int)vi;
+            break;
+          }
+        }
+        if (found < 0) {
+          typer__errorf(tc, pat->start,
+                        "type error: unknown variant '%.*s' for sum schema '%.*s'",
+                        (int)vl, vn, (int)sname_len, sname);
+        } else {
+          if ((uint32_t)found < SCHEMA_MAX_MEMBERS) covered[found] = true;
+          bool has_payload = schema_node->data.defschema.entry_type_lens[found] > 0;
+          if (!has_payload && bind_tok) {
+            typer__errorf(tc, bind_tok->start,
+                          "type error: unit variant '%.*s' of '%.*s' carries no payload",
+                          (int)vl, vn, (int)sname_len, sname);
+          } else if (has_payload && !bind_tok) {
+            typer__errorf(tc, pat->start,
+                          "type error: variant '%.*s' of '%.*s' carries a payload (bind it or use '_')",
+                          (int)vl, vn, (int)sname_len, sname);
+          }
+        }
+      }
+
+      typer__scope_push(tc);
+      if (bind_tok && !typer__word_eq(bind_tok, "_", 1)) {
+        JaclType bty = is_else ? (JaclType)scrut->inferred_type : TYPE_DYN;
+        uint32_t bidx = is_else ? scrut->inferred_struct_idx : UINT32_MAX;
+        uint32_t bbl = is_else ? scrut->inferred_buf_len : 0;
+        typer__scope_add_full(tc, bind_tok->data.lit_string.value,
+                              bind_tok->data.lit_string.length,
+                              bind_tok->scope_mark, bty, bidx, bbl, 0, false, false);
+      }
+      typer__infer_node(tc, body);
+      typer__scope_pop(tc);
+
+      if (!have_branch) {
+        common = (JaclType)body->inferred_type;
+        common_idx = body->inferred_struct_idx;
+        common_bl = body->inferred_buf_len;
+        have_branch = true;
+      } else if (common != (JaclType)body->inferred_type ||
+                 common_idx != body->inferred_struct_idx) {
+        common = TYPE_DYN;
+        common_idx = UINT32_MAX;
+        common_bl = 0;
+      }
+    }
+
+    bool all_covered = false;
+    if (schema_node && !has_fallback) {
+      all_covered = true;
+      for (uint32_t vi = 0; vi < schema_node->data.defschema.entry_count && vi < SCHEMA_MAX_MEMBERS; vi++) {
+        if (!covered[vi]) {
+          all_covered = false;
+          typer__errorf(tc, node->start,
+                        "type error: non-exhaustive match on schema '%.*s': missing variant '%.*s' (add an arm or 'else')",
+                        (int)sname_len, sname,
+                        (int)schema_node->data.defschema.entry_name_lens[vi],
+                        schema_node->data.defschema.entry_names[vi]);
+        }
+      }
+    }
+
+    if ((has_fallback || all_covered) && have_branch) {
       node->inferred_type       = (uint8_t)common;
       node->inferred_struct_idx = common_idx;
       node->inferred_buf_len    = common_bl;
@@ -2736,6 +2925,7 @@ static void typer__infer_node(TyperCtx* tc, AstNode* node) {
       break;
 
     case AST_DEFSTRUCT:
+    case AST_DEFSCHEMA:
     case AST_DEFMACRO:
     case AST_USE:
     case AST_QUOTE:

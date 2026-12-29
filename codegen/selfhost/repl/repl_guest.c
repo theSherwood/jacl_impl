@@ -367,10 +367,13 @@ static int repl_note_global(const char *s, uint32_t n) {
 }
 
 static int repl_note_struct(AstNode *n) {
+  const char *nn = (n->type == AST_DEFSCHEMA) ? n->data.defschema.name : n->data.defstruct.name;
+  uint32_t nl = (n->type == AST_DEFSCHEMA) ? n->data.defschema.name_len : n->data.defstruct.name_len;
   for (uint32_t i = 0; i < repl_nstructs; i++) {
     AstNode *cur = repl_structs[i];
-    if (cur->data.defstruct.name_len == n->data.defstruct.name_len &&
-        memcmp(cur->data.defstruct.name, n->data.defstruct.name, cur->data.defstruct.name_len) == 0) {
+    const char *cn = (cur->type == AST_DEFSCHEMA) ? cur->data.defschema.name : cur->data.defstruct.name;
+    uint32_t cl = (cur->type == AST_DEFSCHEMA) ? cur->data.defschema.name_len : cur->data.defstruct.name_len;
+    if (cl == nl && memcmp(cn, nn, nl) == 0) {
       repl_structs[i] = n;
       return 1;
     }
@@ -462,6 +465,19 @@ static int repl_note(AstNode **nodes, uint32_t count) {
         if (!repl_note_env(n->data.defstruct.field_names[f], n->data.defstruct.field_name_lens[f],
                            "field", dcopy ? dcopy : "field"))
           return 0;
+      }
+      continue;
+    }
+    if (n->type == AST_DEFSCHEMA) {
+      if (!repl_note_struct(n)) return 0;
+      if (!repl_note_env(n->data.defschema.name, n->data.defschema.name_len, "schema", "schema"))
+        return 0;
+      if (n->data.defschema.kind == 0) {
+        for (uint32_t f = 0; f < n->data.defschema.entry_count; f++) {
+          if (!repl_note_env(n->data.defschema.entry_names[f], n->data.defschema.entry_name_lens[f],
+                             "field", "field"))
+            return 0;
+        }
       }
       continue;
     }
@@ -938,16 +954,19 @@ static int repl_typecheck_line(ReplLine *ln, AstNode **nodes, uint32_t count) {
   if (!tn) { ln->why = "repl-eval: out of memory"; return 0; }
   uint32_t tcount = 0;
 
-  /* 1. Prior structs not redefined on this line. */
+  /* 1. Prior structs/schemas not redefined on this line. */
   for (uint32_t i = 0; i < repl_nstructs; i++) {
     AstNode *st = repl_structs[i];
+    const char *sn = (st->type == AST_DEFSCHEMA) ? st->data.defschema.name : st->data.defstruct.name;
+    uint32_t sl = (st->type == AST_DEFSCHEMA) ? st->data.defschema.name_len : st->data.defstruct.name_len;
     int redef = 0;
     for (uint32_t j = 0; j < count; j++) {
-      if (nodes[j]->type == AST_DEFSTRUCT &&
-          nodes[j]->data.defstruct.name_len == st->data.defstruct.name_len &&
-          memcmp(nodes[j]->data.defstruct.name, st->data.defstruct.name,
-                 st->data.defstruct.name_len) == 0) {
-        redef = 1; break;
+      if (nodes[j]->type == AST_DEFSTRUCT || nodes[j]->type == AST_DEFSCHEMA) {
+        const char *nn = (nodes[j]->type == AST_DEFSCHEMA) ? nodes[j]->data.defschema.name : nodes[j]->data.defstruct.name;
+        uint32_t nl = (nodes[j]->type == AST_DEFSCHEMA) ? nodes[j]->data.defschema.name_len : nodes[j]->data.defstruct.name_len;
+        if (nl == sl && memcmp(nn, sn, sl) == 0) {
+          redef = 1; break;
+        }
       }
     }
     if (!redef) tn[tcount++] = st;
@@ -1041,7 +1060,7 @@ static long repl_compile(long arg) {
   if (parse.error_count) { ln->why = "repl-eval: the line does not parse"; return 0; }
   for (uint32_t i = 0; i < parse.count; i++) {
     AstNode *pn = parse.nodes[i];
-    if (pn->type == AST_DEFSTRUCT || pn->type == AST_DEFMACRO || pn->type == AST_CTX_DECL ||
+    if (pn->type == AST_DEFSTRUCT || pn->type == AST_DEFSCHEMA || pn->type == AST_DEFMACRO || pn->type == AST_CTX_DECL ||
         (pn->type == AST_COMMAND && pn->data.command.head_id == HEAD_EXTERN))
       ln->keep = 1;
   }

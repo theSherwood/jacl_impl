@@ -26,6 +26,7 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
    * as a statement it produces nil. */
   if (hid == HEAD_EXTERN) return irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
   if (hid == HEAD_IF) return compile_if(cx, node);
+  if (hid == HEAD_MATCH) return compile_match(cx, node);
   if (hid == HEAD_WHILE) return compile_while(cx, node);
   /* `and` / `or` are the prelude's names for `&&` / `||`; its macros do not run on the emit
    * path, so they are lowered here by name, as `incr` and `assert` are. */

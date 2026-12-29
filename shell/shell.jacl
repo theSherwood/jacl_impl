@@ -378,23 +378,29 @@ proc read-secret-on {p, in, label} {
     if [> [length $evs] 0] {
       def e [index $evs 0]
       reset $in [vec-slice $evs 1 [length $evs]]
-      if [map-has $e "keys"] {
-        def k [map-get $e "keys"]
-        if [== $k "Enter"] {
-          set done $true
-        } elif [== $k "Escape"] {
-          set cancelled $true
-          set done $true
-        } elif [== $k "Backspace"] {
-          if [> [length $buf] 0] {
-            set buf [slice $buf 0 [- [length $buf] 1]]
-            assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
-          }
-        } elif [map-has $k "Char"] {
-          def ch [char-of [map-get $k "Char"]]
-          if [> [length $ch] 0] {
-            set buf [concat $buf $ch]
-            assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
+      match $e {
+        keys k {
+          match $k {
+            Enter {
+              set done $true
+            }
+            Escape {
+              set cancelled $true
+              set done $true
+            }
+            Backspace {
+              if [> [length $buf] 0] {
+                set buf [slice $buf 0 [- [length $buf] 1]]
+                assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
+              }
+            }
+            Char code {
+              def ch [char-of $code]
+              if [> [length $ch] 0] {
+                set buf [concat $buf $ch]
+                assert [== [service-send $p [map "prompt" [map "active" $true "label" $label "count" [length $buf]]]] $nil]
+              }
+            }
           }
         }
       }

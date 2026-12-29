@@ -209,6 +209,7 @@ static bool caps__is_known_pure_head(uint8_t hid) {
     case HEAD_SIZEOF: case HEAD_ALIGNOF:
     case HEAD_AS_SLICE: case HEAD_SLICE_LEN: case HEAD_SLICE_GET: case HEAD_SLICE_SET:
     case HEAD_OUTPUT: case HEAD_FRAME_VIEW:
+    case HEAD_SCHEMA_OF: case HEAD_SCHEMA_DESC:
       return true;
     default:
       return false;
@@ -227,6 +228,14 @@ static void caps__collect_decls(CapsAnalyzer* ca, AstNode* node, uint32_t depth)
     if (ca->struct_count < JACL_CAPS_MAX_PROCS) {
       ca->struct_names[ca->struct_count] = node->data.defstruct.name;
       ca->struct_name_lens[ca->struct_count] = node->data.defstruct.name_len;
+      ca->struct_count++;
+    }
+    return;
+  }
+  if (node->type == AST_DEFSCHEMA) {
+    if (node->data.defschema.kind == 0 && ca->struct_count < JACL_CAPS_MAX_PROCS) {
+      ca->struct_names[ca->struct_count] = node->data.defschema.name;
+      ca->struct_name_lens[ca->struct_count] = node->data.defschema.name_len;
       ca->struct_count++;
     }
     return;
@@ -302,6 +311,7 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
     case AST_LIT_FLOAT:
     case AST_LIT_STRING:
     case AST_DEFSTRUCT:
+    case AST_DEFSCHEMA:
     case AST_DEFMACRO:
     case AST_QUOTE:
     case AST_SYNTAX_QUOTE:
@@ -373,6 +383,22 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
       if (hid == HEAD_PROC) {
         if (argc >= 2 && args[0]->type == AST_LIT_STRING) return;
         if (argc >= 2) caps__walk(ca, caller_idx, args[argc - 1], fp, depth + 1);
+        return;
+      }
+
+      /* `match` arms carry pattern heads (variant/literal names) followed by arm body blocks;
+       * walk scrutinee + each arm's body block without treating pattern heads as dynamic calls. */
+      if (hid == HEAD_MATCH && argc >= 2 && args[argc - 1]->type == AST_BLOCK) {
+        AstNode* scrut = (argc == 3 && args[0]->type == AST_LIT_STRING) ? args[1] : args[0];
+        caps__walk(ca, caller_idx, scrut, fp, depth + 1);
+        AstNode* arms = args[argc - 1];
+        for (uint32_t i = 0; i < arms->data.block.count; i++) {
+          AstNode* arm = arms->data.block.commands[i];
+          if (arm && arm->type == AST_COMMAND && arm->data.command.arg_count >= 1) {
+            AstNode* body = arm->data.command.args[arm->data.command.arg_count - 1];
+            caps__walk(ca, caller_idx, body, fp, depth + 1);
+          }
+        }
         return;
       }
 

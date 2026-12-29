@@ -34,6 +34,7 @@
 #include "type_error.c"
 #include "parser.c"
 #include "shapes.c"
+#include "schema.c"
 #include "typer_layout.c"
 #include "typer.c"
 #include "caps.c"
