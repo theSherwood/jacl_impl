@@ -195,6 +195,9 @@ typedef enum {
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
   /* Stream-FS store protocol (unir#218, unir#768) */
   HEAD_STREAM_FS, HEAD_STREAM_FS_CALL,
+  /* Endowed host directory & typed unir_conn builtins (jacl_impl#378, unir#769) */
+  HEAD_MOUNT_STAT, HEAD_MOUNT_LIST, HEAD_MOUNT_READ,
+  HEAD_CONN_CONNECT, HEAD_CONN_SERVE, HEAD_CONN_SEND, HEAD_CONN_RECV, HEAD_CONN_CLOSE,
 
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,
@@ -421,6 +424,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "slice-get", 9) == 0) return HEAD_SLICE_GET;
       if (memcmp(s, "slice-set", 9) == 0) return HEAD_SLICE_SET;
       if (memcmp(s, "schema-of", 9) == 0) return HEAD_SCHEMA_OF;
+      if (memcmp(s, "conn-send", 9) == 0) return HEAD_CONN_SEND;
+      if (memcmp(s, "conn-recv", 9) == 0) return HEAD_CONN_RECV;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -440,6 +445,11 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "set-secret", 10) == 0) return HEAD_SET_SECRET;
       if (memcmp(s, "ends-with?", 10) == 0) return HEAD_ENDS_WITH;
       if (memcmp(s, "frame-view", 10) == 0) return HEAD_FRAME_VIEW;
+      if (memcmp(s, "mount-stat", 10) == 0) return HEAD_MOUNT_STAT;
+      if (memcmp(s, "mount-list", 10) == 0) return HEAD_MOUNT_LIST;
+      if (memcmp(s, "mount-read", 10) == 0) return HEAD_MOUNT_READ;
+      if (memcmp(s, "conn-serve", 10) == 0) return HEAD_CONN_SERVE;
+      if (memcmp(s, "conn-close", 10) == 0) return HEAD_CONN_CLOSE;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -473,6 +483,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "starts-with?", 12) == 0) return HEAD_STARTS_WITH;
       if (memcmp(s, "repl-analyze", 12) == 0) return HEAD_REPL_ANALYZE;
       if (memcmp(s, "analyze-caps", 12) == 0) return HEAD_ANALYZE_CAPS;
+      if (memcmp(s, "conn-connect", 12) == 0) return HEAD_CONN_CONNECT;
       if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
       if (memcmp(s, "taint-origin", 12) == 0) return HEAD_TAINT_ORIGIN;

@@ -327,6 +327,9 @@ typedef enum {
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
   /* Stream-FS store protocol (unir#218, unir#768) */
   HEAD_STREAM_FS, HEAD_STREAM_FS_CALL,
+  /* Endowed host directory & typed unir_conn builtins (jacl_impl#378, unir#769) */
+  HEAD_MOUNT_STAT, HEAD_MOUNT_LIST, HEAD_MOUNT_READ,
+  HEAD_CONN_CONNECT, HEAD_CONN_SERVE, HEAD_CONN_SEND, HEAD_CONN_RECV, HEAD_CONN_CLOSE,
 
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,

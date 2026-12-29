@@ -340,6 +340,21 @@ JaclVal jacl_stream_fs_n(JaclVal name, JaclVal n) { (void)name; (void)n; return 
 JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal n, JaclVal o) { (void)name; (void)n; (void)o; return chan_err("stream-fs: unavailable without vats"); }
 JaclVal jacl_stream_fs_call(JaclVal s, JaclVal op) { (void)s; (void)op; return chan_err("stream-fs-call: unavailable without vats"); }
 JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg) { (void)s; (void)op; (void)arg; return chan_err("stream-fs-call: unavailable without vats"); }
+JaclVal jacl_mount_stat_def(JaclVal p) { (void)p; return chan_err("mount-stat: unavailable without vats"); }
+JaclVal jacl_mount_stat(JaclVal c, JaclVal p) { (void)c; (void)p; return chan_err("mount-stat: unavailable without vats"); }
+JaclVal jacl_mount_list_root(void) { return chan_err("mount-list: unavailable without vats"); }
+JaclVal jacl_mount_list_def(JaclVal p) { (void)p; return chan_err("mount-list: unavailable without vats"); }
+JaclVal jacl_mount_list(JaclVal c, JaclVal p) { (void)c; (void)p; return chan_err("mount-list: unavailable without vats"); }
+JaclVal jacl_mount_read_def(JaclVal p) { (void)p; return chan_err("mount-read: unavailable without vats"); }
+JaclVal jacl_mount_read(JaclVal c, JaclVal p) { (void)c; (void)p; return chan_err("mount-read: unavailable without vats"); }
+JaclVal jacl_conn_connect(JaclVal n, JaclVal s) { (void)n; (void)s; return chan_err("conn-connect: unavailable without vats"); }
+JaclVal jacl_conn_connect_n(JaclVal n, JaclVal s, JaclVal nt) { (void)n; (void)s; (void)nt; return chan_err("conn-connect: unavailable without vats"); }
+JaclVal jacl_conn_serve(JaclVal n, JaclVal s) { (void)n; (void)s; return chan_err("conn-serve: unavailable without vats"); }
+JaclVal jacl_conn_serve_n(JaclVal n, JaclVal s, JaclVal nt) { (void)n; (void)s; (void)nt; return chan_err("conn-serve: unavailable without vats"); }
+JaclVal jacl_conn_send(JaclVal c, JaclVal e, JaclVal f) { (void)c; (void)e; (void)f; return chan_err("conn-send: unavailable without vats"); }
+JaclVal jacl_conn_recv(JaclVal c) { (void)c; return chan_err("conn-recv: unavailable without vats"); }
+JaclVal jacl_conn_recv_w(JaclVal c, JaclVal w) { (void)c; (void)w; return chan_err("conn-recv: unavailable without vats"); }
+JaclVal jacl_conn_close(JaclVal c) { (void)c; return chan_err("conn-close: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
 JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
 JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }

@@ -566,6 +566,8 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
         case HEAD_SERVICE:
         case HEAD_MUX:
         case HEAD_STREAM_FS:
+        case HEAD_CONN_CONNECT:
+        case HEAD_CONN_SERVE:
         case HEAD_TRANSCRIPT:
         case HEAD_HOME:
         case HEAD_REGION:
@@ -575,11 +577,25 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
             fp->dynamic_caps = true;
           }
           return;
+        case HEAD_MOUNT_STAT:
+        case HEAD_MOUNT_LIST:
+        case HEAD_MOUNT_READ:
+          if (argc >= 2 && args[0]->type == AST_LIT_STRING) {
+            caps__add_read(fp, args[0]->data.lit_string.value, args[0]->data.lit_string.length);
+          } else if (argc <= 1) {
+            caps__add_read(fp, "mnt", 3);
+          } else {
+            fp->dynamic_caps = true;
+          }
+          return;
         case HEAD_SERVICE_CALL:
         case HEAD_SERVICE_SEND:
         case HEAD_SERVICE_EVENT:
         case HEAD_SERVICE_SCHEMA:
         case HEAD_STREAM_FS_CALL:
+        case HEAD_CONN_SEND:
+        case HEAD_CONN_RECV:
+        case HEAD_CONN_CLOSE:
         case HEAD_MUX_STREAM:
         case HEAD_MUX_ACCEPT:
         case HEAD_MUX_SEND:

@@ -489,6 +489,22 @@ JaclVal jacl_stream_fs_n(JaclVal name, JaclVal n);               /* [stream-fs N
 JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal n, JaclVal opts); /* [stream-fs NAME N OPTS] */
 JaclVal jacl_stream_fs_call(JaclVal s, JaclVal op);              /* [stream-fs-call S OP] */
 JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg); /* [stream-fs-call S OP ARG] */
+/* Endowed host directory & typed unir_conn builtins (service_unir.c, jacl_impl#378, unir#769). */
+JaclVal jacl_mount_stat_def(JaclVal path);
+JaclVal jacl_mount_stat(JaclVal cap, JaclVal path);
+JaclVal jacl_mount_list_root(void);
+JaclVal jacl_mount_list_def(JaclVal path);
+JaclVal jacl_mount_list(JaclVal cap, JaclVal path);
+JaclVal jacl_mount_read_def(JaclVal path);
+JaclVal jacl_mount_read(JaclVal cap, JaclVal path);
+JaclVal jacl_conn_connect(JaclVal name, JaclVal schema);
+JaclVal jacl_conn_connect_n(JaclVal name, JaclVal schema, JaclVal note);
+JaclVal jacl_conn_serve(JaclVal name, JaclVal schema);
+JaclVal jacl_conn_serve_n(JaclVal name, JaclVal schema, JaclVal note);
+JaclVal jacl_conn_send(JaclVal c, JaclVal entry, JaclVal frame);
+JaclVal jacl_conn_recv(JaclVal c);
+JaclVal jacl_conn_recv_w(JaclVal c, JaclVal wait);
+JaclVal jacl_conn_close(JaclVal c);
 /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304). */
 JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
 JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */

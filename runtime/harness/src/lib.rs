@@ -255,6 +255,11 @@ pub fn child_image(path: &std::path::Path) -> Result<(temen_ir::Module, u8), Str
     link_image(emit_program(path)?, translate_runtime(), true)
 }
 
+/// The JACL program at `path`, compiled as a root image with the Unir runtime.
+pub fn root_image(path: &std::path::Path) -> Result<(temen_ir::Module, u8), String> {
+    link_image(emit_program(path)?, translate_runtime(), false)
+}
+
 /// Directory for persistent content-keyed runtime/driver/CodeDir caches (`jacl_impl#249`, `#334`).
 /// Honors `JACL_CACHE_DIR` when set; otherwise uses `<harness>/target/jacl-cache`.
 pub fn harness_cache_dir() -> PathBuf {

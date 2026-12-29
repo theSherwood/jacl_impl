@@ -252,3 +252,152 @@ fn stream_fs_keyed_map_and_text_roundtrip() {
         );
     }
 }
+
+#[test]
+fn mount_cap_stat_list_read_in_pure_jacl() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("jacl_mount_cap_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).expect("create scratch mount dir");
+    std::fs::write(dir.join("init.jacl"), b"def x 42\n").expect("write init.jacl");
+    std::fs::write(dir.join("sub/note.txt"), b"hello-from-mount").expect("write note.txt");
+
+    let prog = Path::new(HARNESS_DIR).join(format!("../../build/tmp_mount_cap_{pid}.jacl"));
+    let _ = std::fs::create_dir_all(prog.parent().unwrap());
+    std::fs::write(
+        &prog,
+        r#"
+proc main {} {
+  def st [mount-stat "mnt" "init.jacl"]
+  assert [== [map-get $st "kind"] "file"]
+  assert [== [map-get $st "size"] 9]
+
+  def st_def [mount-stat "sub"]
+  assert [== [map-get $st_def "kind"] "dir"]
+
+  assert [== [mount-stat "missing.txt"] $nil]
+
+  def root_entries [mount-list]
+  assert [== [length $root_entries] 2]
+  assert [== [index $root_entries 0] "init.jacl"]
+  assert [== [index $root_entries 1] "sub"]
+
+  def sub_entries [mount-list "mnt" "sub"]
+  assert [== [length $sub_entries] 1]
+  assert [== [index $sub_entries 0] "note.txt"]
+
+  assert [== [mount-read "init.jacl"] "def x 42\n"]
+  assert [== [mount-read "mnt" "sub/note.txt"] "hello-from-mount"]
+
+  ## Path traversal must be refused fail-closed.
+  def bad [mount-read "../etc/passwd"]
+  assert [error? $bad]
+
+  print "mount-cap-jacl ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write tmp_mount_cap.jacl");
+
+    let (img, _) = jacl_runtime_harness::root_image(&prog).expect("build root image for mount_cap");
+    let _ = std::fs::remove_file(&prog);
+
+    let inst = temen_run::instantiate_with_imports(
+        img,
+        jacl_runtime_harness::default_imports(),
+    )
+    .expect("instantiate mount_cap");
+    let caps = [
+        ("mnt", temen_run::fs::host_fs(dir.clone())),
+        ("stdout", HostCap::stdout()),
+    ];
+    let config = RunConfig {
+        memory_size_log2: Some(25),
+        ..RunConfig::default()
+    };
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let res = inst
+            .run_with_caps(backend, &config, &caps)
+            .unwrap_or_else(|e| panic!("mount_cap on {backend:?}: {e:?}"));
+        let out = String::from_utf8_lossy(&res.stdout).into_owned();
+        assert!(
+            out.contains("mount-cap-jacl ok"),
+            "{backend:?}: missing mount-cap-jacl ok in stdout: {out:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typed_conn_flat_struct_roundtrip_in_pure_jacl() {
+    let pid = std::process::id();
+    let srv = Path::new(HARNESS_DIR).join(format!("../../build/tmp_conn_srv_{pid}.jacl"));
+    let cli = Path::new(HARNESS_DIR).join(format!("../../build/tmp_conn_cli_{pid}.jacl"));
+    let _ = std::fs::create_dir_all(srv.parent().unwrap());
+
+    std::fs::write(
+        &srv,
+        r#"
+schema Msg {i32 code, i32 value}
+
+proc main {} {
+  def s [schema-of Msg]
+  def c [conn-serve "svc" $s "n"]
+  assert [not [error? $c]]
+
+  def m [conn-recv $c $true]
+  assert [not [error? $m]]
+  assert [== [map-get $m "entry"] 0]
+  def req [frame-view Msg [map-get $m "bytes"]]
+  assert [== $req->code 7]
+  assert [== $req->value 21]
+
+  def rep [Msg code $req->code value [* $req->value 2]]
+  assert [== [conn-send $c 0 $rep] $nil]
+
+  assert [== [conn-close $c] $nil]
+  print "conn-server ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write tmp_conn_srv.jacl");
+
+    std::fs::write(
+        &cli,
+        r#"
+schema Msg {i32 code, i32 value}
+
+proc main {} {
+  def s [schema-of Msg]
+  def c [conn-connect "svc" $s "n"]
+  assert [not [error? $c]]
+
+  def req [Msg code 7 value 21]
+  assert [== [conn-send $c 0 $req] $nil]
+
+  def m [conn-recv $c $true]
+  assert [not [error? $m]]
+  assert [== [map-get $m "entry"] 0]
+  def rep [frame-view Msg [map-get $m "bytes"]]
+  assert [== $rep->code 7]
+  assert [== $rep->value 42]
+
+  assert [== [conn-close $c] $nil]
+  print "conn-client ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write tmp_conn_cli.jacl");
+
+    let out = run_mux_pair(&srv, &cli);
+    let _ = std::fs::remove_file(&srv);
+    let _ = std::fs::remove_file(&cli);
+    assert!(out.contains("conn-server ok"), "missing conn-server ok: {out:?}");
+    assert!(out.contains("conn-client ok"), "missing conn-client ok: {out:?}");
+}

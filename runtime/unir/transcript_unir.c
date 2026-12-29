@@ -164,6 +164,13 @@ JaclVal jacl_schema(JaclVal desc) {
     jacl_link_slot = slot;
     return jaclrt_i32(slot);
   }
+  if (jaclrt_type_index(desc) == 0x1E && fb_ndims(desc) == 1 && fb_esize(fb_code(desc)) == 1) {
+    if (slot < 0) return chan_err("schema: too many");
+    unir_schema *s = unir_schema_new((const uint8_t *)fb_data(desc), (uint64_t)fb_outer(desc));
+    if (!s) return chan_err("schema: not a valid canonical connection schema");
+    jacl_schemas[slot] = s;
+    return jaclrt_i32(slot);
+  }
   static uint8_t buf[JACL_TRANSCRIPT_VALUE];
   JaclVal err = JACL_NIL;
   uint64_t n = jv_encode_into(desc, buf, sizeof buf, &err);
@@ -1034,5 +1041,263 @@ static void jacl_transcripts_close(void) {
       if (x->refs[r].len) unir_host_free(x->refs[r].name, x->refs[r].len, 1);
     if (x->refs) unir_host_free(x->refs, (uint64_t)x->refcap * sizeof *x->refs, 8);
     *x = (JaclTranscript){0};
+  }
+}
+
+/* =========================================================================
+ * Typed bidirectional unir_conn builtins (jacl_impl#378, unir#650)
+ * ========================================================================= */
+
+#define JACL_CONNS_MAX 32u
+
+static unir_conn *jacl_conns[JACL_CONNS_MAX];
+static uint8_t jacl_conn_woken[JACL_CONNS_MAX];
+static int32_t jacl_conn_stirs[JACL_CONNS_MAX];
+
+static int32_t conn_slot_of(JaclVal v) {
+  if (!jaclrt_is_i32(v)) return -1;
+  int32_t i = jaclrt_as_i32(v);
+  return i >= 0 && (uint32_t)i < JACL_CONNS_MAX && jacl_conns[i] ? i : -1;
+}
+
+static unir_schema *conn_resolve_schema(JaclVal sv, unir_schema **owned) {
+  *owned = 0;
+  if (jaclrt_is_i32(sv)) {
+    int32_t i = jaclrt_as_i32(sv);
+    return i >= 0 && (uint32_t)i < JACL_SCHEMAS ? jacl_schemas[i] : 0;
+  }
+  if (jaclrt_type_index(sv) == 0x1E && fb_ndims(sv) == 1 && fb_esize(fb_code(sv)) == 1) {
+    unir_schema *s = unir_schema_new((const uint8_t *)fb_data(sv), (uint64_t)fb_outer(sv));
+    *owned = s;
+    return s;
+  }
+  if (jaclrt_type_index(sv) == 0x07) {
+    JaclVal slot = jacl_schema(sv);
+    if (jaclrt_is_i32(slot)) {
+      int32_t i = jaclrt_as_i32(slot);
+      return i >= 0 && (uint32_t)i < JACL_SCHEMAS ? jacl_schemas[i] : 0;
+    }
+  }
+  return 0;
+}
+
+static int conn_slot_matches(const uint8_t *slot, uint64_t slen, const char *base, uint32_t blen,
+                             const char *suf, uint32_t suflen) {
+  if (slen != (uint64_t)blen + suflen) return 0;
+  for (uint32_t i = 0; i < blen; i++)
+    if (slot[i] != (uint8_t)base[i]) return 0;
+  for (uint32_t i = 0; i < suflen; i++)
+    if (slot[blen + i] != (uint8_t)suf[i]) return 0;
+  return 1;
+}
+
+static JaclVal conn_open_impl(const char *what, JaclVal name, JaclVal schemav, JaclVal note,
+                              int serve) {
+  if (!jaclrt_is_string(name)) return mux_err(what, "name is not a string");
+  char nb[128], nn[64];
+  uint32_t len = jacl_str_len(name), nlen = 0;
+  if (len == 0 || len >= sizeof nb) return mux_err(what, "name length invalid");
+  jacl_str_bytes(name, nb, sizeof nb);
+  if (!jaclrt_is_nil(note)) {
+    if (!jaclrt_is_string(note)) return mux_err(what, "notification name is not a string");
+    nlen = jacl_str_len(note);
+    if (nlen == 0 || nlen >= sizeof nn) return mux_err(what, "notification name length invalid");
+    jacl_str_bytes(note, nn, sizeof nn);
+  }
+  unir_schema *owned = 0;
+  unir_schema *sch = conn_resolve_schema(schemav, &owned);
+  if (!sch) return mux_err(what, "invalid schema (pass [schema-of ...], [schema ...], or schema bytes)");
+
+  int32_t slot = -1;
+  int64_t st = UNIR_EINVALID;
+  unir_vat *vat = vat_take();
+  for (uint32_t i = 0; i < JACL_CONNS_MAX && slot < 0; i++)
+    if (!jacl_conns[i]) slot = (int32_t)i;
+  const char *why = !jaclrt_is_nil(note) ? vat_note_open(vat, nn, nlen) : 0;
+  unir_conn *c = 0;
+  if (!why && vat && slot >= 0) {
+    int64_t req_cap = -1, rep_cap = -1, post_cap = -1;
+    uint32_t req_frames = JACL_SERVICE_FRAMES, req_slot = JACL_SERVICE_SLOT;
+    uint32_t rep_frames = JACL_SERVICE_FRAMES, rep_slot = JACL_SERVICE_SLOT;
+    int64_t settled = unir_ns_settle(vat, 5000000000LL);
+    if (settled == 0) {
+      unir_offer off;
+      uint8_t sbuf[256], pbuf[256];
+      int64_t caps[8];
+      while (unir_ns_next_offer(vat, &off, sbuf, sizeof sbuf, pbuf, sizeof pbuf, caps, 8) > 0) {
+        if (off.kind != UNIR_OFFER_ATTACH) continue;
+        if (conn_slot_matches(sbuf, off.slot_len, nb, len, ".requests", 9)) {
+          req_cap = off.ring; req_frames = off.capacity; req_slot = off.slot_size;
+          if (off.post >= 0) post_cap = off.post;
+        } else if (conn_slot_matches(sbuf, off.slot_len, nb, len, ".replies", 8)) {
+          rep_cap = off.ring; rep_frames = off.capacity; rep_slot = off.slot_size;
+          if (post_cap < 0 && off.post >= 0) post_cap = off.post;
+        }
+      }
+    }
+    if (req_cap < 0) req_cap = mux_endowed_suffix(vat, nb, len, ".requests", 9);
+    if (rep_cap < 0) rep_cap = mux_endowed_suffix(vat, nb, len, ".replies", 8);
+    if (post_cap < 0) post_cap = mux_endowed_suffix(vat, nb, len, ".post", 5);
+    if (req_cap < 0 || rep_cap < 0) {
+      st = UNIR_ENOCAP;
+    } else if (serve) {
+      c = unir_conn_serve(vat, sch, req_cap, req_frames, req_slot, rep_cap, rep_frames, rep_slot,
+                          post_cap, -1, &st);
+    } else {
+      c = unir_conn_connect(vat, sch, req_cap, req_frames, req_slot, rep_cap, rep_frames, rep_slot,
+                            post_cap, -1, &st);
+    }
+    if (c) {
+      jacl_conns[slot] = c;
+      jacl_conn_woken[slot] = !jaclrt_is_nil(note);
+      jacl_conn_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+    }
+  }
+  vat_give();
+  if (owned) unir_schema_free(owned);
+  if (why) return mux_err(what, why);
+  if (slot < 0) return mux_err(what, "too many open connections");
+  if (!c) return mux_code_err(what, st);
+  return jaclrt_i32(slot);
+}
+
+JaclVal jacl_conn_connect(JaclVal name, JaclVal schema) {
+  return conn_open_impl("conn-connect", name, schema, JACL_NIL, 0);
+}
+JaclVal jacl_conn_connect_n(JaclVal name, JaclVal schema, JaclVal note) {
+  return conn_open_impl("conn-connect", name, schema, note, 0);
+}
+JaclVal jacl_conn_serve(JaclVal name, JaclVal schema) {
+  return conn_open_impl("conn-serve", name, schema, JACL_NIL, 1);
+}
+JaclVal jacl_conn_serve_n(JaclVal name, JaclVal schema, JaclVal note) {
+  return conn_open_impl("conn-serve", name, schema, note, 1);
+}
+
+JaclVal jacl_conn_send(JaclVal cv, JaclVal entryv, JaclVal framev) {
+  int32_t slot = conn_slot_of(cv);
+  if (slot < 0) return mux_err("conn-send", "not an open connection");
+  int64_t entry = -1;
+  if (!jacl_int_val_checked(entryv, &entry) || entry < 0 || entry > 0xFFFFFFFFll)
+    return mux_err("conn-send", "entry must be a non-negative integer");
+  JACL_KEEP(keep, 2);
+  keep[0] = framev;
+  keep[1] = JACL_NIL;
+  const uint8_t *fp = 0;
+  uint64_t fn = 0;
+  if (jaclrt_type_index(keep[0]) == 0x13) {
+    keep[1] = jacl_fstruct_to_bytes(keep[0]);
+    fp = (const uint8_t *)fb_data(keep[1]);
+    fn = (uint64_t)fb_outer(keep[1]) * (uint64_t)fb_esize(fb_code(keep[1]));
+  } else if (!sfs_extract_bytes(keep[0], &keep[1], &fp, &fn)) {
+    JACL_KEEP_RETURN(keep, mux_err("conn-send", "frame must be a string, bytes Buf, or flat struct"));
+  }
+  fp = (const uint8_t *)fb_data(keep[1]);
+  unir_vat *vat = vat_take();
+  unir_conn *c = jacl_conns[slot];
+  int64_t r = c ? unir_conn_send(vat, c, (uint32_t)entry, fp, fn, -1) : UNIR_EENDED;
+  vat_give();
+  if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("conn-send", r));
+  JACL_KEEP_RETURN(keep, JACL_NIL);
+}
+
+JaclVal jacl_conn_recv_w(JaclVal cv, JaclVal waitv) {
+  int32_t slot = conn_slot_of(cv);
+  if (slot < 0) return mux_err("conn-recv", "not an open connection");
+  long left = -1;
+  int stirred = 0;
+  JaclVal werr = JACL_NIL;
+  if (!jaclrt_is_nil(waitv) && !mux_parse_wait(waitv, "conn-recv", &left, &stirred, &werr))
+    return werr;
+  int woken = jacl_conn_woken[slot];
+  int32_t start = jacl_conn_stirs[slot];
+  JACL_KEEP(keep, 4);
+  int32_t cap = JACL_MUX_INIT_BUF;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
+  keep[1] = JACL_NIL;
+  keep[2] = JACL_NIL;
+  keep[3] = JACL_NIL;
+  uint32_t entry = 0;
+  int64_t n = 0;
+  JaclWaitBudget bud = vat_budget_begin(left);
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) {
+      jacl_conn_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+    long rem = vat_budget_rem(&bud);
+    unir_vat *vat = vat_take();
+    unir_conn *c = jacl_conns[slot];
+    n = c ? unir_conn_recv(vat, c, 0, &entry, (uint8_t *)fb_data(keep[0]), (uint64_t)cap)
+          : UNIR_EENDED;
+    int64_t armed = (c && n == UNIR_ESTALLED && rem && woken) ? unir_conn_arm(vat, c) : 0;
+    vat_give();
+    if (n == UNIR_ETOO_SMALL) {
+      if (cap >= JACL_MUX_MAX_BUF) JACL_KEEP_RETURN(keep, mux_code_err("conn-recv", n));
+      cap = cap <= JACL_MUX_MAX_BUF / 2 ? cap * 2 : JACL_MUX_MAX_BUF;
+      keep[0] = fb_alloc_nd(1, 1, &cap);
+      continue;
+    }
+    if (n != UNIR_ESTALLED) break;
+    if (!rem) {
+      jacl_conn_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+    if (armed > 0 || !woken) {
+      long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
+              : rem < 0 ? -1
+              : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+      int w = vat_await(seen, ns);
+      vat_budget_after(&bud, w, ns);
+    }
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_conns[slot]) (void)unir_conn_disarm(vat, jacl_conns[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+    if (!vat_budget_rem(&bud)) {
+      jacl_conn_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+  }
+  jacl_conn_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+  if (n < 0) JACL_KEEP_RETURN(keep, mux_code_err("conn-recv", n));
+  int32_t blen = (int32_t)n;
+  keep[1] = fb_alloc_nd(1, 1, &blen);
+  if (blen > 0) memcpy(fb_data(keep[1]), fb_data(keep[0]), (size_t)blen);
+  keep[2] = jacl_map_empty();
+  keep[3] = jacl_str_new("entry", 5);
+  keep[2] = jacl_map_set(keep[2], keep[3], jacl_int_result((int64_t)entry));
+  keep[3] = jacl_str_new("bytes", 5);
+  keep[2] = jacl_map_set(keep[2], keep[3], keep[1]);
+  JACL_KEEP_RETURN(keep, keep[2]);
+}
+
+JaclVal jacl_conn_recv(JaclVal cv) { return jacl_conn_recv_w(cv, JACL_NIL); }
+
+JaclVal jacl_conn_close(JaclVal cv) {
+  int32_t slot = conn_slot_of(cv);
+  if (slot < 0) return mux_err("conn-close", "not an open connection");
+  unir_vat *vat = vat_take();
+  unir_conn *c = jacl_conns[slot];
+  jacl_conns[slot] = 0;
+  jacl_conn_woken[slot] = 0;
+  if (c) unir_conn_free(vat, c);
+  vat_give();
+  vat_events();
+  return JACL_NIL;
+}
+
+static void jacl_conns_close_all(void) {
+  for (uint32_t i = 0; i < JACL_CONNS_MAX; i++) {
+    if (!jacl_conns[i]) continue;
+    unir_vat *vat = vat_take();
+    unir_conn *c = jacl_conns[i];
+    jacl_conns[i] = 0;
+    jacl_conn_woken[i] = 0;
+    if (c) unir_conn_free(vat, c);
+    vat_give();
   }
 }

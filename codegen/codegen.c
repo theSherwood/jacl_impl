@@ -1538,6 +1538,9 @@ static int node_uses_concurrency(AstNode *node) {
         hid == HEAD_CANCEL || hid == HEAD_SUSPEND || hid == HEAD_RESUME ||
         hid == HEAD_DONE_Q || hid == HEAD_PIPE || hid == HEAD_CHANNEL ||
         hid == HEAD_MUX || hid == HEAD_STREAM_FS || hid == HEAD_STREAM_FS_CALL ||
+        hid == HEAD_MOUNT_STAT || hid == HEAD_MOUNT_LIST || hid == HEAD_MOUNT_READ ||
+        hid == HEAD_CONN_CONNECT || hid == HEAD_CONN_SERVE || hid == HEAD_CONN_SEND ||
+        hid == HEAD_CONN_RECV || hid == HEAD_CONN_CLOSE ||
         hid == HEAD_REPL_EVAL)
       return 1;
     if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {
