@@ -166,3 +166,89 @@ main
     assert!(out.contains("mux-raw-client ok"), "missing mux-raw-client ok: {out:?}");
     assert!(out.contains("mux-raw-server ok"), "missing mux-raw-server ok: {out:?}");
 }
+
+#[test]
+fn stream_fs_keyed_map_and_text_roundtrip() {
+    const SFS_HOST_C: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/stream_fs_host.c");
+    const SFS_CLIENT_JACL: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/services/stream_fs_client.jacl");
+
+    let tag = format!("sfs_{}_{:?}", std::process::id(), std::thread::current().id());
+    let tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let ll = std::env::temp_dir().join(format!("jacl_{tag}.ll"));
+    let status = Command::new("clang")
+        .args([
+            "-O2",
+            "-S",
+            "-emit-llvm",
+            "-fno-vectorize",
+            "-fno-slp-vectorize",
+            "-DNDEBUG",
+            "--target=x86_64-unknown-linux-gnu",
+        ])
+        .arg("-I")
+        .arg(RUNTIME_DIR)
+        .arg(SFS_HOST_C)
+        .arg("-o")
+        .arg(&ll)
+        .status()
+        .expect("spawn clang for stream_fs_host.c");
+    assert!(status.success(), "clang failed on stream_fs_host.c");
+    let host_unit = translate_unit(&ll);
+    let _ = std::fs::remove_file(&ll);
+    let linked = link(&[temen_ir::LinkUnit {
+        module: host_unit.module,
+        exports: host_unit.exports,
+        ..Default::default()
+    }])
+    .expect("link stream_fs_host with unir_cabi");
+    let entry = linked
+        .resolve_export("stream_fs_host_main")
+        .expect("stream_fs_host_main export");
+    let mut host_img = temen_ir::synth_manifest_start(linked, entry, true)
+        .expect("synth_manifest_start stream_fs_host");
+    let _ = jacl_runtime_harness::prune_linked_image(&mut host_img, &[])
+        .expect("prune stream_fs_host");
+    temen_verify::verify_module(&host_img).expect("verify stream_fs_host");
+
+    let (cli_img, _) = child_image(Path::new(SFS_CLIENT_JACL))
+        .expect("build stream_fs_client child image");
+    let inst = temen_run::instantiate_with_imports(
+        host_img,
+        jacl_runtime_harness::default_imports(),
+    )
+    .expect("instantiate stream_fs_host");
+
+    let caps = [
+        ("bin.client", HostCap::module(Arc::new(cli_img))),
+        ("instantiator", HostCap::instantiator()),
+        ("budget", HostCap::budget(None, None, None)),
+        ("stdout", HostCap::stdout()),
+    ];
+    let config = RunConfig {
+        memory_size_log2: Some(25),
+        ..RunConfig::default()
+    };
+
+    for backend in [Backend::Bytecode, Backend::Jit] {
+        let res = inst
+            .run_with_caps(backend, &config, &caps)
+            .unwrap_or_else(|e| panic!("stream_fs on {backend:?}: {e:?}"));
+        let out = String::from_utf8_lossy(&res.stdout).into_owned();
+        let ret = match res.outcome {
+            Outcome::Returned(ref v) => match v.first() {
+                Some(Value::I64(x)) => *x,
+                other => panic!("{backend:?}: unexpected return {other:?}, stdout={out:?}"),
+            },
+            Outcome::Exited(c) => panic!("{backend:?}: exited({c}), stdout={out:?}"),
+        };
+        assert_eq!(ret, 0, "{backend:?}: stream_fs_host returned {ret}, stdout={out:?}");
+        assert!(
+            out.contains("stream-fs-client ok"),
+            "{backend:?}: missing stream-fs-client ok in stdout: {out:?}"
+        );
+    }
+}

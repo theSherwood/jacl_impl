@@ -375,12 +375,12 @@ typedef struct unir_piece {
 /* NULL if `bytes` is malformed, or no valid schema. */
 unir_schema *unir_schema_new(const uint8_t *bytes, uint64_t len);
 
-/* The session of a typed document whose elements are of the type the schema document `t`
- * describes (unir spec §9.7): `typed.usc`'s, its requests entry 0 and its replies entry 1, by
- * which a client encodes its requests. `t` is a root type's schema document, as unir-schemac
- * emits it without `--connection`. NULL if `t` is no schema document, or a type no typed
- * session can carry. */
-unir_schema *unir_schema_typed(const uint8_t *t, uint64_t len);
+/* A single-entry schema (entry 0) wrapping the element type `SchemaDocument` `t` describes
+ * (unir spec §9.7, #768), by which a client encodes and verifies canonical element frames for
+ * `stream_proto` typed `Seq` and `Map` operations. `t` is a root type's schema document, as
+ * unir-schemac emits it without `--connection`. NULL if `t` is no schema document, or a type no
+ * typed document can carry. */
+unir_schema *unir_schema_doc(const uint8_t *t, uint64_t len);
 
 void unir_schema_free(unir_schema *s);
 
@@ -682,6 +682,144 @@ int64_t unir_store_next_missing(const unir_store *store, uint64_t version, uint3
 int32_t unir_store_supply(unir_store *store, uint64_t version, const uint8_t *wants,
                           size_t wants_len, const uint8_t *objects, size_t objects_len,
                           uint8_t *out_whole);
+
+/* ---- Stream-native protocol (`stream_proto`, #634, #767, #768) ---- */
+
+#define UNIR_CREATE_SEQ 1u
+#define UNIR_CREATE_MAP 2u
+#define UNIR_CREATE_PIN_MAP 3u
+#define UNIR_CREATE_TEXT_DOC 4u
+
+#define UNIR_CONFLICT_REFUSE 0u
+#define UNIR_CONFLICT_DIVERT 1u
+#define UNIR_CONFLICT_DISCARD 2u
+
+#define UNIR_TXN_STAGED 1u
+#define UNIR_TXN_COMMITTED 2u
+#define UNIR_TXN_CONFLICT 3u
+#define UNIR_TXN_ABORTED 4u
+#define UNIR_TXN_ERROR 5u
+#define UNIR_TXN_DIVERTED 6u
+#define UNIR_TXN_DISCARDED 7u
+
+#define UNIR_READ_REF_HEAD 1u
+#define UNIR_READ_BYTES 2u
+#define UNIR_READ_ADVANCED 3u
+#define UNIR_READ_ERROR 4u
+#define UNIR_READ_PAGE 5u
+#define UNIR_READ_OK 6u
+#define UNIR_READ_OPT_VERSION 7u
+#define UNIR_READ_DIR_ENTRIES 8u
+#define UNIR_READ_DIGEST 9u
+#define UNIR_READ_REF_LIST 10u
+#define UNIR_READ_VERSIONS 11u
+#define UNIR_READ_ELEMS 12u
+
+#define UNIR_CUT_HEAD_ONLY 1u
+#define UNIR_CUT_DIFF 2u
+#define UNIR_CUT_BUNDLE 3u
+#define UNIR_CUT_FRONTIER 4u
+
+typedef struct unir_key_field {
+  uint32_t offset;
+  uint8_t ty;
+  uint8_t pad0;
+  uint8_t pad1;
+  uint8_t pad2;
+} unir_key_field;
+
+typedef struct unir_txn_reply {
+  uint32_t kind;
+  uint32_t durable;
+  uint32_t pin;
+  uint32_t err_code;
+  uint64_t req_id;
+  uint64_t ticket;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+} unir_txn_reply;
+
+typedef struct unir_read_reply {
+  uint32_t kind;
+  uint32_t err_code;
+  uint64_t tag;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+  uint64_t len;
+} unir_read_reply;
+
+typedef struct unir_cut_event {
+  uint32_t kind;
+  uint32_t edit_count;
+  uint64_t version_source;
+  uint64_t version_counter;
+  uint64_t epoch;
+  uint64_t seq;
+  uint64_t len;
+} unir_cut_event;
+
+typedef struct unir_stream_server unir_stream_server;
+typedef struct unir_stream_client unir_stream_client;
+
+unir_stream_server *unir_stream_server_open(uint64_t source);
+void unir_stream_server_free(unir_stream_server *s);
+int64_t unir_stream_server_push(unir_stream_server *s, const uint8_t *frame, uint64_t len);
+int64_t unir_stream_server_step(unir_stream_server *s, uint64_t stamp);
+int64_t unir_stream_server_pull(unir_stream_server *s, uint8_t *out, uint64_t cap);
+
+unir_stream_client *unir_stream_client_new(void);
+void unir_stream_client_free(unir_stream_client *c);
+int64_t unir_stream_client_open_txn(unir_stream_client *c);
+int64_t unir_stream_client_open_read(unir_stream_client *c);
+int64_t unir_stream_client_open_cut(unir_stream_client *c, const uint8_t *ref_name,
+                                    uint64_t ref_len, uint32_t mode, uint32_t payload,
+                                    uint32_t pin);
+int64_t unir_stream_client_create(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                  const uint8_t *ref_name, uint64_t ref_len, uint32_t kind,
+                                  const uint8_t *schema32, uint32_t elem_width, uint32_t flags,
+                                  const unir_key_field *key_fields, uint32_t key_fields_n,
+                                  uint32_t durable);
+int64_t unir_stream_client_txn_upsert(unir_stream_client *c, uint32_t sid, uint64_t req_id,
+                                      const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                      const uint8_t *row, uint64_t row_len, uint32_t durable);
+int64_t unir_stream_client_txn_remove(unir_stream_client *c, uint32_t sid, uint64_t req_id,
+                                      const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                      const uint8_t *key, uint64_t key_len, uint32_t durable);
+int64_t unir_stream_client_txn_pin_put(unir_stream_client *c, uint32_t sid, uint64_t req_id,
+                                       const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                       const uint8_t *entry_name, uint64_t entry_len,
+                                       uint64_t target_source, uint64_t target_counter,
+                                       uint32_t durable);
+int64_t unir_stream_client_scan_page(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                     uint64_t version_source, uint64_t version_counter,
+                                     uint32_t pin, const uint8_t *start_key,
+                                     uint64_t start_key_len, uint32_t count);
+int64_t unir_stream_client_dir_entry(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                     uint64_t version_source, uint64_t version_counter,
+                                     const uint8_t *entry_name, uint64_t entry_len);
+int64_t unir_stream_client_on_frame(unir_stream_client *c, const uint8_t *frame, uint64_t len);
+int64_t unir_stream_client_pull(unir_stream_client *c, uint8_t *out, uint64_t cap);
+int64_t unir_stream_client_recv_txn(unir_stream_client *c, uint32_t sid, unir_txn_reply *reply);
+int64_t unir_stream_client_recv_read(unir_stream_client *c, uint32_t sid, unir_read_reply *reply,
+                                     uint8_t *out, uint64_t cap);
+int64_t unir_stream_client_recv_cut(unir_stream_client *c, uint32_t sid, unir_cut_event *ev,
+                                    uint8_t *out, uint64_t cap);
+int64_t unir_stream_client_create_typed_seq(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                            const uint8_t *ref_name, uint64_t ref_len,
+                                            const uint8_t *schema_doc, uint64_t schema_len,
+                                            uint32_t durable);
+int64_t unir_stream_client_commit_splice_elems(unir_stream_client *c, uint32_t sid, uint64_t req_id,
+                                               const uint8_t *ref_name, uint64_t ref_len,
+                                               uint32_t pin, uint64_t at, uint64_t delete_count,
+                                               const unir_piece *elems, uint64_t count,
+                                               uint32_t durable);
+int64_t unir_stream_client_send_read_elems(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                           uint64_t v_src, uint64_t v_ctr, uint32_t pin,
+                                           uint64_t at, uint32_t len);
 
 #ifdef __cplusplus
 }

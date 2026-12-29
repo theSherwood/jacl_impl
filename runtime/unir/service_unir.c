@@ -795,3 +795,614 @@ static void jacl_muxes_close(void) {
     vat_give();
   }
 }
+
+/* ============================================================================
+ * Stream-FS store protocol (unir_stream_fs, unir#218, unir#768):
+ *   [stream-fs NAME [NOTE [OPTS]]] -> handle
+ *   [stream-fs-call S OP [ARG]]    -> result map / vec / buf / nil / error
+ * ============================================================================ */
+
+#define JACL_STREAM_FS_MAX 16u
+
+static unir_stream_fs *jacl_stream_fss[JACL_STREAM_FS_MAX];
+static uint8_t jacl_stream_fs_woken[JACL_STREAM_FS_MAX];
+static uint32_t jacl_stream_fs_txn_sid[JACL_STREAM_FS_MAX];
+static uint32_t jacl_stream_fs_read_sid[JACL_STREAM_FS_MAX];
+static uint64_t jacl_stream_fs_next_id[JACL_STREAM_FS_MAX];
+
+static int32_t sfs_slot_of(JaclVal sv) {
+  if (!jaclrt_is_i32(sv)) return -1;
+  int32_t i = jaclrt_as_i32(sv);
+  return i >= 0 && (uint32_t)i < JACL_STREAM_FS_MAX && jacl_stream_fss[i] ? i : -1;
+}
+
+static uint32_t sfs_u32_le(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t sfs_u64_le(const uint8_t *p) {
+  return (uint64_t)sfs_u32_le(p) | ((uint64_t)sfs_u32_le(p + 4) << 32);
+}
+
+static JaclVal sfs_err_code(const char *what, uint32_t code) {
+  const char *why = code == 1 ? "not found"
+                  : code == 2 ? "bad pin"
+                  : code == 3 ? "out of range"
+                  : code == 5 ? "cas mismatch"
+                  : code == 7 ? "denied"
+                  : code == 8 ? "stale basis"
+                  : code == 9 ? "budget exceeded"
+                  : code == 10 ? "not utf-8"
+                  : code == 11 ? "invalid request"
+                  : code == 12 ? "out of key order"
+                  : code == 13 ? "malformed element"
+                  : "store error";
+  return mux_err(what, why);
+}
+
+static int sfs_extract_bytes(JaclVal v, JaclVal *tmp_slot, const uint8_t **out_p, uint64_t *out_n) {
+  if (jaclrt_is_string(v)) {
+    uint32_t slen = jacl_str_len(v);
+    int32_t cap = (int32_t)(slen + 1);
+    *tmp_slot = fb_alloc_nd(1, 1, &cap);
+    jacl_str_bytes(v, (char *)fb_data(*tmp_slot), slen + 1);
+    *out_p = (const uint8_t *)fb_data(*tmp_slot);
+    *out_n = slen;
+    return 1;
+  }
+  if (jaclrt_type_index(v) == 0x1E && fb_ndims(v) == 1) {
+    *tmp_slot = v;
+    *out_p = (const uint8_t *)fb_data(*tmp_slot);
+    *out_n = (uint64_t)fb_outer(*tmp_slot) * (uint64_t)fb_esize(fb_code(*tmp_slot));
+    return 1;
+  }
+  return 0;
+}
+
+static int sfs_parse_key_type(JaclVal v, uint8_t *out) {
+  int64_t n = -1;
+  if (jacl_int_val_checked(v, &n) && n >= 0 && n <= 11) { *out = (uint8_t)n; return 1; }
+  if (mux_str_eq(v, "bool")) { *out = 0; return 1; }
+  if (mux_str_eq(v, "u8")) { *out = 1; return 1; }
+  if (mux_str_eq(v, "i8")) { *out = 2; return 1; }
+  if (mux_str_eq(v, "u16")) { *out = 3; return 1; }
+  if (mux_str_eq(v, "i16")) { *out = 4; return 1; }
+  if (mux_str_eq(v, "u32")) { *out = 5; return 1; }
+  if (mux_str_eq(v, "i32")) { *out = 6; return 1; }
+  if (mux_str_eq(v, "u64")) { *out = 7; return 1; }
+  if (mux_str_eq(v, "i64")) { *out = 8; return 1; }
+  if (mux_str_eq(v, "f32")) { *out = 9; return 1; }
+  if (mux_str_eq(v, "f64")) { *out = 10; return 1; }
+  if (mux_str_eq(v, "bytes") || mux_str_eq(v, "text") || mux_str_eq(v, "utf8")) {
+    *out = 11;
+    return 1;
+  }
+  return 0;
+}
+
+static JaclVal sfs_ver_map(uint64_t src, uint64_t ctr, uint64_t ep, uint64_t sq) {
+  JACL_KEEP(k, 3);
+  k[0] = jacl_map_empty();
+  k[1] = jacl_str_new("source", 6);
+  k[2] = jacl_int_result((int64_t)src);
+  k[0] = jacl_map_set(k[0], k[1], k[2]);
+  k[1] = jacl_str_new("counter", 7);
+  k[2] = jacl_int_result((int64_t)ctr);
+  k[0] = jacl_map_set(k[0], k[1], k[2]);
+  k[1] = jacl_str_new("epoch", 5);
+  k[2] = jacl_int_result((int64_t)ep);
+  k[0] = jacl_map_set(k[0], k[1], k[2]);
+  k[1] = jacl_str_new("seq", 3);
+  k[2] = jacl_int_result((int64_t)sq);
+  k[0] = jacl_map_set(k[0], k[1], k[2]);
+  JACL_KEEP_RETURN(k, k[0]);
+}
+
+static int sfs_extract_ver(JaclVal v, uint64_t *src, uint64_t *ctr) {
+  if (jaclrt_type_index(v) != 0x07) return 0;
+  JACL_KEEP(k, 1);
+  k[0] = v;
+  int64_t s = 0, c = 0;
+  int ok = jacl_int_val_checked(jacl_map_get(k[0], jacl_str_new("source", 6)), &s) &&
+           jacl_int_val_checked(jacl_map_get(k[0], jacl_str_new("counter", 7)), &c) &&
+           s >= 0 && c >= 0;
+  JACL_KEEP_END(k);
+  if (!ok) return 0;
+  *src = (uint64_t)s;
+  *ctr = (uint64_t)c;
+  return 1;
+}
+
+static int64_t sfs_wait_read(int32_t slot, unir_read_reply *rep, JaclVal *buf_slot) {
+  int woken = jacl_stream_fs_woken[slot];
+  uint32_t rsid = jacl_stream_fs_read_sid[slot];
+  int32_t cap = JACL_MUX_INIT_BUF;
+  *buf_slot = fb_alloc_nd(1, 1, &cap);
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    uint8_t *buf = (uint8_t *)fb_data(*buf_slot);
+    unir_vat *vat = vat_take();
+    unir_stream_fs *f = jacl_stream_fss[slot];
+    int64_t pumped = f ? unir_stream_fs_pump(vat, f) : UNIR_EENDED;
+    int64_t got = (f && (pumped >= 0 || pumped == UNIR_EENDED))
+        ? unir_stream_fs_recv_read(f, rsid, rep, buf, (uint64_t)cap)
+        : 0;
+    int64_t armed = (f && pumped >= 0 && got == 0 && woken) ? unir_stream_fs_arm(vat, f) : 0;
+    vat_give();
+    if (pumped > 0) vat_events();
+    if (got == UNIR_ETOO_SMALL) {
+      if (cap >= JACL_MUX_MAX_BUF) return UNIR_ETOO_SMALL;
+      cap = cap <= JACL_MUX_MAX_BUF / 2 ? cap * 2 : JACL_MUX_MAX_BUF;
+      *buf_slot = fb_alloc_nd(1, 1, &cap);
+      continue;
+    }
+    if (got != 0) return got;
+    if (pumped < 0) return pumped;
+    if (armed > 0 || !woken) (void)vat_await(seen, woken ? -1 : idle);
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_stream_fss[slot]) (void)unir_stream_fs_disarm(vat, jacl_stream_fss[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+  }
+}
+
+static int64_t sfs_wait_txn(int32_t slot, unir_txn_reply *rep) {
+  int woken = jacl_stream_fs_woken[slot];
+  uint32_t tsid = jacl_stream_fs_txn_sid[slot];
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    unir_vat *vat = vat_take();
+    unir_stream_fs *f = jacl_stream_fss[slot];
+    int64_t pumped = f ? unir_stream_fs_pump(vat, f) : UNIR_EENDED;
+    int64_t got = (f && (pumped >= 0 || pumped == UNIR_EENDED))
+        ? unir_stream_fs_recv_txn(f, tsid, rep)
+        : 0;
+    int64_t armed = (f && pumped >= 0 && got == 0 && woken) ? unir_stream_fs_arm(vat, f) : 0;
+    vat_give();
+    if (pumped > 0) vat_events();
+    if (got != 0) return got;
+    if (pumped < 0) return pumped;
+    if (armed > 0 || !woken) (void)vat_await(seen, woken ? -1 : idle);
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_stream_fss[slot]) (void)unir_stream_fs_disarm(vat, jacl_stream_fss[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+  }
+}
+
+static JaclVal sfs_open_impl(JaclVal name, JaclVal note, JaclVal opts) {
+  if (!jaclrt_is_string(name)) return mux_err("stream-fs", "name is not a string");
+  char nb[128], nn[64];
+  uint32_t len = jacl_str_len(name), nlen = 0;
+  if (len == 0 || len >= sizeof nb) return mux_err("stream-fs", "name length invalid");
+  jacl_str_bytes(name, nb, sizeof nb);
+  if (!jaclrt_is_nil(note)) {
+    if (!jaclrt_is_string(note)) return mux_err("stream-fs", "notification name is not a string");
+    nlen = jacl_str_len(note);
+    if (nlen == 0 || nlen >= sizeof nn) return mux_err("stream-fs", "notification name too long");
+    jacl_str_bytes(note, nn, sizeof nn);
+  }
+  uint32_t frames = 8, slot_sz = 4096;
+  if (!jaclrt_is_nil(opts)) {
+    if (jaclrt_type_index(opts) != 0x07) return mux_err("stream-fs", "opts is not a map");
+    JACL_KEEP(ko, 1);
+    ko[0] = opts;
+    int64_t x = 0;
+    JaclVal fv = jacl_map_get(ko[0], jacl_str_new("frames", 6));
+    if (!jaclrt_is_nil(fv)) {
+      if (!jacl_int_val_checked(fv, &x) || x <= 0 || x > 65536)
+        JACL_KEEP_RETURN(ko, mux_err("stream-fs", "frames must be a positive integer"));
+      frames = (uint32_t)x;
+    }
+    JaclVal sv = jacl_map_get(ko[0], jacl_str_new("slot", 4));
+    if (!jaclrt_is_nil(sv)) {
+      if (!jacl_int_val_checked(sv, &x) || x <= 0 || x > (16 << 20))
+        JACL_KEEP_RETURN(ko, mux_err("stream-fs", "slot must be a positive integer"));
+      slot_sz = (uint32_t)x;
+    }
+    JACL_KEEP_END(ko);
+  }
+  int64_t st = UNIR_EINVALID;
+  int32_t slot = -1;
+  unir_vat *vat = vat_take();
+  for (uint32_t i = 0; i < JACL_STREAM_FS_MAX && slot < 0; i++)
+    if (!jacl_stream_fss[i]) slot = (int32_t)i;
+  const char *why = !jaclrt_is_nil(note) ? vat_note_open(vat, nn, nlen) : 0;
+  unir_stream_fs *f = 0;
+  int64_t tsid = 0, rsid = 0;
+  if (!why && vat && slot >= 0) {
+    f = unir_stream_fs_open_named(vat, (const uint8_t *)nb, len, frames, slot_sz, &st);
+    if (f) {
+      tsid = unir_stream_fs_open_txn(f);
+      rsid = unir_stream_fs_open_read(f);
+      if (tsid <= 0 || rsid <= 0) {
+        unir_stream_fs_free(vat, f);
+        f = 0;
+        st = UNIR_EINVALID;
+      } else {
+        (void)unir_stream_fs_pump(vat, f);
+      }
+    }
+  }
+  if (f) {
+    jacl_stream_fss[slot] = f;
+    jacl_stream_fs_woken[slot] = !jaclrt_is_nil(note);
+    jacl_stream_fs_txn_sid[slot] = (uint32_t)tsid;
+    jacl_stream_fs_read_sid[slot] = (uint32_t)rsid;
+    jacl_stream_fs_next_id[slot] = 1;
+  }
+  vat_give();
+  if (f) return jaclrt_i32(slot);
+  if (why) return mux_err("stream-fs", why);
+  if (slot < 0) return mux_err("stream-fs", "too many open");
+  return mux_code_err("stream-fs", st);
+}
+
+JaclVal jacl_stream_fs(JaclVal name) { return sfs_open_impl(name, JACL_NIL, JACL_NIL); }
+JaclVal jacl_stream_fs_n(JaclVal name, JaclVal note) {
+  if (jaclrt_is_nil(note)) return mux_err("stream-fs", "notification name is not a string");
+  return sfs_open_impl(name, note, JACL_NIL);
+}
+JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal note, JaclVal opts) {
+  return sfs_open_impl(name, note, opts);
+}
+
+static JaclVal sfs_txn_reply_val(const char *what, const unir_txn_reply *rep) {
+  if (rep->kind == UNIR_TXN_COMMITTED) {
+    JACL_KEEP(k, 3);
+    k[0] = sfs_ver_map(rep->version_source, rep->version_counter, rep->epoch, rep->seq);
+    k[1] = jacl_str_new("durable", 7);
+    k[2] = jaclrt_bool(rep->durable != 0);
+    k[0] = jacl_map_set(k[0], k[1], k[2]);
+    JACL_KEEP_RETURN(k, k[0]);
+  }
+  if (rep->kind == UNIR_TXN_CONFLICT) return mux_err(what, "conflict");
+  if (rep->kind == UNIR_TXN_ERROR) return sfs_err_code(what, rep->err_code);
+  return mux_err(what, "transaction failed");
+}
+
+JaclVal jacl_stream_fs_call_arg(JaclVal sv, JaclVal opv, JaclVal argv) {
+  int32_t slot = sfs_slot_of(sv);
+  if (slot < 0) return mux_err("stream-fs-call", "not an open stream-fs");
+  if (!jaclrt_is_string(opv)) return mux_err("stream-fs-call", "op is not a string");
+
+  if (mux_str_eq(opv, "close")) {
+    unir_vat *vat = vat_take();
+    unir_stream_fs *f = jacl_stream_fss[slot];
+    jacl_stream_fss[slot] = 0;
+    jacl_stream_fs_woken[slot] = 0;
+    if (f) unir_stream_fs_free(vat, f);
+    vat_give();
+    vat_events();
+    return JACL_NIL;
+  }
+
+  JACL_KEEP(keep, 6);
+  keep[0] = opv;
+  keep[1] = argv;
+  keep[2] = JACL_NIL;
+  keep[3] = JACL_NIL;
+  keep[4] = JACL_NIL;
+  keep[5] = JACL_NIL;
+
+  uint32_t rsid = jacl_stream_fs_read_sid[slot];
+  uint32_t tsid = jacl_stream_fs_txn_sid[slot];
+  uint64_t id = jacl_stream_fs_next_id[slot]++;
+
+  if (mux_str_eq(keep[0], "head")) {
+    const uint8_t *rp = 0;
+    uint64_t rn = 0;
+    JaclVal refv = jaclrt_type_index(keep[1]) == 0x07
+        ? jacl_map_get(keep[1], jacl_str_new("ref", 3))
+        : keep[1];
+    if (!sfs_extract_bytes(refv, &keep[2], &rp, &rn))
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "head: ref must be a string"));
+    unir_vat *vat = vat_take();
+    int64_t r = jacl_stream_fss[slot]
+        ? unir_stream_fs_read_ref(jacl_stream_fss[slot], rsid, id, rp, rn)
+        : UNIR_EENDED;
+    vat_give();
+    if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("stream-fs-call", r));
+    unir_read_reply rep;
+    memset(&rep, 0, sizeof rep);
+    int64_t got = sfs_wait_read(slot, &rep, &keep[3]);
+    if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("stream-fs-call", got));
+    if (rep.kind == UNIR_READ_REF_HEAD)
+      JACL_KEEP_RETURN(keep, sfs_ver_map(rep.version_source, rep.version_counter, rep.epoch, rep.seq));
+    if (rep.kind == UNIR_READ_ERROR && rep.err_code == 1) JACL_KEEP_RETURN(keep, JACL_NIL);
+    if (rep.kind == UNIR_READ_ERROR) JACL_KEEP_RETURN(keep, sfs_err_code("head", rep.err_code));
+    JACL_KEEP_RETURN(keep, mux_err("head", "unexpected reply"));
+  }
+
+  if (mux_str_eq(keep[0], "create")) {
+    if (jaclrt_type_index(keep[1]) != 0x07)
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "create: arg must be a map"));
+    const uint8_t *rp = 0;
+    uint64_t rn = 0;
+    if (!sfs_extract_bytes(jacl_map_get(keep[1], jacl_str_new("ref", 3)), &keep[2], &rp, &rn))
+      JACL_KEEP_RETURN(keep, mux_err("create", "ref must be a string"));
+    JaclVal kv = jacl_map_get(keep[1], jacl_str_new("kind", 4));
+    uint32_t kind = UNIR_CREATE_SEQ;
+    if (mux_str_eq(kv, "bytes") || mux_str_eq(kv, "seq")) kind = UNIR_CREATE_SEQ;
+    else if (mux_str_eq(kv, "map")) kind = UNIR_CREATE_MAP;
+    else if (mux_str_eq(kv, "dir") || mux_str_eq(kv, "pinmap")) kind = UNIR_CREATE_PIN_MAP;
+    else if (mux_str_eq(kv, "text")) kind = UNIR_CREATE_TEXT_DOC;
+    else JACL_KEEP_RETURN(keep, mux_err("create", "kind must be bytes, text, dir, or map"));
+
+    uint32_t width = 0, flags = 0, durable = 0;
+    int64_t x = 0;
+    JaclVal wv = jacl_map_get(keep[1], jacl_str_new("width", 5));
+    if (!jaclrt_is_nil(wv)) {
+      if (!jacl_int_val_checked(wv, &x) || x < 0 || x > 0xFFFFFFFFll)
+        JACL_KEEP_RETURN(keep, mux_err("create", "width must be a u32"));
+      width = (uint32_t)x;
+    }
+    JaclVal flv = jacl_map_get(keep[1], jacl_str_new("flags", 5));
+    if (!jaclrt_is_nil(flv) && jacl_int_val_checked(flv, &x) && x >= 0) flags = (uint32_t)x;
+    JaclVal dv = jacl_map_get(keep[1], jacl_str_new("durable", 7));
+    if (jaclrt_is_bool(dv) && jaclrt_as_bool(dv)) durable = 1;
+
+    uint8_t schema[32];
+    memset(schema, 0, sizeof schema);
+    schema[0] = 1;
+    JaclVal schv = jacl_map_get(keep[1], jacl_str_new("schema", 6));
+    if (!jaclrt_is_nil(schv)) {
+      const uint8_t *sp = 0;
+      uint64_t sn = 0;
+      if (!sfs_extract_bytes(schv, &keep[3], &sp, &sn) || sn != 32)
+        JACL_KEEP_RETURN(keep, mux_err("create", "schema must be 32 bytes"));
+      memcpy(schema, sp, 32);
+    }
+
+    unir_key_field kfs[16];
+    uint32_t kfn = 0;
+    JaclVal keysv = jacl_map_get(keep[1], jacl_str_new("keys", 4));
+    if (!jaclrt_is_nil(keysv)) {
+      if (jaclrt_type_index(keysv) != 0x06)
+        JACL_KEEP_RETURN(keep, mux_err("create", "keys must be a vector"));
+      keep[4] = keysv;
+      uint32_t cnt = jacl_vec_count(keep[4]);
+      if (cnt > 16) JACL_KEEP_RETURN(keep, mux_err("create", "too many key fields"));
+      for (uint32_t i = 0; i < cnt; i++) {
+        keep[5] = jacl_vec_get(keep[4], i);
+        if (jaclrt_type_index(keep[5]) != 0x07)
+          JACL_KEEP_RETURN(keep, mux_err("create", "key field must be a map"));
+        int64_t off = -1;
+        uint8_t ty = 0;
+        if (!jacl_int_val_checked(jacl_map_get(keep[5], jacl_str_new("offset", 6)), &off) ||
+            off < 0 || off > 0xFFFFFFFFll ||
+            !sfs_parse_key_type(jacl_map_get(keep[5], jacl_str_new("type", 4)), &ty))
+          JACL_KEEP_RETURN(keep, mux_err("create", "invalid key field offset/type"));
+        kfs[kfn++] = (unir_key_field){(uint32_t)off, ty, 0, 0, 0};
+      }
+    }
+
+    rp = (const uint8_t *)fb_data(keep[2]);
+    unir_vat *vat = vat_take();
+    int64_t r = jacl_stream_fss[slot]
+        ? unir_stream_fs_create(jacl_stream_fss[slot], rsid, id, rp, rn, kind, schema, width,
+                                flags, kfs, kfn, durable)
+        : UNIR_EENDED;
+    vat_give();
+    if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("create", r));
+    unir_read_reply rep;
+    memset(&rep, 0, sizeof rep);
+    int64_t got = sfs_wait_read(slot, &rep, &keep[3]);
+    if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("create", got));
+    if (rep.kind == UNIR_READ_REF_HEAD)
+      JACL_KEEP_RETURN(keep, sfs_ver_map(rep.version_source, rep.version_counter, rep.epoch, rep.seq));
+    if (rep.kind == UNIR_READ_ERROR) JACL_KEEP_RETURN(keep, sfs_err_code("create", rep.err_code));
+    JACL_KEEP_RETURN(keep, mux_err("create", "unexpected reply"));
+  }
+
+  if (mux_str_eq(keep[0], "upsert") || mux_str_eq(keep[0], "remove")) {
+    int is_upsert = mux_str_eq(keep[0], "upsert");
+    if (jaclrt_type_index(keep[1]) != 0x07)
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "upsert/remove: arg must be a map"));
+    const uint8_t *rp = 0, *bp = 0;
+    uint64_t rn = 0, bn = 0;
+    if (!sfs_extract_bytes(jacl_map_get(keep[1], jacl_str_new("ref", 3)), &keep[2], &rp, &rn))
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "ref must be a string"));
+    JaclVal bv = jacl_map_get(keep[1], is_upsert ? jacl_str_new("row", 3) : jacl_str_new("key", 3));
+    if (!sfs_extract_bytes(bv, &keep[3], &bp, &bn))
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "row/key must be a string or byte buffer"));
+    int64_t pin = 0;
+    JaclVal pv = jacl_map_get(keep[1], jacl_str_new("pin", 3));
+    if (!jaclrt_is_nil(pv) && (!jacl_int_val_checked(pv, &pin) || pin < 0))
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "pin must be non-negative"));
+    uint32_t durable = jaclrt_is_bool(jacl_map_get(keep[1], jacl_str_new("durable", 7))) &&
+                       jaclrt_as_bool(jacl_map_get(keep[1], jacl_str_new("durable", 7))) ? 1u : 0u;
+    rp = (const uint8_t *)fb_data(keep[2]);
+    bp = (const uint8_t *)fb_data(keep[3]);
+    unir_vat *vat = vat_take();
+    int64_t r = !jacl_stream_fss[slot] ? UNIR_EENDED
+        : is_upsert
+            ? unir_stream_fs_txn_upsert(jacl_stream_fss[slot], tsid, id, rp, rn, (uint32_t)pin, bp, bn, durable)
+            : unir_stream_fs_txn_remove(jacl_stream_fss[slot], tsid, id, rp, rn, (uint32_t)pin, bp, bn, durable);
+    vat_give();
+    if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("stream-fs-call", r));
+    unir_txn_reply rep;
+    memset(&rep, 0, sizeof rep);
+    int64_t got = sfs_wait_txn(slot, &rep);
+    if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("stream-fs-call", got));
+    JACL_KEEP_RETURN(keep, sfs_txn_reply_val(is_upsert ? "upsert" : "remove", &rep));
+  }
+
+  if (mux_str_eq(keep[0], "splice")) {
+    if (jaclrt_type_index(keep[1]) != 0x07)
+      JACL_KEEP_RETURN(keep, mux_err("splice", "arg must be a map"));
+    const uint8_t *rp = 0, *ip = 0;
+    uint64_t rn = 0, in = 0;
+    if (!sfs_extract_bytes(jacl_map_get(keep[1], jacl_str_new("ref", 3)), &keep[2], &rp, &rn))
+      JACL_KEEP_RETURN(keep, mux_err("splice", "ref must be a string"));
+    JaclVal insv = jacl_map_get(keep[1], jacl_str_new("insert", 6));
+    if (!jaclrt_is_nil(insv) && !sfs_extract_bytes(insv, &keep[3], &ip, &in))
+      JACL_KEEP_RETURN(keep, mux_err("splice", "insert must be a string or byte buffer"));
+    int64_t at = 0, del = 0, pin = 0;
+    (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("at", 2)), &at);
+    (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("delete", 6)), &del);
+    (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("pin", 3)), &pin);
+    int utf8 = jaclrt_is_bool(jacl_map_get(keep[1], jacl_str_new("utf8", 4))) &&
+               jaclrt_as_bool(jacl_map_get(keep[1], jacl_str_new("utf8", 4)));
+    uint32_t durable = jaclrt_is_bool(jacl_map_get(keep[1], jacl_str_new("durable", 7))) &&
+                       jaclrt_as_bool(jacl_map_get(keep[1], jacl_str_new("durable", 7))) ? 1u : 0u;
+    rp = (const uint8_t *)fb_data(keep[2]);
+    if (!jaclrt_is_nil(keep[3])) ip = (const uint8_t *)fb_data(keep[3]);
+    unir_vat *vat = vat_take();
+    int64_t r = !jacl_stream_fss[slot] ? UNIR_EENDED
+        : utf8
+            ? unir_stream_fs_txn_splice_utf8(jacl_stream_fss[slot], tsid, id, rp, rn, (uint32_t)pin,
+                                             (uint64_t)at, (uint64_t)del, ip, in, durable)
+            : unir_stream_fs_txn_splice(jacl_stream_fss[slot], tsid, id, rp, rn, (uint32_t)pin,
+                                        (uint64_t)at, (uint64_t)del, ip, in, durable);
+    vat_give();
+    if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("splice", r));
+    unir_txn_reply rep;
+    memset(&rep, 0, sizeof rep);
+    int64_t got = sfs_wait_txn(slot, &rep);
+    if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("splice", got));
+    JACL_KEEP_RETURN(keep, sfs_txn_reply_val("splice", &rep));
+  }
+
+  if (mux_str_eq(keep[0], "read") || mux_str_eq(keep[0], "scan")) {
+    int is_scan = mux_str_eq(keep[0], "scan");
+    if (jaclrt_type_index(keep[1]) != 0x07)
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "read/scan: arg must be a map"));
+    uint64_t vsrc = 0, vctr = 0;
+    if (!sfs_extract_ver(jacl_map_get(keep[1], jacl_str_new("version", 7)), &vsrc, &vctr))
+      JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "version must be a map with source/counter"));
+    int64_t pin = 0;
+    (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("pin", 3)), &pin);
+    if (!is_scan) {
+      int64_t at = 0, rlen = 4096;
+      (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("at", 2)), &at);
+      (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("len", 3)), &rlen);
+      int utf8 = jaclrt_is_bool(jacl_map_get(keep[1], jacl_str_new("utf8", 4))) &&
+                 jaclrt_as_bool(jacl_map_get(keep[1], jacl_str_new("utf8", 4)));
+      unir_vat *vat = vat_take();
+      int64_t r = !jacl_stream_fss[slot] ? UNIR_EENDED
+          : utf8
+              ? unir_stream_fs_read_text(jacl_stream_fss[slot], rsid, id, vsrc, vctr, (uint32_t)pin, (uint64_t)at, (uint64_t)rlen)
+              : unir_stream_fs_read_range(jacl_stream_fss[slot], rsid, id, vsrc, vctr, (uint32_t)pin, (uint64_t)at, (uint64_t)rlen);
+      vat_give();
+      if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("read", r));
+      unir_read_reply rep;
+      memset(&rep, 0, sizeof rep);
+      int64_t got = sfs_wait_read(slot, &rep, &keep[3]);
+      if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("read", got));
+      if (rep.kind == UNIR_READ_ERROR) JACL_KEEP_RETURN(keep, sfs_err_code("read", rep.err_code));
+      if (rep.kind != UNIR_READ_BYTES) JACL_KEEP_RETURN(keep, mux_err("read", "unexpected reply"));
+      int32_t n = (int32_t)rep.len;
+      if (utf8) JACL_KEEP_RETURN(keep, jacl_str_new((const char *)fb_data(keep[3]), (uint32_t)n));
+      keep[4] = fb_alloc_nd(1, 1, &n);
+      if (n > 0) memcpy(fb_data(keep[4]), fb_data(keep[3]), (size_t)n);
+      JACL_KEEP_RETURN(keep, keep[4]);
+    } else {
+      const uint8_t *kp = 0;
+      uint64_t kn = 0;
+      JaclVal skv = jacl_map_get(keep[1], jacl_str_new("start", 5));
+      if (!jaclrt_is_nil(skv) && !sfs_extract_bytes(skv, &keep[2], &kp, &kn))
+        JACL_KEEP_RETURN(keep, mux_err("scan", "start must be a string or byte buffer"));
+      int64_t count = 64;
+      (void)jacl_int_val_checked(jacl_map_get(keep[1], jacl_str_new("count", 5)), &count);
+      if (count < 0) count = 0;
+      if (!jaclrt_is_nil(keep[2])) kp = (const uint8_t *)fb_data(keep[2]);
+      unir_vat *vat = vat_take();
+      int64_t r = jacl_stream_fss[slot]
+          ? unir_stream_fs_scan_page(jacl_stream_fss[slot], rsid, id, vsrc, vctr, (uint32_t)pin,
+                                     kp, kn, (uint32_t)count)
+          : UNIR_EENDED;
+      vat_give();
+      if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("scan", r));
+      unir_read_reply rep;
+      memset(&rep, 0, sizeof rep);
+      int64_t got = sfs_wait_read(slot, &rep, &keep[3]);
+      if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("scan", got));
+      if (rep.kind == UNIR_READ_ERROR) JACL_KEEP_RETURN(keep, sfs_err_code("scan", rep.err_code));
+      if (rep.kind != UNIR_READ_PAGE || rep.len < 9)
+        JACL_KEEP_RETURN(keep, mux_err("scan", "unexpected reply"));
+      const uint8_t *p = (const uint8_t *)fb_data(keep[3]);
+      uint64_t plen = rep.len;
+      uint32_t rcount = sfs_u32_le(p);
+      uint32_t next_len = sfs_u32_le(p + 5);
+      uint64_t off = 9 + (uint64_t)next_len;
+      if (off > plen) JACL_KEEP_RETURN(keep, mux_err("scan", "malformed page"));
+      keep[4] = jacl_vec_empty();
+      for (uint32_t i = 0; i < rcount; i++) {
+        if (off + 4 > plen) JACL_KEEP_RETURN(keep, mux_err("scan", "truncated row"));
+        uint32_t rlen = sfs_u32_le(p + off);
+        off += 4;
+        if (off + rlen > plen) JACL_KEEP_RETURN(keep, mux_err("scan", "truncated row body"));
+        int32_t rn = (int32_t)rlen;
+        keep[5] = fb_alloc_nd(1, 1, &rn);
+        if (rn > 0) memcpy(fb_data(keep[5]), (const uint8_t *)fb_data(keep[3]) + off, (size_t)rn);
+        keep[4] = jacl_vec_push(keep[4], keep[5]);
+        p = (const uint8_t *)fb_data(keep[3]);
+        off += rlen;
+      }
+      JACL_KEEP_RETURN(keep, keep[4]);
+    }
+  }
+
+  if (mux_str_eq(keep[0], "refs")) {
+    const uint8_t *pp = 0;
+    uint64_t pn = 0;
+    if (!jaclrt_is_nil(keep[1]) && !sfs_extract_bytes(keep[1], &keep[2], &pp, &pn))
+      JACL_KEEP_RETURN(keep, mux_err("refs", "prefix must be a string"));
+    unir_vat *vat = vat_take();
+    int64_t r = jacl_stream_fss[slot]
+        ? unir_stream_fs_refs(jacl_stream_fss[slot], rsid, id, pp, pn)
+        : UNIR_EENDED;
+    vat_give();
+    if (r < 0) JACL_KEEP_RETURN(keep, mux_code_err("refs", r));
+    unir_read_reply rep;
+    memset(&rep, 0, sizeof rep);
+    int64_t got = sfs_wait_read(slot, &rep, &keep[3]);
+    if (got < 0) JACL_KEEP_RETURN(keep, mux_code_err("refs", got));
+    if (rep.kind == UNIR_READ_ERROR) JACL_KEEP_RETURN(keep, sfs_err_code("refs", rep.err_code));
+    if (rep.kind != UNIR_READ_REF_LIST || rep.len < 4)
+      JACL_KEEP_RETURN(keep, mux_err("refs", "unexpected reply"));
+    const uint8_t *p = (const uint8_t *)fb_data(keep[3]);
+    uint32_t cnt = sfs_u32_le(p);
+    uint64_t off = 4;
+    keep[4] = jacl_map_empty();
+    for (uint32_t i = 0; i < cnt; i++) {
+      if (off + 4 > rep.len) break;
+      uint32_t nlen = sfs_u32_le(p + off);
+      off += 4;
+      if (off + nlen + 32 > rep.len) break;
+      uint64_t vsrc = sfs_u64_le(p + off + nlen);
+      uint64_t vctr = sfs_u64_le(p + off + nlen + 8);
+      uint64_t ep = sfs_u64_le(p + off + nlen + 16);
+      uint64_t sq = sfs_u64_le(p + off + nlen + 24);
+      keep[5] = jacl_str_new((const char *)p + off, nlen);
+      keep[2] = sfs_ver_map(vsrc, vctr, ep, sq);
+      keep[4] = jacl_map_set(keep[4], keep[5], keep[2]);
+      p = (const uint8_t *)fb_data(keep[3]);
+      off += (uint64_t)nlen + 32;
+    }
+    JACL_KEEP_RETURN(keep, keep[4]);
+  }
+
+  JACL_KEEP_RETURN(keep, mux_err("stream-fs-call", "unknown op"));
+}
+
+JaclVal jacl_stream_fs_call(JaclVal sv, JaclVal opv) {
+  return jacl_stream_fs_call_arg(sv, opv, JACL_NIL);
+}
+
+static void jacl_stream_fs_close_all(void) {
+  for (uint32_t i = 0; i < JACL_STREAM_FS_MAX; i++) {
+    if (!jacl_stream_fss[i]) continue;
+    unir_vat *vat = vat_take();
+    unir_stream_fs *f = jacl_stream_fss[i];
+    jacl_stream_fss[i] = 0;
+    jacl_stream_fs_woken[i] = 0;
+    if (f) unir_stream_fs_free(vat, f);
+    vat_give();
+  }
+}

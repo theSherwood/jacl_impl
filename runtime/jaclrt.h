@@ -483,6 +483,12 @@ JaclVal jacl_mux_finish(JaclVal m, JaclVal sid);                 /* [mux-finish 
 JaclVal jacl_mux_reset(JaclVal m, JaclVal sid);                  /* [mux-reset M SID] */
 JaclVal jacl_mux_reset_c(JaclVal m, JaclVal sid, JaclVal cause); /* [mux-reset M SID CAUSE] */
 JaclVal jacl_mux_close(JaclVal m);                               /* [mux-close M] */
+/* Stream-FS store protocol (unir_stream_fs, service_unir.c, unir#218, unir#768). */
+JaclVal jacl_stream_fs(JaclVal name);                            /* [stream-fs NAME] */
+JaclVal jacl_stream_fs_n(JaclVal name, JaclVal n);               /* [stream-fs NAME N] */
+JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal n, JaclVal opts); /* [stream-fs NAME N OPTS] */
+JaclVal jacl_stream_fs_call(JaclVal s, JaclVal op);              /* [stream-fs-call S OP] */
+JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg); /* [stream-fs-call S OP ARG] */
 /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304). */
 JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
 JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */

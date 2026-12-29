@@ -334,6 +334,11 @@ JaclVal jacl_mux_finish(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_er
 JaclVal jacl_mux_reset(JaclVal m, JaclVal s) { (void)m; (void)s; return chan_err("mux-reset: unavailable without vats"); }
 JaclVal jacl_mux_reset_c(JaclVal m, JaclVal s, JaclVal c) { (void)m; (void)s; (void)c; return chan_err("mux-reset: unavailable without vats"); }
 JaclVal jacl_mux_close(JaclVal m) { (void)m; return chan_err("mux-close: unavailable without vats"); }
+JaclVal jacl_stream_fs(JaclVal name) { (void)name; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_n(JaclVal name, JaclVal n) { (void)name; (void)n; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_opts(JaclVal name, JaclVal n, JaclVal o) { (void)name; (void)n; (void)o; return chan_err("stream-fs: unavailable without vats"); }
+JaclVal jacl_stream_fs_call(JaclVal s, JaclVal op) { (void)s; (void)op; return chan_err("stream-fs-call: unavailable without vats"); }
+JaclVal jacl_stream_fs_call_arg(JaclVal s, JaclVal op, JaclVal arg) { (void)s; (void)op; (void)arg; return chan_err("stream-fs-call: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
 JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
 JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }
