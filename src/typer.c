@@ -1683,6 +1683,16 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
       node->inferred_type = TYPE_DYN;
       return;
     }
+    if (hl == 8 && memcmp(hn, "isolated", 8) == 0) {
+      if (argc < 1 || argc > 3) {
+        typer__errorf(tc, node->start, "isolated: expects 1..3 arguments ([isolated {expr} [fuel [mem]]])");
+      } else {
+        if (args[0]->type != AST_BLOCK) typer__infer_node(tc, args[0]);
+        for (uint32_t i = 1; i < argc; i++) typer__infer_node(tc, args[i]);
+      }
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
   }
 
   /* --- Core forms --- */

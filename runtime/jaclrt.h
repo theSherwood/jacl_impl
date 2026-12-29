@@ -538,6 +538,7 @@ JaclVal jacl_query_finish(JaclVal exprs, JaclVal root, JaclVal limit);
 JaclVal jacl_resolve_pin(JaclVal spec);
 JaclVal jacl_use_pin(JaclVal spec);
 JaclVal jacl_use_eval(JaclVal spec, JaclVal syms);
+JaclVal jacl_isolated_eval(JaclVal src, JaclVal fuel, JaclVal mem); /* [isolated {expr} [fuel [mem]]] (#375) */
 JaclVal jacl_home(JaclVal name, JaclVal n);       /* [home NAME N]: a replica's home, the session granted as NAME */
 JaclVal jacl_home_limits(JaclVal h);              /* [home-limits H]: [vec REQUESTS WINDOW REPLIES] */
 JaclVal jacl_home_put(JaclVal h, JaclVal buf, JaclVal len); /* [home-put H BUF LEN]: a held sync's frame sent */

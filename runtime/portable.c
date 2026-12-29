@@ -656,3 +656,65 @@ JaclVal jacl_use_eval(JaclVal spec, JaclVal syms) {
 #endif
 }
 
+/* [isolated {expr} [fuel [mem]]] (#375): evaluates a risky or [Ptr T] expression in a one-shot
+ * budgeted child vat (on Unir) or an isolated budgeted child task (standalone REPL), returning
+ * its value.usc result or a catchable error without risking the parent session's live state. */
+JaclVal jacl_isolated_eval(JaclVal src, JaclVal fuel, JaclVal mem) {
+  if (jaclrt_is_error(src)) return src;
+  if (jaclrt_is_error(fuel)) return fuel;
+  if (jaclrt_is_error(mem)) return mem;
+  if (!jaclrt_is_string(src)) return portable_err("isolated: expression must be a block or string");
+
+  int64_t f = -1, m = -1;
+#ifdef JACL_REPL
+  if (!jaclrt_is_nil(fuel) && !repl_parse_budget(fuel, &f))
+    return portable_err("isolated: FUEL must be an integer");
+  if (!jaclrt_is_nil(mem) && !repl_parse_budget(mem, &m))
+    return portable_err("isolated: MEM must be an integer");
+#else
+  if (!jaclrt_is_nil(fuel) && !jacl_int_val_checked(fuel, &f))
+    return portable_err("isolated: FUEL must be an integer");
+  if (!jaclrt_is_nil(mem) && !jacl_int_val_checked(mem, &m))
+    return portable_err("isolated: MEM must be an integer");
+#endif
+
+  /* Strip outer `{ ... }` braces produced by ast_pretty_print on AST_BLOCK. */
+  uint32_t slen = jacl_str_len(src);
+  if (slen >= 8192) return portable_err("isolated: expression too large");
+  static char ibuf[8192];
+  jacl_str_bytes(src, ibuf, slen + 1);
+  const char *s = ibuf;
+  uint32_t sl = slen;
+  while (sl > 0 && (*s == ' ' || *s == '\n' || *s == '\t')) { s++; sl--; }
+  while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\n' || s[sl - 1] == '\t')) sl--;
+  if (sl >= 2 && s[0] == '{' && s[sl - 1] == '}') {
+    s++;
+    sl -= 2;
+  }
+
+  JACL_KEEP(keep, 3);
+  keep[0] = jacl_str_new(s, sl);
+  keep[1] = JACL_NIL;
+  keep[2] = JACL_NIL;
+
+#ifdef JACL_UNIR
+  {
+    JaclVal ures = JACL_NIL;
+    if (jacl_unir_isolated_eval(keep[0], f, m, &ures)) {
+      JACL_KEEP_RETURN(keep, ures);
+    }
+  }
+#endif
+
+#ifdef JACL_REPL
+  keep[1] = jacl_closure_new((JaclVal)(uint64_t)(uintptr_t)portable_eval_task, 3);
+  jacl_closure_set(keep[1], 0, keep[0]);
+  jacl_closure_set(keep[1], 1, jacl_int_result(f));
+  jacl_closure_set(keep[1], 2, jacl_int_result(m));
+  keep[2] = jacl_spawn(keep[1]);
+  JACL_KEEP_RETURN(keep, jacl_await(keep[2]));
+#else
+  JACL_KEEP_RETURN(keep, jacl_interpret1(keep[0]));
+#endif
+}
+

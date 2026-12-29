@@ -1305,6 +1305,76 @@ fn repl_runs_portable_closures_and_pinned_use() {
     );
 }
 
+#[test]
+fn repl_soft_errors_and_isolated_preserve_live_session() {
+    // #375: assert $false, panic, and isolated {} fuel/mem exhaustion return catchable errors
+    // while preserving live def/proc/closure bindings across lines.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/services/repl_soft_errors.jacl"
+    );
+    let (image, _) =
+        jacl_runtime_harness::repl::shell_image(Path::new(path), false).expect("repl image");
+    let inst = temen_run::instantiate(image).expect("instantiate");
+    let run = inst
+        .run(temen_run::Backend::Jit, &temen_run::RunConfig::default())
+        .expect("run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        out,
+        "42\ntrue\ntrue\n42\ntrue\ntrue\ntrue\n41|42|42\n",
+        "outcome={:?}\nstdout={out}",
+        run.outcome
+    );
+}
+
+#[test]
+fn repl_worker_entrypoint_compiles_clean_with_no_pane_cap() {
+    // #375 / unir#800: verify shell/repl_worker.jacl compiles cleanly to a REPL shell image
+    // and never opens raw `pane` control (SecretPrompt stays strictly in shell-ui).
+    let worker_path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../shell/repl_worker.jacl"
+    ));
+    let src = std::fs::read_to_string(worker_path).expect("read repl_worker.jacl");
+    assert!(
+        !src.contains("service \"pane\""),
+        "repl_worker.jacl must never open raw pane capability"
+    );
+    let (_image, log2) =
+        jacl_runtime_harness::repl::shell_image(worker_path, true).expect("repl_worker image");
+    assert!(log2 >= 22);
+}
+
+#[test]
+fn the_shell_isolated_catches_hard_trap_in_child_vat() {
+    // #375: in live Unir shell.jacl, `isolated { ... }` spawns a one-shot budgeted child vat:
+    //  1) normal expression returns its value across the Unir child vat edge,
+    //  2) a real Temen hard trap (`i64` div-by-zero) inside the child vat returns a catchable
+    //     error value without crashing or restarting the parent shell,
+    //  3) `assert $false` returns a catchable error while live bindings/procs survive intact.
+    const SCRIPT: &[(&str, &str, usize)] = &[
+        (
+            "def keep 42; proc add1 {v} { + $v 1 }; def okv [isolated { + 20 22 }]; print [concat \"iso=\" [to-string $okv]]\r",
+            "$ ",
+            1,
+        ),
+        (
+            "def tr [isolated { proc boom {i64 n} i64 { / 1 $n }; boom 0 }]; def ae [assert $false]; print [concat \"trap=\" [to-string [error? $tr]] \"|ae=\" [to-string [error? $ae]] \"|keep=\" [to-string $keep] \"|fn=\" [to-string [add1 99]]]\r",
+            "iso=42",
+            1,
+        ),
+        ("quit\r", "trap=true|ae=true|keep=42|fn=100", 1),
+    ];
+
+    let (client, log2) =
+        jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("shell image");
+    let out = shell_session(&client, log2, &[], temen_run::Backend::Jit, SCRIPT);
+    assert!(out.contains("iso=42"), "{out}");
+    assert!(out.contains("trap=true|ae=true|keep=42|fn=100"), "{out}");
+}
+
+
 
 
 

@@ -1697,6 +1697,33 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, "jacl_use_pin", a, 2);
     }
 
+    if (hl == 8 && memcmp(hn, "isolated", 8) == 0 && argc >= 1 && argc <= 3) {
+      /* #375: `[isolated {expr} [fuel [mem]]]` evaluates expr inside a one-shot budgeted child
+       * vat (or isolated child task outside vats), returning its value or catchable trap error. */
+      IrVal src_v;
+      if (args[0]->type == AST_BLOCK) {
+        arena_t pa = {0};
+        const char *bsrc = ast_pretty_print(args[0], &pa);
+        src_v = compile_string_literal(cx, bsrc ? bsrc : "{}", bsrc ? (uint32_t)strlen(bsrc) : 2);
+        arena_destroy(&pa);
+      } else {
+        src_v = compile_expr(cx, args[0]);
+        if (cx->failed) return 0;
+      }
+      int pin_s = pin_push(cx, src_v);
+      IrVal fuel_v = argc >= 2 ? compile_expr(cx, args[1]) : irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+      if (cx->failed) { pin_drop(cx, pin_s); return 0; }
+      int pin_f = pin_push(cx, fuel_v);
+      IrVal mem_v = argc >= 3 ? compile_expr(cx, args[2]) : irb_const_i64(cx->f, cx->cur, JACLVAL_NIL);
+      if (cx->failed) { pin_drop(cx, pin_f); pin_drop(cx, pin_s); return 0; }
+      fuel_v = pin_get(cx, pin_f);
+      pin_drop(cx, pin_f);
+      src_v = pin_get(cx, pin_s);
+      pin_drop(cx, pin_s);
+      IrVal ia[] = {cx->sp, src_v, fuel_v, mem_v};
+      return emit_rt_call(cx, "jacl_isolated_eval", ia, 4);
+    }
+
     if (hl == 8 && memcmp(hn, "query-ir", 8) == 0 && argc >= 2 && argc <= 3) {
       /* Lower `[query-ir $fields { pred } [limit]]` to a canonical unir-fs-vat/query.usc map. */
       IrVal fields_v = compile_expr(cx, args[0]);

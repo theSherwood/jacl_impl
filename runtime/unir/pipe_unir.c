@@ -1068,3 +1068,152 @@ JaclVal jacl_pipeline(JaclVal stages) {
 JaclVal jacl_pipeline_in(JaclVal stages, JaclVal input) {
   return jacl_pipeline_run(jacl_pipeline_stream_ex(stages, 1, input));
 }
+
+/* [isolated {expr} [fuel [mem]]] (#375): evaluates SRC inside a one-shot budgeted detached child
+ * vat spawned from this shell's own image (`store-client` / `repl-worker`) with `jit` + stdio
+ * edges only (zero `pane`, zero `store`, zero `vault`). Any hard trap inside the child vat
+ * (div-by-zero, OOB ptr, stack overflow, OOM, fuel exhaustion) terminates ONLY the child vat;
+ * `unir_join` catches it and returns a catchable `JACL_FLAG_ERROR` without touching the parent
+ * session. Returns 1 if handled via child vat (writing `*out`), 0 if self-spawn caps are absent. */
+static int jacl_unir_isolated_eval(JaclVal src, int64_t fuel, int64_t mem, JaclVal *out) {
+  unir_vat *vat = vat_take();
+  int64_t mod = vat ? unir_endowed(vat, "store-client", 12) : UNIR_ENOCAP;
+  if (vat && mod < 0) mod = unir_endowed(vat, "repl-worker", 11);
+  int64_t jit = vat ? unir_endowed(vat, "jit", 3) : UNIR_ENOCAP;
+  if (vat) vat_give();
+  if (mod < 0 || jit < 0) return 0;
+
+  JACL_KEEP(keep, 4);
+  keep[0] = src;
+  keep[1] = jacl_vec_empty();
+  keep[1] = jacl_vec_push(keep[1], jacl_str_new("__isolated", 10));
+  keep[1] = jacl_vec_push(keep[1], keep[0]);
+  keep[1] = jacl_vec_push(keep[1], jacl_int_result(fuel));
+  keep[1] = jacl_vec_push(keep[1], jacl_int_result(mem));
+  keep[2] = jacl_map_empty();
+  keep[3] = stage_payload(keep[1], keep[2]);
+  if (jaclrt_is_error(keep[3])) {
+    *out = keep[3];
+    JACL_KEEP_END(keep);
+    return 1;
+  }
+
+  int64_t rlen = unir_edge_len(JACL_STAGE_FRAMES, JACL_UNIR_SLOT);
+  int host = jacl_host_stdout();
+  vat_take();
+  int64_t out_r = unir_region_create(vat, (uint64_t)rlen);
+  int64_t err_r = unir_region_create(vat, (uint64_t)rlen);
+  if (out_r < 0 || err_r < 0) {
+    vat_give();
+    *out = pipe_err("isolated: out of edge memory", JACL_NIL, JACL_NIL);
+    JACL_KEEP_END(keep);
+    return 1;
+  }
+  int64_t edge_post = vat_edge_post(vat);
+  int64_t end_post = vat_end_post(vat);
+  unir_grant g[8];
+  uint32_t ng = 0;
+  g[ng++] = (unir_grant){"unir.stdout", 11, out_r};
+  g[ng++] = (unir_grant){"unir.stderr", 11, err_r};
+  if (edge_post >= 0) {
+    g[ng++] = (unir_grant){"unir.stdout.post", 16, edge_post};
+    g[ng++] = (unir_grant){"unir.stderr.post", 16, edge_post};
+  }
+  g[ng++] = (unir_grant){"jit", 3, jit};
+  if (host >= 0) g[ng++] = (unir_grant){"stdout", 6, host};
+  /* Sub-allocate fuel cleanly; keep a floor so child runtime startup & JIT compilation succeed,
+   * while `repl-eval` inside the child enforces the exact per-line `fuel` and `mem` budgets. */
+  uint64_t vat_fuel = JACL_STAGE_FUEL;
+  int64_t child = end_post >= 0
+      ? unir_spawn_watched(vat, mod, (const uint8_t *)fb_data(keep[3]),
+                           (uint64_t)fb_outer(keep[3]), g, ng, vat_fuel, end_post)
+      : unir_spawn(vat, mod, (const uint8_t *)fb_data(keep[3]),
+                   (uint64_t)fb_outer(keep[3]), g, ng, vat_fuel);
+  unir_consumer *outc = child >= 0 ? unir_consumer_open(vat, out_r, JACL_STAGE_FRAMES, JACL_UNIR_SLOT) : 0;
+  unir_consumer *errc = child >= 0 ? unir_consumer_open(vat, err_r, JACL_STAGE_FRAMES, JACL_UNIR_SLOT) : 0;
+  vat_give();
+  if (child < 0 || !outc || !errc) {
+    if (outc) unir_consumer_free(outc);
+    if (errc) unir_consumer_free(errc);
+    if (child >= 0) {
+      vat_take();
+      (void)unir_kill(vat, child);
+      (void)unir_join(vat, child);
+      vat_give();
+    }
+    *out = pipe_err("isolated: failed to spawn child vat", JACL_NIL, JACL_NIL);
+    JACL_KEEP_END(keep);
+    return 1;
+  }
+
+  /* Drain stdout (discard or forward) and stderr (substream 2 = canonical value.usc return). */
+  int32_t vcap = (int32_t)JACL_STAGE_VALUE;
+  keep[2] = fb_alloc_nd(1, 1, &vcap);
+  uint8_t *vbuf = (uint8_t *)fb_data(keep[2]);
+  uint32_t vlen = 0;
+  int vover = 0;
+  uint8_t fbuf[1016];
+  int out_live = 1, err_live = 1;
+  while (out_live || err_live) {
+    int progressed = 0;
+    if (out_live) {
+      uint16_t sub = 0;
+      for (;;) {
+        int64_t n = unir_consumer_read(outc, fbuf, sizeof fbuf, 0, &sub);
+        if (n >= 0) { progressed = 1; continue; }
+        if (n == UNIR_ESTALLED) break;
+        out_live = 0;
+        break;
+      }
+    }
+    if (err_live) {
+      uint16_t sub = 0;
+      for (;;) {
+        int64_t n = unir_consumer_read(errc, fbuf, sizeof fbuf, 0, &sub);
+        if (n >= 0) {
+          progressed = 1;
+          if (sub == JACL_STDERR_VALUE) {
+            if (vover || vlen + (uint32_t)n > JACL_STAGE_VALUE) vover = 1;
+            else { memcpy(vbuf + vlen, fbuf, (size_t)n); vlen += (uint32_t)n; }
+          }
+          continue;
+        }
+        if (n == UNIR_ESTALLED) break;
+        err_live = 0;
+        break;
+      }
+    }
+    if (!out_live && !err_live) break;
+    if (!progressed) {
+      int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+      int a1 = out_live && jacl_unir_note && jacl_unir_edge_post >= 0 ? (unir_consumer_arm(outc) == 1) : 0;
+      int a2 = err_live && jacl_unir_note && jacl_unir_edge_post >= 0 ? (unir_consumer_arm(errc) == 1) : 0;
+      (void)vat_await(seen, (a1 || a2) ? 2000000L : 500000L);
+      if (a1) (void)unir_consumer_disarm(outc);
+      if (a2) (void)unir_consumer_disarm(errc);
+    }
+  }
+  vat_take();
+  int64_t st = unir_join(vat, child);
+  vat_give();
+  unir_consumer_free(outc);
+  unir_consumer_free(errc);
+  vat_stir();
+
+  if (vover) {
+    *out = pipe_err("isolated: return value exceeded 16 KiB", JACL_NIL, JACL_NIL);
+  } else if (st != 0) {
+    if (vlen > 0) {
+      JaclVal decoded = jv_decode(vbuf, vlen);
+      *out = jaclrt_is_error(decoded)
+                 ? decoded
+                 : pipe_err("isolated: child vat trapped", JACL_NIL, JACL_NIL);
+    } else {
+      *out = pipe_err("isolated: child vat trapped", JACL_NIL, JACL_NIL);
+    }
+  } else {
+    *out = vlen > 0 ? jv_decode(vbuf, vlen) : JACL_NIL;
+  }
+  JACL_KEEP_END(keep);
+  return 1;
+}
