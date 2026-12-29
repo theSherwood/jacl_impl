@@ -26,5 +26,6 @@
 #define jacl_vec_set    jrtg_jacl_vec_set
 #define jacl_vec_slice  jrtg_jacl_vec_slice
 
+#define JACL_STAGING_GUEST 1
 #include "../../../runtime/jaclrt.c"
 #include "stage_glue_guest.c"
