@@ -114,6 +114,69 @@ proc main {} {
   assert [not [== $fr1 $nil]]
   assert [== [map-get $fr1 "kind"] "frontier"]
 
+  ## 7. Standing view lifecycle (#805): create-view, list-views, live Cut(Diff), shed-derived, drop-view.
+  def vh0 [stream-fs-call $fs "create-view" [map "name" "rows_copy" "kind" "query" "sources" [vec "rows"] "definition" ""]]
+  assert [not [error? $vh0]]
+  def views [stream-fs-call $fs "list-views"]
+  assert [not [error? $views]]
+  assert [== [length $views] 1]
+  def vinfo [index $views 0]
+  assert [== [map-get $vinfo "name"] "rows_copy"]
+  assert [== [map-get $vinfo "kind"] "query"]
+  assert [== [map-get $vinfo "ref"] "_view/rows_copy"]
+
+  def vpage0 [stream-fs-call $fs "scan" [map "version" $vh0 "count" 10]]
+  assert [not [error? $vpage0]]
+  assert [== [length $vpage0] 2]
+
+  def vcsid [stream-fs-call $fs "cut-open" [map "ref" "_view/rows_copy" "mode" "every" "payload" "diff"]]
+  assert [not [error? $vcsid]]
+  def vev0 [stream-fs-call $fs "cut-recv" [map "sid" $vcsid "wait" 1.0]]
+  assert [not [== $vev0 $nil]]
+  def vfr0 [stream-fs-call $fs "cut-recv" [map "sid" $vcsid "wait" 1.0]]
+  assert [== [map-get $vfr0 "kind"] "frontier"]
+
+  def v5 [stream-fs-call $fs "upsert" [map "ref" "rows" "row" [make-row 40 400]]]
+  assert [not [error? $v5]]
+  def vev1 [stream-fs-call $fs "cut-recv" [map "sid" $vcsid "wait" 1.0]]
+  assert [not [== $vev1 $nil]]
+  assert [== [map-get $vev1 "kind"] "diff"]
+  def vfr1 [stream-fs-call $fs "cut-recv" [map "sid" $vcsid "wait" 1.0]]
+  assert [== [map-get $vfr1 "kind"] "frontier"]
+
+  def vpage1 [stream-fs-call $fs "scan" [map "version" $vev1 "count" 10]]
+  assert [== [length $vpage1] 3]
+
+  assert [== [stream-fs-call $fs "shed-derived"] $nil]
+  def vh_regen [stream-fs-call $fs "head" "_view/rows_copy"]
+  assert [not [error? $vh_regen]]
+  def vpage_regen [stream-fs-call $fs "scan" [map "version" $vh_regen "count" 10]]
+  assert [== [length $vpage_regen] 3]
+
+  assert [== [stream-fs-call $fs "drop-view" "rows_copy"] $nil]
+  def views_after [stream-fs-call $fs "list-views"]
+  assert [== [length $views_after] 0]
+
+  ## 8. Move-log undo (#559 / #805): history, move-ref back to t1, verify read and move-log.
+  def t2 [stream-fs-call $fs "splice" [map "ref" "notes" "at" 10 "delete" 0 "insert" "!" "utf8" $true]]
+  assert [not [error? $t2]]
+  def hist [stream-fs-call $fs "history" [map "ref" "notes" "limit" 16]]
+  assert [not [error? $hist]]
+  assert [>= [length $hist] 3]
+
+  def tm [stream-fs-call $fs "move-ref" [map "ref" "notes" "expected" $t2 "to" $t1]]
+  assert [not [error? $tm]]
+  assert [== [map-get $tm "counter"] [map-get $t1 "counter"]]
+  def txt_undone [stream-fs-call $fs "read" [map "version" $tm "at" 0 "len" 10 "utf8" $true]]
+  assert [== $txt_undone "hello unir"]
+
+  def mlog [stream-fs-call $fs "move-log" [map "ref" "notes" "limit" 16]]
+  assert [not [error? $mlog]]
+  assert [>= [length $mlog] 1]
+  def m0 [index $mlog 0]
+  assert [== [map-get [map-get $m0 "from"] "counter"] [map-get $t2 "counter"]]
+  assert [== [map-get [map-get $m0 "to"] "counter"] [map-get $t1 "counter"]]
+
   assert [== [stream-fs-call $fs "close"] $nil]
   print "stream-fs-client ok"
   0

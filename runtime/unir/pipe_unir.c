@@ -246,6 +246,7 @@ JaclVal jacl_stage_finish(JaclVal result) {
   jacl_muxes_close();
   jacl_stream_fs_close_all();
   jacl_conns_close_all();
+  jacl_rpcs_close_all();
   jacl_tui_close_all();
   jacl_job_ends_close();
   jacl_handlers_join();

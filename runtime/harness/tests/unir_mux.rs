@@ -401,3 +401,89 @@ main
     assert!(out.contains("conn-server ok"), "missing conn-server ok: {out:?}");
     assert!(out.contains("conn-client ok"), "missing conn-client ok: {out:?}");
 }
+
+#[test]
+fn typed_rpc_call_and_unsolicited_event_queue_in_pure_jacl() {
+    let pid = std::process::id();
+    let srv = Path::new(HARNESS_DIR).join(format!("../../build/tmp_rpc_srv_{pid}.jacl"));
+    let cli = Path::new(HARNESS_DIR).join(format!("../../build/tmp_rpc_cli_{pid}.jacl"));
+    let _ = std::fs::create_dir_all(srv.parent().unwrap());
+
+    std::fs::write(
+        &srv,
+        r#"
+schema Msg {i32 code, i32 value}
+
+def rpc-schema [map "types" [vec "i32" [map "struct" [map "name" "Msg" "fields" [vec [map "name" "code" "type" 0] [map "name" "value" "type" 0]]]]] "substreams" [vec [map "name" "rpc" "type" 1 "profile" 0] [map "name" "ev" "type" 1 "profile" 0]]]
+
+proc main {} {
+  def s [schema $rpc-schema]
+  def r [rpc-serve "svc" $s "n"]
+  assert [not [error? $r]]
+
+  def m [rpc-recv $r $true]
+  assert [not [error? $m]]
+  assert [== [map-get $m "entry"] 0]
+  def req [frame-view Msg [map-get $m "bytes"]]
+  assert [== $req->code 7]
+  assert [== $req->value 21]
+
+  ## Push an unsolicited event (entry 1) BEFORE the reply (entry 0) to prove rpc-call buffers it.
+  def ev [Msg code 99 value 123]
+  assert [== [rpc-send $r 1 $ev] $nil]
+  def rep [Msg code $req->code value [* $req->value 2]]
+  assert [== [rpc-send $r 0 $rep] $nil]
+
+  assert [== [rpc-close $r] $nil]
+  print "rpc-server ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write tmp_rpc_srv.jacl");
+
+    std::fs::write(
+        &cli,
+        r#"
+schema Msg {i32 code, i32 value}
+
+def rpc-schema [map "types" [vec "i32" [map "struct" [map "name" "Msg" "fields" [vec [map "name" "code" "type" 0] [map "name" "value" "type" 0]]]]] "substreams" [vec [map "name" "rpc" "type" 1 "profile" 0] [map "name" "ev" "type" 1 "profile" 0]]]
+
+proc main {} {
+  def s [schema $rpc-schema]
+  def r [rpc-connect "svc" $s "n"]
+  assert [not [error? $r]]
+
+  def req [Msg code 7 value 21]
+  def rep_bytes [rpc-call $r 0 $req 0]
+  assert [not [error? $rep_bytes]]
+  def rep [frame-view Msg $rep_bytes]
+  assert [== $rep->code 7]
+  assert [== $rep->value 42]
+
+  ## The unsolicited event sent before the reply must be waiting in the local queue.
+  assert [== [rpc-queued $r] 1]
+  def ev_msg [rpc-recv $r $true]
+  assert [not [error? $ev_msg]]
+  assert [== [map-get $ev_msg "entry"] 1]
+  def ev [frame-view Msg [map-get $ev_msg "bytes"]]
+  assert [== $ev->code 99]
+  assert [== $ev->value 123]
+  assert [== [rpc-queued $r] 0]
+
+  assert [== [rpc-close $r] $nil]
+  print "rpc-client ok"
+  0
+}
+main
+"#,
+    )
+    .expect("write tmp_rpc_cli.jacl");
+
+    let out = run_mux_pair(&srv, &cli);
+    let _ = std::fs::remove_file(&srv);
+    let _ = std::fs::remove_file(&cli);
+    assert!(out.contains("rpc-server ok"), "missing rpc-server ok: {out:?}");
+    assert!(out.contains("rpc-client ok"), "missing rpc-client ok: {out:?}");
+}

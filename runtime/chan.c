@@ -361,6 +361,17 @@ JaclVal jacl_conn_send(JaclVal c, JaclVal e, JaclVal f) { (void)c; (void)e; (voi
 JaclVal jacl_conn_recv(JaclVal c) { (void)c; return chan_err("conn-recv: unavailable without vats"); }
 JaclVal jacl_conn_recv_w(JaclVal c, JaclVal w) { (void)c; (void)w; return chan_err("conn-recv: unavailable without vats"); }
 JaclVal jacl_conn_close(JaclVal c) { (void)c; return chan_err("conn-close: unavailable without vats"); }
+JaclVal jacl_rpc_connect(JaclVal n, JaclVal s) { (void)n; (void)s; return chan_err("rpc-connect: unavailable without vats"); }
+JaclVal jacl_rpc_connect_n(JaclVal n, JaclVal s, JaclVal nt) { (void)n; (void)s; (void)nt; return chan_err("rpc-connect: unavailable without vats"); }
+JaclVal jacl_rpc_serve(JaclVal n, JaclVal s) { (void)n; (void)s; return chan_err("rpc-serve: unavailable without vats"); }
+JaclVal jacl_rpc_serve_n(JaclVal n, JaclVal s, JaclVal nt) { (void)n; (void)s; (void)nt; return chan_err("rpc-serve: unavailable without vats"); }
+JaclVal jacl_rpc_send(JaclVal r, JaclVal e, JaclVal f) { (void)r; (void)e; (void)f; return chan_err("rpc-send: unavailable without vats"); }
+JaclVal jacl_rpc_recv(JaclVal r) { (void)r; return chan_err("rpc-recv: unavailable without vats"); }
+JaclVal jacl_rpc_recv_w(JaclVal r, JaclVal w) { (void)r; (void)w; return chan_err("rpc-recv: unavailable without vats"); }
+JaclVal jacl_rpc_call(JaclVal r, JaclVal re, JaclVal rf, JaclVal pe) { (void)r; (void)re; (void)rf; (void)pe; return chan_err("rpc-call: unavailable without vats"); }
+JaclVal jacl_rpc_call_w(JaclVal r, JaclVal re, JaclVal rf, JaclVal pe, JaclVal w) { (void)r; (void)re; (void)rf; (void)pe; (void)w; return chan_err("rpc-call: unavailable without vats"); }
+JaclVal jacl_rpc_queued(JaclVal r) { (void)r; return chan_err("rpc-queued: unavailable without vats"); }
+JaclVal jacl_rpc_close(JaclVal r) { (void)r; return chan_err("rpc-close: unavailable without vats"); }
 JaclVal jacl_schema(JaclVal d) { (void)d; return chan_err("schema: unavailable without vats"); }
 JaclVal jacl_home(JaclVal n, JaclVal x) { (void)n; (void)x; return chan_err("home: unavailable without vats"); }
 JaclVal jacl_home_limits(JaclVal h) { (void)h; return chan_err("home-limits: unavailable without vats"); }

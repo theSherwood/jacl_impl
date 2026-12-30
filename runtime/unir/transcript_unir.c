@@ -1400,3 +1400,300 @@ static void jacl_conns_close_all(void) {
     vat_give();
   }
 }
+
+/* =========================================================================
+ * Typed request/reply + event-queue unir_rpc builtins (jacl_impl#378, unir#803)
+ * ========================================================================= */
+
+#define JACL_RPCS_MAX 32u
+
+static unir_rpc *jacl_rpcs[JACL_RPCS_MAX];
+static uint8_t jacl_rpc_woken[JACL_RPCS_MAX];
+static int32_t jacl_rpc_stirs[JACL_RPCS_MAX];
+
+static int32_t rpc_slot_of(JaclVal v) {
+  if (!jaclrt_is_i32(v)) return -1;
+  int32_t i = jaclrt_as_i32(v);
+  return i >= 0 && (uint32_t)i < JACL_RPCS_MAX && jacl_rpcs[i] ? i : -1;
+}
+
+static JaclVal rpc_open_impl(const char *what, JaclVal name, JaclVal schemav, JaclVal note,
+                             int serve) {
+  if (!jaclrt_is_string(name)) return mux_err(what, "name is not a string");
+  char nb[128], nn[64];
+  uint32_t len = jacl_str_len(name), nlen = 0;
+  if (len == 0 || len >= sizeof nb) return mux_err(what, "name length invalid");
+  jacl_str_bytes(name, nb, sizeof nb);
+  if (!jaclrt_is_nil(note)) {
+    if (!jaclrt_is_string(note)) return mux_err(what, "notification name is not a string");
+    nlen = jacl_str_len(note);
+    if (nlen == 0 || nlen >= sizeof nn) return mux_err(what, "notification name length invalid");
+    jacl_str_bytes(note, nn, sizeof nn);
+  }
+  unir_schema *owned = 0;
+  unir_schema *sch = conn_resolve_schema(schemav, &owned);
+  if (!sch) return mux_err(what, "invalid schema (pass [schema-of ...], [schema ...], or schema bytes)");
+
+  int32_t slot = -1;
+  int64_t st = UNIR_EINVALID;
+  unir_vat *vat = vat_take();
+  for (uint32_t i = 0; i < JACL_RPCS_MAX && slot < 0; i++)
+    if (!jacl_rpcs[i]) slot = (int32_t)i;
+  const char *why = !jaclrt_is_nil(note) ? vat_note_open(vat, nn, nlen) : 0;
+  unir_rpc *r = 0;
+  if (!why && vat && slot >= 0) {
+    int64_t req_cap = -1, rep_cap = -1, post_cap = -1;
+    uint32_t req_frames = JACL_SERVICE_FRAMES, req_slot = JACL_SERVICE_SLOT;
+    uint32_t rep_frames = JACL_SERVICE_FRAMES, rep_slot = JACL_SERVICE_SLOT;
+    int64_t settled = unir_ns_settle(vat, 5000000000LL);
+    if (settled == 0) {
+      unir_offer off;
+      uint8_t sbuf[256], pbuf[256];
+      int64_t caps[8];
+      while (unir_ns_next_offer(vat, &off, sbuf, sizeof sbuf, pbuf, sizeof pbuf, caps, 8) > 0) {
+        if (off.kind != UNIR_OFFER_ATTACH) continue;
+        if (conn_slot_matches(sbuf, off.slot_len, nb, len, ".requests", 9)) {
+          req_cap = off.ring; req_frames = off.capacity; req_slot = off.slot_size;
+          if (off.post >= 0) post_cap = off.post;
+        } else if (conn_slot_matches(sbuf, off.slot_len, nb, len, ".replies", 8)) {
+          rep_cap = off.ring; rep_frames = off.capacity; rep_slot = off.slot_size;
+          if (post_cap < 0 && off.post >= 0) post_cap = off.post;
+        }
+      }
+    }
+    if (req_cap < 0) req_cap = mux_endowed_suffix(vat, nb, len, ".requests", 9);
+    if (rep_cap < 0) rep_cap = mux_endowed_suffix(vat, nb, len, ".replies", 8);
+    if (post_cap < 0) post_cap = mux_endowed_suffix(vat, nb, len, ".post", 5);
+    if (req_cap < 0 || rep_cap < 0) {
+      st = UNIR_ENOCAP;
+    } else if (serve) {
+      r = unir_rpc_serve(vat, sch, req_cap, req_frames, req_slot, rep_cap, rep_frames, rep_slot,
+                         post_cap, -1, &st);
+    } else {
+      r = unir_rpc_connect(vat, sch, req_cap, req_frames, req_slot, rep_cap, rep_frames, rep_slot,
+                           post_cap, -1, &st);
+    }
+    if (r) {
+      jacl_rpcs[slot] = r;
+      jacl_rpc_woken[slot] = !jaclrt_is_nil(note);
+      jacl_rpc_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+    }
+  }
+  vat_give();
+  if (owned) unir_schema_free(owned);
+  if (why) return mux_err(what, why);
+  if (slot < 0) return mux_err(what, "too many open rpc sessions");
+  if (!r) return mux_code_err(what, st);
+  return jaclrt_i32(slot);
+}
+
+JaclVal jacl_rpc_connect(JaclVal name, JaclVal schema) {
+  return rpc_open_impl("rpc-connect", name, schema, JACL_NIL, 0);
+}
+JaclVal jacl_rpc_connect_n(JaclVal name, JaclVal schema, JaclVal note) {
+  return rpc_open_impl("rpc-connect", name, schema, note, 0);
+}
+JaclVal jacl_rpc_serve(JaclVal name, JaclVal schema) {
+  return rpc_open_impl("rpc-serve", name, schema, JACL_NIL, 1);
+}
+JaclVal jacl_rpc_serve_n(JaclVal name, JaclVal schema, JaclVal note) {
+  return rpc_open_impl("rpc-serve", name, schema, note, 1);
+}
+
+static int rpc_extract_frame(JaclVal framev, JaclVal *keep_buf, const uint8_t **out_p,
+                             uint64_t *out_n) {
+  if (jaclrt_type_index(framev) == 0x13) {
+    *keep_buf = jacl_fstruct_to_bytes(framev);
+    *out_p = (const uint8_t *)fb_data(*keep_buf);
+    *out_n = (uint64_t)fb_outer(*keep_buf) * (uint64_t)fb_esize(fb_code(*keep_buf));
+    return 1;
+  }
+  return sfs_extract_bytes(framev, keep_buf, out_p, out_n);
+}
+
+JaclVal jacl_rpc_send(JaclVal rv, JaclVal entryv, JaclVal framev) {
+  int32_t slot = rpc_slot_of(rv);
+  if (slot < 0) return mux_err("rpc-send", "not an open rpc session");
+  int64_t entry = -1;
+  if (!jacl_int_val_checked(entryv, &entry) || entry < 0 || entry > 0xFFFFFFFFll)
+    return mux_err("rpc-send", "entry must be a non-negative integer");
+  JACL_KEEP(keep, 2);
+  keep[0] = framev;
+  keep[1] = JACL_NIL;
+  const uint8_t *fp = 0;
+  uint64_t fn = 0;
+  if (!rpc_extract_frame(keep[0], &keep[1], &fp, &fn))
+    JACL_KEEP_RETURN(keep, mux_err("rpc-send", "frame must be a string, bytes Buf, or flat struct"));
+  fp = (const uint8_t *)fb_data(keep[1]);
+  unir_vat *vat = vat_take();
+  unir_rpc *r = jacl_rpcs[slot];
+  int64_t st = r ? unir_rpc_send(vat, r, (uint32_t)entry, fp, fn, -1) : UNIR_EENDED;
+  vat_give();
+  if (st < 0) JACL_KEEP_RETURN(keep, mux_code_err("rpc-send", st));
+  JACL_KEEP_RETURN(keep, JACL_NIL);
+}
+
+JaclVal jacl_rpc_recv_w(JaclVal rv, JaclVal waitv) {
+  int32_t slot = rpc_slot_of(rv);
+  if (slot < 0) return mux_err("rpc-recv", "not an open rpc session");
+  long left = -1;
+  int stirred = 0;
+  JaclVal werr = JACL_NIL;
+  if (!jaclrt_is_nil(waitv) && !mux_parse_wait(waitv, "rpc-recv", &left, &stirred, &werr))
+    return werr;
+  int woken = jacl_rpc_woken[slot];
+  int32_t start = jacl_rpc_stirs[slot];
+  JACL_KEEP(keep, 4);
+  int32_t cap = JACL_MUX_INIT_BUF;
+  keep[0] = fb_alloc_nd(1, 1, &cap);
+  keep[1] = JACL_NIL;
+  keep[2] = JACL_NIL;
+  keep[3] = JACL_NIL;
+  uint32_t entry = 0;
+  int64_t n = 0;
+  JaclWaitBudget bud = vat_budget_begin(left);
+  for (long idle = 50000;; idle = idle < 1000000 ? idle * 2 : 1000000) {
+    int32_t seen = __vm_atomic_load32(&jacl_unir_events);
+    if (stirred && __vm_atomic_load32(&jacl_unir_stirs) != start) {
+      jacl_rpc_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+    long rem = vat_budget_rem(&bud);
+    unir_vat *vat = vat_take();
+    unir_rpc *r = jacl_rpcs[slot];
+    n = r ? unir_rpc_recv(vat, r, 0, &entry, (uint8_t *)fb_data(keep[0]), (uint64_t)cap)
+          : UNIR_EENDED;
+    int64_t armed = (r && n == UNIR_ESTALLED && rem && woken) ? unir_rpc_arm(vat, r) : 0;
+    vat_give();
+    if (n == UNIR_ETOO_SMALL) {
+      if (cap >= JACL_MUX_MAX_BUF) JACL_KEEP_RETURN(keep, mux_code_err("rpc-recv", n));
+      cap = cap <= JACL_MUX_MAX_BUF / 2 ? cap * 2 : JACL_MUX_MAX_BUF;
+      keep[0] = fb_alloc_nd(1, 1, &cap);
+      continue;
+    }
+    if (n != UNIR_ESTALLED) break;
+    if (!rem) {
+      jacl_rpc_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+    if (armed > 0 || !woken) {
+      long ns = !woken ? (rem > 0 && rem < idle ? rem : idle)
+              : rem < 0 ? -1
+              : (!bud.has_clock && rem > JACL_UNIR_SLICE_NS) ? JACL_UNIR_SLICE_NS : rem;
+      int w = vat_await(seen, ns);
+      vat_budget_after(&bud, w, ns);
+    }
+    if (armed > 0) {
+      vat = vat_take();
+      if (jacl_rpcs[slot]) (void)unir_rpc_disarm(vat, jacl_rpcs[slot]);
+      vat_give();
+    }
+    jacl_ctl_point();
+    if (!vat_budget_rem(&bud)) {
+      jacl_rpc_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+      JACL_KEEP_RETURN(keep, JACL_NIL);
+    }
+  }
+  jacl_rpc_stirs[slot] = __vm_atomic_load32(&jacl_unir_stirs);
+  if (n < 0) JACL_KEEP_RETURN(keep, mux_code_err("rpc-recv", n));
+  int32_t blen = (int32_t)n;
+  keep[1] = fb_alloc_nd(1, 1, &blen);
+  if (blen > 0) memcpy(fb_data(keep[1]), fb_data(keep[0]), (size_t)blen);
+  keep[2] = jacl_map_empty();
+  keep[3] = jacl_str_new("entry", 5);
+  keep[2] = jacl_map_set(keep[2], keep[3], jacl_int_result((int64_t)entry));
+  keep[3] = jacl_str_new("bytes", 5);
+  keep[2] = jacl_map_set(keep[2], keep[3], keep[1]);
+  JACL_KEEP_RETURN(keep, keep[2]);
+}
+
+JaclVal jacl_rpc_recv(JaclVal rv) { return jacl_rpc_recv_w(rv, JACL_NIL); }
+
+JaclVal jacl_rpc_call_w(JaclVal rv, JaclVal req_entryv, JaclVal req_framev, JaclVal rep_entryv,
+                        JaclVal waitv) {
+  int32_t slot = rpc_slot_of(rv);
+  if (slot < 0) return mux_err("rpc-call", "not an open rpc session");
+  int64_t req_entry = -1, rep_entry = -1;
+  if (!jacl_int_val_checked(req_entryv, &req_entry) || req_entry < 0 || req_entry > 0xFFFFFFFFll)
+    return mux_err("rpc-call", "req_entry must be a non-negative integer");
+  if (!jacl_int_val_checked(rep_entryv, &rep_entry) || rep_entry < 0 || rep_entry > 0xFFFFFFFFll)
+    return mux_err("rpc-call", "rep_entry must be a non-negative integer");
+  long left = -1;
+  int stirred = 0;
+  JaclVal werr = JACL_NIL;
+  if (!jaclrt_is_nil(waitv) && !mux_parse_wait(waitv, "rpc-call", &left, &stirred, &werr))
+    return werr;
+  JACL_KEEP(keep, 4);
+  keep[0] = req_framev;
+  keep[1] = JACL_NIL;
+  int32_t cap = JACL_MUX_INIT_BUF;
+  keep[2] = fb_alloc_nd(1, 1, &cap);
+  keep[3] = JACL_NIL;
+  const uint8_t *fp = 0;
+  uint64_t fn = 0;
+  if (!rpc_extract_frame(keep[0], &keep[1], &fp, &fn))
+    JACL_KEEP_RETURN(keep, mux_err("rpc-call", "frame must be a string, bytes Buf, or flat struct"));
+  fp = (const uint8_t *)fb_data(keep[1]);
+  unir_vat *vat = vat_take();
+  unir_rpc *r = jacl_rpcs[slot];
+  int64_t n = r ? unir_rpc_call(vat, r, (uint32_t)req_entry, fp, fn, (uint32_t)rep_entry,
+                                (int64_t)left, (uint8_t *)fb_data(keep[2]), (uint64_t)cap)
+                : UNIR_EENDED;
+  vat_give();
+  while (n == UNIR_ETOO_SMALL) {
+    if (cap >= JACL_MUX_MAX_BUF) JACL_KEEP_RETURN(keep, mux_code_err("rpc-call", n));
+    cap = cap <= JACL_MUX_MAX_BUF / 2 ? cap * 2 : JACL_MUX_MAX_BUF;
+    keep[2] = fb_alloc_nd(1, 1, &cap);
+    uint32_t got_entry = 0;
+    vat = vat_take();
+    r = jacl_rpcs[slot];
+    n = r ? unir_rpc_recv(vat, r, 0, &got_entry, (uint8_t *)fb_data(keep[2]), (uint64_t)cap)
+          : UNIR_EENDED;
+    vat_give();
+  }
+  if (n == UNIR_ESTALLED) JACL_KEEP_RETURN(keep, JACL_NIL);
+  if (n < 0) JACL_KEEP_RETURN(keep, mux_code_err("rpc-call", n));
+  int32_t blen = (int32_t)n;
+  keep[3] = fb_alloc_nd(1, 1, &blen);
+  if (blen > 0) memcpy(fb_data(keep[3]), fb_data(keep[2]), (size_t)blen);
+  JACL_KEEP_RETURN(keep, keep[3]);
+}
+
+JaclVal jacl_rpc_call(JaclVal rv, JaclVal req_entryv, JaclVal req_framev, JaclVal rep_entryv) {
+  return jacl_rpc_call_w(rv, req_entryv, req_framev, rep_entryv, JACL_NIL);
+}
+
+JaclVal jacl_rpc_queued(JaclVal rv) {
+  int32_t slot = rpc_slot_of(rv);
+  if (slot < 0) return mux_err("rpc-queued", "not an open rpc session");
+  unir_vat *vat = vat_take();
+  unir_rpc *r = jacl_rpcs[slot];
+  uint64_t q = r ? unir_rpc_queued(r) : 0;
+  vat_give();
+  return jacl_int_result((int64_t)q);
+}
+
+JaclVal jacl_rpc_close(JaclVal rv) {
+  int32_t slot = rpc_slot_of(rv);
+  if (slot < 0) return mux_err("rpc-close", "not an open rpc session");
+  unir_vat *vat = vat_take();
+  unir_rpc *r = jacl_rpcs[slot];
+  jacl_rpcs[slot] = 0;
+  jacl_rpc_woken[slot] = 0;
+  if (r) unir_rpc_free(vat, r);
+  vat_give();
+  vat_events();
+  return JACL_NIL;
+}
+
+static void jacl_rpcs_close_all(void) {
+  for (uint32_t i = 0; i < JACL_RPCS_MAX; i++) {
+    if (!jacl_rpcs[i]) continue;
+    unir_vat *vat = vat_take();
+    unir_rpc *r = jacl_rpcs[i];
+    jacl_rpcs[i] = 0;
+    jacl_rpc_woken[i] = 0;
+    if (r) unir_rpc_free(vat, r);
+    vat_give();
+  }
+}

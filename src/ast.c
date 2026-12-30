@@ -195,9 +195,11 @@ typedef enum {
   HEAD_MUX_RECV, HEAD_MUX_FINISH, HEAD_MUX_RESET, HEAD_MUX_CLOSE,
   /* Stream-FS store protocol (unir#218, unir#768) */
   HEAD_STREAM_FS, HEAD_STREAM_FS_CALL,
-  /* Endowed host directory & typed unir_conn builtins (jacl_impl#378, unir#769) */
+  /* Endowed host directory & typed unir_conn / unir_rpc builtins (jacl_impl#378, unir#769, unir#803) */
   HEAD_MOUNT_STAT, HEAD_MOUNT_LIST, HEAD_MOUNT_READ,
   HEAD_CONN_CONNECT, HEAD_CONN_SERVE, HEAD_CONN_SEND, HEAD_CONN_RECV, HEAD_CONN_CLOSE,
+  HEAD_RPC_CONNECT, HEAD_RPC_SERVE, HEAD_RPC_SEND, HEAD_RPC_RECV, HEAD_RPC_CALL,
+  HEAD_RPC_QUEUED, HEAD_RPC_CLOSE,
 
   /* Shell line editor, completion, and overlays (jacl_impl#231, #232) */
   HEAD_TYPEOF,
@@ -416,6 +418,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "query-ir", 8) == 0) return HEAD_QUERY_IR;
       if (memcmp(s, "isolated", 8) == 0) return HEAD_ISOLATED;
       if (memcmp(s, "decimal?", 8) == 0) return HEAD_DECIMAL_Q;
+      if (memcmp(s, "rpc-send", 8) == 0) return HEAD_RPC_SEND;
+      if (memcmp(s, "rpc-recv", 8) == 0) return HEAD_RPC_RECV;
+      if (memcmp(s, "rpc-call", 8) == 0) return HEAD_RPC_CALL;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -448,6 +453,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "schema-of", 9) == 0) return HEAD_SCHEMA_OF;
       if (memcmp(s, "conn-send", 9) == 0) return HEAD_CONN_SEND;
       if (memcmp(s, "conn-recv", 9) == 0) return HEAD_CONN_RECV;
+      if (memcmp(s, "rpc-serve", 9) == 0) return HEAD_RPC_SERVE;
+      if (memcmp(s, "rpc-close", 9) == 0) return HEAD_RPC_CLOSE;
       if (memcmp(s, "decimal64", 9) == 0) return HEAD_DECIMAL64;
       if (memcmp(s, "dec-scale", 9) == 0) return HEAD_DEC_SCALE;
       if (memcmp(s, "dec-width", 9) == 0) return HEAD_DEC_WIDTH;
@@ -476,6 +483,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mount-read", 10) == 0) return HEAD_MOUNT_READ;
       if (memcmp(s, "conn-serve", 10) == 0) return HEAD_CONN_SERVE;
       if (memcmp(s, "conn-close", 10) == 0) return HEAD_CONN_CLOSE;
+      if (memcmp(s, "rpc-queued", 10) == 0) return HEAD_RPC_QUEUED;
       if (memcmp(s, "decimal128", 10) == 0) return HEAD_DECIMAL128;
       return HEAD_NONE;
     case 11:
@@ -499,6 +507,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "schema-desc", 11) == 0) return HEAD_SCHEMA_DESC;
       if (memcmp(s, "schema-info", 11) == 0) return HEAD_SCHEMA_INFO;
       if (memcmp(s, "resolve-pin", 11) == 0) return HEAD_RESOLVE_PIN;
+      if (memcmp(s, "rpc-connect", 11) == 0) return HEAD_RPC_CONNECT;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
