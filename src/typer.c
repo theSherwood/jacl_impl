@@ -32,7 +32,7 @@ static bool typer__is_wide_scalar(JaclType t) {
   return t == TYPE_I64 || t == TYPE_U64 || t == TYPE_F64;
 }
 
-static const char* typer__op_verb(uint8_t hid) {
+static const char* typer__op_verb(uint16_t hid) {
   switch (hid) {
     case HEAD_PLUS: case HEAD_PLUS_PCT:   return "add";
     case HEAD_MINUS: case HEAD_MINUS_PCT: return "subtract";
@@ -306,7 +306,7 @@ static bool typer__is_param_list_node(AstNode* n) {
 
 static void typer__register_one_proc(TyperCtx* tc, AstNode* node) {
   if (!node || node->type != AST_COMMAND) return;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   uint32_t argc = node->data.command.arg_count;
   AstNode** args = node->data.command.args;
 
@@ -406,7 +406,7 @@ static bool typer__stmt_is_control_or_void(const AstNode* stmt) {
       stmt->type == AST_DEFMACRO || stmt->type == AST_CTX_DECL)
     return true;
   if (stmt->type != AST_COMMAND) return false;
-  uint8_t hid = stmt->data.command.head_id;
+  uint16_t hid = stmt->data.command.head_id;
   return hid == HEAD_DEF || hid == HEAD_MUT || hid == HEAD_SET ||
          hid == HEAD_YIELD || hid == HEAD_WHILE || hid == HEAD_FOR ||
          hid == HEAD_PRINT || hid == HEAD_PROC || hid == HEAD_EXTERN ||
@@ -423,7 +423,7 @@ static void typer__check_gen_tail(TyperCtx* tc, const AstNode* stmt) {
     return;
   }
   if (stmt->type == AST_COMMAND) {
-    uint8_t hid = stmt->data.command.head_id;
+    uint16_t hid = stmt->data.command.head_id;
     uint32_t argc = stmt->data.command.arg_count;
     AstNode** args = stmt->data.command.args;
     if (hid == HEAD_RETURN && argc == 0) return;
@@ -462,9 +462,9 @@ static bool typer__has_spread_arg(const AstNode* node) {
   return false;
 }
 
-static bool typer__check_builtin_arity(TyperCtx* tc, AstNode* node, uint8_t hid, uint32_t argc) {
+static bool typer__check_builtin_arity(TyperCtx* tc, AstNode* node, uint16_t hid, uint32_t argc) {
   if (typer__has_spread_arg(node)) return true;
-  static const struct { uint8_t hid; const char* name; int8_t min; int8_t max; } table[] = {
+  static const struct { uint16_t hid; const char* name; int8_t min; int8_t max; } table[] = {
     { HEAD_PLUS,        "+",          1, -1 },
     { HEAD_MINUS,       "-",          1, -1 },
     { HEAD_STAR,        "*",          1, -1 },
@@ -1098,18 +1098,18 @@ static void typer__handle_proc(TyperCtx* tc, AstNode* node) {
 
 /* --- Binary & unary numeric / comparison inference (#94) --- */
 
-static bool typer__is_arith_head(uint8_t hid) {
+static bool typer__is_arith_head(uint16_t hid) {
   return hid == HEAD_PLUS || hid == HEAD_MINUS || hid == HEAD_STAR ||
          hid == HEAD_SLASH || hid == HEAD_PERCENT ||
          hid == HEAD_PLUS_PCT || hid == HEAD_MINUS_PCT || hid == HEAD_STAR_PCT;
 }
 
-static bool typer__is_cmp_head(uint8_t hid) {
+static bool typer__is_cmp_head(uint16_t hid) {
   return hid == HEAD_LT || hid == HEAD_LE || hid == HEAD_GT ||
          hid == HEAD_GE || hid == HEAD_EQ_EQ || hid == HEAD_BANG_EQ;
 }
 
-static void typer__infer_binop(TyperCtx* tc, AstNode* node, uint8_t hid) {
+static void typer__infer_binop(TyperCtx* tc, AstNode* node, uint16_t hid) {
   uint32_t argc = node->data.command.arg_count;
   AstNode** args = node->data.command.args;
   bool is_arith = typer__is_arith_head(hid);
@@ -1493,7 +1493,7 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
   AstNode* head = node->data.command.head;
   uint32_t argc = node->data.command.arg_count;
   AstNode** args = node->data.command.args;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
 
   if (!head) { node->inferred_type = TYPE_DYN; return; }
 
@@ -1533,166 +1533,162 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
   /* Check builtin arity table first. */
   if (hid != HEAD_NONE) typer__check_builtin_arity(tc, node, hid, argc);
 
-  /* #374: explicit-capture `[portable {captures} [caps] {body}]`, `[query-ir $fields {pred} [limit]]`,
-   * `[run-portable ...]`, `[resolve-pin ...]`, `[use-pin ...]`. */
-  if (hid == HEAD_NONE && head && head->type == AST_LIT_STRING) {
-    const char* hn = head->data.lit_string.value;
-    uint32_t hl = head->data.lit_string.length;
-    if (hl == 8 && memcmp(hn, "portable", 8) == 0) {
-      if (argc < 2 || argc > 3 || !typer__is_param_list_node(args[0]) ||
-          args[argc - 1]->type != AST_BLOCK) {
+  /* #374 / #375 / #386: explicit-capture `[portable ...]`, `[query-ir ...]`,
+   * `[run-portable ...]`, `[resolve-pin ...]`, `[use-pin ...]`, `[isolated ...]`. */
+  if (hid == HEAD_PORTABLE) {
+    if (argc < 2 || argc > 3 || !typer__is_param_list_node(args[0]) ||
+        args[argc - 1]->type != AST_BLOCK) {
+      typer__errorf(tc, node->start,
+                    "portable: expects [portable {captures} {body}] or [portable {captures} {caps} {body}]");
+      node->inferred_type = TYPE_DYN;
+      return;
+    }
+    /* Extract capture names from args[0]. */
+    const char* cnames[64];
+    uint32_t clens[64];
+    uint32_t ncaps = 0;
+    AstNode* cl = args[0];
+    if (cl->type == AST_COMMAND) {
+      AstNode* ch = cl->data.command.head;
+      if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+        cnames[ncaps] = ch->data.lit_string.value;
+        clens[ncaps++] = ch->data.lit_string.length;
+      }
+      for (uint32_t k = 0; k < cl->data.command.arg_count && ncaps < 64; k++) {
+        AstNode* ca = cl->data.command.args[k];
+        if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0) {
+          cnames[ncaps] = ca->data.lit_string.value;
+          clens[ncaps++] = ca->data.lit_string.length;
+        }
+      }
+    } else if (cl->type == AST_BLOCK) {
+      for (uint32_t bi = 0; bi < cl->data.block.count && ncaps < 64; bi++) {
+        AstNode* item = cl->data.block.commands[bi];
+        if (!item) continue;
+        if (item->type == AST_COMMAND) {
+          AstNode* ch = item->data.command.head;
+          if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
+            cnames[ncaps] = ch->data.lit_string.value;
+            clens[ncaps++] = ch->data.lit_string.length;
+          }
+          for (uint32_t k = 0; k < item->data.command.arg_count && ncaps < 64; k++) {
+            AstNode* ca = item->data.command.args[k];
+            if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0 && ncaps < 64) {
+              cnames[ncaps] = ca->data.lit_string.value;
+              clens[ncaps++] = ca->data.lit_string.length;
+            }
+          }
+        } else if (item->type == AST_LIT_STRING && item->data.lit_string.length > 0) {
+          cnames[ncaps] = item->data.lit_string.value;
+          clens[ncaps++] = item->data.lit_string.length;
+        }
+      }
+    }
+    for (uint32_t ci = 0; ci < ncaps; ci++) {
+      const TyperBinding* b = typer__scope_resolve(tc, cnames[ci], clens[ci], node->scope_mark);
+      if (b) {
+        if (b->is_mut) {
+          typer__errorf(tc, node->start,
+                        "portable: cannot capture mutable binding '%.*s'",
+                        (int)clens[ci], cnames[ci]);
+        }
+        if (b->type == TYPE_PTR || b->type == TYPE_FNPTR ||
+            b->type == TYPE_ARR || b->type == TYPE_BUF || b->type == TYPE_SLICE) {
+          typer__errorf(tc, node->start,
+                        "portable: capture '%.*s' is not value.usc-encodable",
+                        (int)clens[ci], cnames[ci]);
+        }
+      }
+    }
+    /* Static purity / capability check on body via caps.c (#373). */
+    AstNode* body = args[argc - 1];
+    JaclCapFootprint fp;
+    jacl_caps_analyze(&body, 1, &fp);
+    if (argc == 2) {
+      if (!fp.pure) {
         typer__errorf(tc, node->start,
-                      "portable: expects [portable {captures} {body}] or [portable {captures} {caps} {body}]");
-        node->inferred_type = TYPE_DYN;
-        return;
+                      "portable: body must be pure (no capabilities, mutable state, or pointers)");
       }
-      /* Extract capture names from args[0]. */
-      const char* cnames[64];
-      uint32_t clens[64];
-      uint32_t ncaps = 0;
-      AstNode* cl = args[0];
-      if (cl->type == AST_COMMAND) {
-        AstNode* ch = cl->data.command.head;
-        if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
-          cnames[ncaps] = ch->data.lit_string.value;
-          clens[ncaps++] = ch->data.lit_string.length;
+    } else {
+      /* 3-arg form: allow only explicitly named ctx capabilities, still forbid ptr/interp/dynamic/mut. */
+      if (fp.uses_ptr || fp.uses_interpret || fp.uses_mut_state || fp.dynamic_caps ||
+          fp.bin_count > 0 || fp.ctx_write_count > 0) {
+        typer__errorf(tc, node->start,
+                      "portable: body uses forbidden pointers, mutable state, or dynamic capabilities");
+      }
+      /* Extract allowed cap names from args[1]. */
+      const char* acaps[32];
+      uint32_t alens[32];
+      uint32_t nacaps = 0;
+      AstNode* al = args[1];
+      if (al->type == AST_COMMAND) {
+        AstNode* ah = al->data.command.head;
+        if (ah && ah->type == AST_LIT_STRING && ah->data.lit_string.length > 0 && nacaps < 32) {
+          acaps[nacaps] = ah->data.lit_string.value;
+          alens[nacaps++] = ah->data.lit_string.length;
         }
-        for (uint32_t k = 0; k < cl->data.command.arg_count && ncaps < 64; k++) {
-          AstNode* ca = cl->data.command.args[k];
-          if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0) {
-            cnames[ncaps] = ca->data.lit_string.value;
-            clens[ncaps++] = ca->data.lit_string.length;
-          }
-        }
-      } else if (cl->type == AST_BLOCK) {
-        for (uint32_t bi = 0; bi < cl->data.block.count && ncaps < 64; bi++) {
-          AstNode* item = cl->data.block.commands[bi];
-          if (!item) continue;
-          if (item->type == AST_COMMAND) {
-            AstNode* ch = item->data.command.head;
-            if (ch && ch->type == AST_LIT_STRING && ch->data.lit_string.length > 0 && ncaps < 64) {
-              cnames[ncaps] = ch->data.lit_string.value;
-              clens[ncaps++] = ch->data.lit_string.length;
-            }
-            for (uint32_t k = 0; k < item->data.command.arg_count && ncaps < 64; k++) {
-              AstNode* ca = item->data.command.args[k];
-              if (ca && ca->type == AST_LIT_STRING && ca->data.lit_string.length > 0 && ncaps < 64) {
-                cnames[ncaps] = ca->data.lit_string.value;
-                clens[ncaps++] = ca->data.lit_string.length;
-              }
-            }
-          } else if (item->type == AST_LIT_STRING && item->data.lit_string.length > 0) {
-            cnames[ncaps] = item->data.lit_string.value;
-            clens[ncaps++] = item->data.lit_string.length;
+        for (uint32_t k = 0; k < al->data.command.arg_count && nacaps < 32; k++) {
+          AstNode* aa = al->data.command.args[k];
+          if (aa && aa->type == AST_LIT_STRING && aa->data.lit_string.length > 0) {
+            acaps[nacaps] = aa->data.lit_string.value;
+            alens[nacaps++] = aa->data.lit_string.length;
           }
         }
       }
-      for (uint32_t ci = 0; ci < ncaps; ci++) {
-        const TyperBinding* b = typer__scope_resolve(tc, cnames[ci], clens[ci], node->scope_mark);
-        if (b) {
-          if (b->is_mut) {
-            typer__errorf(tc, node->start,
-                          "portable: cannot capture mutable binding '%.*s'",
-                          (int)clens[ci], cnames[ci]);
-          }
-          if (b->type == TYPE_PTR || b->type == TYPE_FNPTR ||
-              b->type == TYPE_ARR || b->type == TYPE_BUF || b->type == TYPE_SLICE) {
-            typer__errorf(tc, node->start,
-                          "portable: capture '%.*s' is not value.usc-encodable",
-                          (int)clens[ci], cnames[ci]);
+      for (uint32_t r = 0; r < fp.ctx_read_count; r++) {
+        uint32_t rl = (uint32_t)strlen(fp.ctx_reads[r]);
+        bool allowed = false;
+        for (uint32_t k = 0; k < nacaps; k++) {
+          if (alens[k] == rl && memcmp(acaps[k], fp.ctx_reads[r], rl) == 0) {
+            allowed = true; break;
           }
         }
-      }
-      /* Static purity / capability check on body via caps.c (#373). */
-      AstNode* body = args[argc - 1];
-      JaclCapFootprint fp;
-      jacl_caps_analyze(&body, 1, &fp);
-      if (argc == 2) {
-        if (!fp.pure) {
+        if (!allowed) {
           typer__errorf(tc, node->start,
-                        "portable: body must be pure (no capabilities, mutable state, or pointers)");
-        }
-      } else {
-        /* 3-arg form: allow only explicitly named ctx capabilities, still forbid ptr/interp/dynamic/mut. */
-        if (fp.uses_ptr || fp.uses_interpret || fp.uses_mut_state || fp.dynamic_caps ||
-            fp.bin_count > 0 || fp.ctx_write_count > 0) {
-          typer__errorf(tc, node->start,
-                        "portable: body uses forbidden pointers, mutable state, or dynamic capabilities");
-        }
-        /* Extract allowed cap names from args[1]. */
-        const char* acaps[32];
-        uint32_t alens[32];
-        uint32_t nacaps = 0;
-        AstNode* al = args[1];
-        if (al->type == AST_COMMAND) {
-          AstNode* ah = al->data.command.head;
-          if (ah && ah->type == AST_LIT_STRING && ah->data.lit_string.length > 0 && nacaps < 32) {
-            acaps[nacaps] = ah->data.lit_string.value;
-            alens[nacaps++] = ah->data.lit_string.length;
-          }
-          for (uint32_t k = 0; k < al->data.command.arg_count && nacaps < 32; k++) {
-            AstNode* aa = al->data.command.args[k];
-            if (aa && aa->type == AST_LIT_STRING && aa->data.lit_string.length > 0) {
-              acaps[nacaps] = aa->data.lit_string.value;
-              alens[nacaps++] = aa->data.lit_string.length;
-            }
-          }
-        }
-        for (uint32_t r = 0; r < fp.ctx_read_count; r++) {
-          uint32_t rl = (uint32_t)strlen(fp.ctx_reads[r]);
-          bool allowed = false;
-          for (uint32_t k = 0; k < nacaps; k++) {
-            if (alens[k] == rl && memcmp(acaps[k], fp.ctx_reads[r], rl) == 0) {
-              allowed = true; break;
-            }
-          }
-          if (!allowed) {
-            typer__errorf(tc, node->start,
-                          "portable: body accesses undeclared capability '$$%s'", fp.ctx_reads[r]);
-          }
+                        "portable: body accesses undeclared capability '$$%s'", fp.ctx_reads[r]);
         }
       }
-      node->inferred_type = TYPE_DYN;
-      return;
     }
-    if (hl == 8 && memcmp(hn, "query-ir", 8) == 0) {
-      if (argc < 2 || argc > 3) {
-        typer__errorf(tc, node->start, "query-ir: expects 2 or 3 arguments");
-      } else {
-        typer__infer_node(tc, args[0]);
-        if (args[1]->type != AST_BLOCK) typer__infer_node(tc, args[1]);
-        if (argc == 3) typer__infer_node(tc, args[2]);
-      }
-      node->inferred_type = TYPE_DYN;
-      return;
+    node->inferred_type = TYPE_DYN;
+    return;
+  }
+  if (hid == HEAD_QUERY_IR) {
+    if (argc < 2 || argc > 3) {
+      typer__errorf(tc, node->start, "query-ir: expects 2 or 3 arguments");
+    } else {
+      typer__infer_node(tc, args[0]);
+      if (args[1]->type != AST_BLOCK) typer__infer_node(tc, args[1]);
+      if (argc == 3) typer__infer_node(tc, args[2]);
     }
-    if (hl == 12 && memcmp(hn, "run-portable", 12) == 0) {
-      if (argc < 2 || argc > 4) {
-        typer__errorf(tc, node->start, "run-portable: expects 2..4 arguments");
-      }
-      for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
-      node->inferred_type = TYPE_DYN;
-      return;
+    node->inferred_type = TYPE_DYN;
+    return;
+  }
+  if (hid == HEAD_RUN_PORTABLE) {
+    if (argc < 2 || argc > 4) {
+      typer__errorf(tc, node->start, "run-portable: expects 2..4 arguments");
     }
-    if ((hl == 11 && memcmp(hn, "resolve-pin", 11) == 0) ||
-        (hl == 7 && memcmp(hn, "use-pin", 7) == 0)) {
-      if (argc != 1) {
-        typer__errorf(tc, node->start, "%.*s: expects 1 argument", (int)hl, hn);
-      }
-      for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
-      node->inferred_type = TYPE_DYN;
-      return;
+    for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+    node->inferred_type = TYPE_DYN;
+    return;
+  }
+  if (hid == HEAD_RESOLVE_PIN || hid == HEAD_USE_PIN) {
+    if (argc != 1) {
+      typer__errorf(tc, node->start, "%s: expects 1 argument",
+                    hid == HEAD_RESOLVE_PIN ? "resolve-pin" : "use-pin");
     }
-    if (hl == 8 && memcmp(hn, "isolated", 8) == 0) {
-      if (argc < 1 || argc > 3) {
-        typer__errorf(tc, node->start, "isolated: expects 1..3 arguments ([isolated {expr} [fuel [mem]]])");
-      } else {
-        if (args[0]->type != AST_BLOCK) typer__infer_node(tc, args[0]);
-        for (uint32_t i = 1; i < argc; i++) typer__infer_node(tc, args[i]);
-      }
-      node->inferred_type = TYPE_DYN;
-      return;
+    for (uint32_t i = 0; i < argc; i++) typer__infer_node(tc, args[i]);
+    node->inferred_type = TYPE_DYN;
+    return;
+  }
+  if (hid == HEAD_ISOLATED) {
+    if (argc < 1 || argc > 3) {
+      typer__errorf(tc, node->start, "isolated: expects 1..3 arguments ([isolated {expr} [fuel [mem]]])");
+    } else {
+      if (args[0]->type != AST_BLOCK) typer__infer_node(tc, args[0]);
+      for (uint32_t i = 1; i < argc; i++) typer__infer_node(tc, args[i]);
     }
+    node->inferred_type = TYPE_DYN;
+    return;
   }
 
   /* --- Core forms --- */
@@ -2722,7 +2718,7 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
       const char* pname = "it";
       uint32_t    plen  = 2;
       if (mapper->type == AST_COMMAND) {
-        uint8_t mhid = mapper->data.command.head_id;
+        uint16_t mhid = mapper->data.command.head_id;
         AstNode* mh  = mapper->data.command.head;
         uint32_t ma  = mapper->data.command.arg_count;
         AstNode** margs = mapper->data.command.args;
@@ -2750,7 +2746,7 @@ static void typer__infer_command(TyperCtx* tc, AstNode* node) {
             synth_cmd.start = mapper->start;
             synth_cmd.end = mapper->end;
             synth_cmd.data.command.head = margs[0];
-            synth_cmd.data.command.head_id = (uint8_t)ast__compute_head_id(margs[0]);
+            synth_cmd.data.command.head_id = (uint16_t)ast__compute_head_id(margs[0]);
             synth_cmd.data.command.args = (ma > 1) ? &margs[1] : NULL;
             synth_cmd.data.command.arg_count = ma - 1;
             probe_body = &synth_cmd;

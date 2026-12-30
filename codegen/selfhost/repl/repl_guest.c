@@ -614,7 +614,7 @@ static int repl_note(AstNode **nodes, uint32_t count) {
       continue;
     }
     if (n->type != AST_COMMAND) continue;
-    uint8_t hid = n->data.command.head_id;
+    uint16_t hid = n->data.command.head_id;
     AstNode **a = n->data.command.args;
     uint32_t ac = n->data.command.arg_count;
     if (hid == HEAD_EXTERN && ac >= 1 && a[0]->type == AST_LIT_STRING) {
@@ -874,7 +874,7 @@ uint32_t jacl_repl_ctx_refs_raw(const char *src, uint32_t slen, char *out, uint3
 }
 
 /* Builtin arity bounds for edit-time diagnostics (#372): max == -1 means variadic. */
-static int repl_builtin_arity(uint8_t hid, int *min_out, int *max_out) {
+static int repl_builtin_arity(uint16_t hid, int *min_out, int *max_out) {
   switch (hid) {
     case HEAD_PLUS: case HEAD_STAR: case HEAD_CONCAT:
       *min_out = 2; *max_out = -1; return 1;
@@ -909,6 +909,14 @@ static int repl_builtin_arity(uint8_t hid, int *min_out, int *max_out) {
       *min_out = 2; *max_out = 2; return 1;
     case HEAD_WITH_CTX:
       *min_out = 2; *max_out = 2; return 1;
+    case HEAD_PORTABLE: case HEAD_QUERY_IR:
+      *min_out = 2; *max_out = 3; return 1;
+    case HEAD_RUN_PORTABLE:
+      *min_out = 2; *max_out = 4; return 1;
+    case HEAD_RESOLVE_PIN: case HEAD_USE_PIN:
+      *min_out = 1; *max_out = 1; return 1;
+    case HEAD_ISOLATED:
+      *min_out = 1; *max_out = 3; return 1;
     default:
       return 0;
   }
@@ -918,8 +926,7 @@ static int repl_is_extra_known_cmd(const char *s, uint32_t n) {
   if (repl_is_shell_cmd(s, n)) return 1;
   static const char *const extras[] = {
       "open", "read-secret", "vault-put", "vault-get", "vault-list", "vault-delete",
-      "set-line-fuel", "set-line-mem", "env", "caps", "bins", "help",
-      "portable", "run-portable", "query-ir", "resolve-pin", "use-pin", "isolated", NULL
+      "set-line-fuel", "set-line-mem", "env", "caps", "bins", "help", NULL
   };
   for (int i = 0; extras[i]; i++) {
     uint32_t el = (uint32_t)strlen(extras[i]);
@@ -1046,7 +1053,7 @@ static void repl_diag_walk(ReplDiagCtx *dc, AstNode *n, int depth) {
       break;
     }
     case AST_COMMAND: {
-      uint8_t hid = n->data.command.head_id;
+      uint16_t hid = n->data.command.head_id;
       AstNode *h = n->data.command.head;
       AstNode **a = n->data.command.args;
       uint32_t ac = n->data.command.arg_count;

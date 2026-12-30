@@ -224,7 +224,11 @@ typedef enum {
   HEAD_SCHEMA_OF, HEAD_SCHEMA_DESC,
   HEAD_SCHEMA_INFO, HEAD_CAP_P,
 
-  HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
+  /* Portable closures, pinned module resolver, query pushdown, and isolated eval (#374, #375, #386) */
+  HEAD_PORTABLE, HEAD_RUN_PORTABLE, HEAD_QUERY_IR,
+  HEAD_RESOLVE_PIN, HEAD_USE_PIN, HEAD_ISOLATED,
+
+  HEAD_ID_COUNT  /* sentinel; must fit in uint16_t */
 } HeadId;
 
 /* Map a bare-word head string to its HeadId, or HEAD_NONE if not in the
@@ -369,6 +373,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-key", 7) == 0) return HEAD_TUI_KEY;
       if (memcmp(s, "secret?", 7) == 0) return HEAD_SECRET_Q;
       if (memcmp(s, "alignof", 7) == 0) return HEAD_ALIGNOF;
+      if (memcmp(s, "use-pin", 7) == 0) return HEAD_USE_PIN;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -396,6 +401,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-list", 8) == 0) return HEAD_TUI_LIST;
       if (memcmp(s, "tainted?", 8) == 0) return HEAD_TAINTED_Q;
       if (memcmp(s, "as-slice", 8) == 0) return HEAD_AS_SLICE;
+      if (memcmp(s, "portable", 8) == 0) return HEAD_PORTABLE;
+      if (memcmp(s, "query-ir", 8) == 0) return HEAD_QUERY_IR;
+      if (memcmp(s, "isolated", 8) == 0) return HEAD_ISOLATED;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -473,6 +481,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "clear-taint", 11) == 0) return HEAD_CLEAR_TAINT;
       if (memcmp(s, "schema-desc", 11) == 0) return HEAD_SCHEMA_DESC;
       if (memcmp(s, "schema-info", 11) == 0) return HEAD_SCHEMA_INFO;
+      if (memcmp(s, "resolve-pin", 11) == 0) return HEAD_RESOLVE_PIN;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
@@ -490,6 +499,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "clear-secret", 12) == 0) return HEAD_CLEAR_SECRET;
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
       if (memcmp(s, "taint-origin", 12) == 0) return HEAD_TAINT_ORIGIN;
+      if (memcmp(s, "run-portable", 12) == 0) return HEAD_RUN_PORTABLE;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
@@ -709,7 +719,7 @@ struct AstNode {
   uint32_t    inferred_buf_inner_len; /* M for nested [Buf N [Buf M T]]; 0 otherwise */
   union {
     struct { AstNode*  head; AstNode** args; uint32_t arg_count;
-             uint8_t   head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
+             uint16_t  head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
     } command;
     struct { int64_t   value; const char* big; uint32_t big_len; }                                    lit_int;
     struct { float     value; }                                    lit_float;
@@ -760,7 +770,7 @@ struct AstNode {
     struct { AstNode* head; AstNode** args; uint32_t arg_count;
              uint8_t background;
              uint8_t stream;  /* codegen: its chain's output feeds a JACL stage, as a channel */
-             uint8_t head_id; /* HeadId for shell heads (rarely well-known) */
+             uint16_t head_id; /* HeadId for shell heads (rarely well-known) */
     }  shell_cmd;
     struct { uint8_t is_mutable;
              const char* type_name; uint32_t type_name_len;

@@ -1,7 +1,7 @@
 /* cg_cmds.c — Control, binding, call command forms & assert (included by codegen.c). */
 
 __attribute__((noinline))
-static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *handled) {
+static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint16_t hid, int *handled) {
   *handled = 1;
   if (hid == HEAD_PIPE && node->data.command.arg_count == 2) {
     AstNode *lhs = node->data.command.args[0];
@@ -396,7 +396,7 @@ static IrVal compile_cmd_control_forms(Cx *cx, AstNode *node, uint8_t hid, int *
  * and each is called exactly once — at -O2 clang would inline it straight back and undo the
  * split (measured: without this the caller's estimated emitted size barely moves). */
 __attribute__((noinline))
-static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *handled) {
+static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint16_t hid, int *handled) {
   *handled = 1;
   /* Calling a closure value: the head is an expression (e.g. `[$f x]`). */
   /* A closure-valued head: either `[$f a…]` (var-ref) or a general expression head
@@ -1009,7 +1009,7 @@ static IrVal compile_cmd_binding_forms(Cx *cx, AstNode *node, uint8_t hid, int *
  * and each is called exactly once — at -O2 clang would inline it straight back and undo the
  * split (measured: without this the caller's estimated emitted size barely moves). */
 __attribute__((noinline))
-static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint8_t hid, int *handled) {
+static IrVal compile_cmd_call_forms(Cx *cx, AstNode *node, uint16_t hid, int *handled) {
   *handled = 1;
   const char *fn = binary_runtime_fn(hid);
   if (fn) {

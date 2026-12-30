@@ -1101,7 +1101,7 @@ static bool typer__is_int_const_expr(const AstNode* n) {
   if (!n) return false;
   if (n->type == AST_LIT_INT) return true;
   if (n->type != AST_COMMAND) return false;
-  uint8_t hid = n->data.command.head_id;
+  uint16_t hid = n->data.command.head_id;
   if (hid != HEAD_PLUS && hid != HEAD_MINUS && hid != HEAD_STAR &&
       hid != HEAD_SLASH && hid != HEAD_PERCENT) return false;
   if (n->data.command.arg_count == 0) return false;
@@ -1130,7 +1130,7 @@ static bool typer__eval_int_const(TyperCtx* tc, AstNode* n, JaclType want,
     return true;
   }
   if (n->type != AST_COMMAND) return false;
-  uint8_t hid = n->data.command.head_id;
+  uint16_t hid = n->data.command.head_id;
   uint32_t argc = n->data.command.arg_count;
   if (hid == HEAD_MINUS && argc == 1) {
     int64_t s = 0; uint64_t u = 0; bool iu = false;
@@ -1249,7 +1249,7 @@ static bool typer__body_suspends(const AstNode* node) {
     case AST_RETURN:
       return typer__body_suspends(node->data.return_stmt.value);
     case AST_COMMAND: {
-      uint8_t hid = node->data.command.head_id;
+      uint16_t hid = node->data.command.head_id;
       if (hid == HEAD_PROC) return false; /* nested proc has its own scope */
       if (hid == HEAD_YIELD || hid == HEAD_AWAIT || hid == HEAD_PARALLEL || hid == HEAD_RACE)
         return true;

@@ -356,7 +356,11 @@ typedef enum {
   HEAD_SCHEMA_OF, HEAD_SCHEMA_DESC,
   HEAD_SCHEMA_INFO, HEAD_CAP_P,
 
-  HEAD_ID_COUNT  /* sentinel; must fit in uint8_t */
+  /* Portable closures, pinned module resolver, query pushdown, and isolated eval (#374, #375, #386) */
+  HEAD_PORTABLE, HEAD_RUN_PORTABLE, HEAD_QUERY_IR,
+  HEAD_RESOLVE_PIN, HEAD_USE_PIN, HEAD_ISOLATED,
+
+  HEAD_ID_COUNT  /* sentinel; must fit in uint16_t */
 } HeadId;
 
 extern HeadId ast_head_id_for(const char* s, uint32_t len);
@@ -382,7 +386,7 @@ struct AstNode {
   uint32_t    inferred_buf_inner_len; /* M for nested [Buf N [Buf M T]]; 0 otherwise */
   union {
     struct { AstNode*  head; AstNode** args; uint32_t arg_count;
-             uint8_t   head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
+             uint16_t  head_id; /* HeadId, stamped at construction; HEAD_NONE if unknown */
     } command;
     struct { int64_t   value; const char* big; uint32_t big_len; }                                    lit_int;
     struct { float     value; }                                    lit_float;
@@ -433,7 +437,7 @@ struct AstNode {
     struct { AstNode* head; AstNode** args; uint32_t arg_count;
              uint8_t background;
              uint8_t stream;  /* codegen: its chain's output feeds a JACL stage, as a channel */
-             uint8_t head_id; /* HeadId for shell heads (rarely well-known) */
+             uint16_t head_id; /* HeadId for shell heads (rarely well-known) */
     }  shell_cmd;
     struct { uint8_t is_mutable;
              const char* type_name; uint32_t type_name_len;

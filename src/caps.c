@@ -167,7 +167,7 @@ static bool caps__is_lambda_cmd(const AstNode* n) {
          n->data.command.head->data.lit_string.value[0] == '\\';
 }
 
-static bool caps__is_known_pure_head(uint8_t hid) {
+static bool caps__is_known_pure_head(uint16_t hid) {
   switch (hid) {
     case HEAD_PLUS: case HEAD_MINUS: case HEAD_STAR: case HEAD_SLASH: case HEAD_PERCENT:
     case HEAD_PLUS_PCT: case HEAD_MINUS_PCT: case HEAD_STAR_PCT:
@@ -211,6 +211,7 @@ static bool caps__is_known_pure_head(uint8_t hid) {
     case HEAD_OUTPUT: case HEAD_FRAME_VIEW:
     case HEAD_SCHEMA_OF: case HEAD_SCHEMA_DESC:
     case HEAD_SCHEMA_INFO: case HEAD_CAP_P:
+    case HEAD_PORTABLE: case HEAD_RUN_PORTABLE: case HEAD_QUERY_IR:
       return true;
     default:
       return false;
@@ -242,10 +243,10 @@ static void caps__collect_decls(CapsAnalyzer* ca, AstNode* node, uint32_t depth)
     return;
   }
   if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     if (hid == HEAD_NONE && node->data.command.head &&
         node->data.command.head->type == AST_LIT_STRING) {
-      hid = (uint8_t)ast__compute_head_id(node->data.command.head);
+      hid = (uint16_t)ast__compute_head_id(node->data.command.head);
     }
     if (hid == HEAD_PROC &&
         node->data.command.arg_count >= 3 &&
@@ -377,10 +378,10 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
     }
 
     case AST_COMMAND: {
-      uint8_t hid = node->data.command.head_id;
+      uint16_t hid = node->data.command.head_id;
       AstNode* head = node->data.command.head;
       if (hid == HEAD_NONE && head && head->type == AST_LIT_STRING) {
-        hid = (uint8_t)ast__compute_head_id(head);
+        hid = (uint16_t)ast__compute_head_id(head);
       }
       AstNode** args = node->data.command.args;
       uint32_t argc = node->data.command.arg_count;
@@ -414,9 +415,9 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
         if (argc >= 1) {
           /* Synthesize head/arg check on the lambda's inner command: args[0] is the inner head! */
           AstNode* lh = args[0];
-          uint8_t lhid = (lh && lh->type == AST_LIT_STRING)
-                             ? (uint8_t)ast__compute_head_id(lh)
-                             : HEAD_NONE;
+          uint16_t lhid = (lh && lh->type == AST_LIT_STRING)
+                              ? (uint16_t)ast__compute_head_id(lh)
+                              : HEAD_NONE;
           AstNode inner = *node;
           inner.data.command.head = lh;
           inner.data.command.args = argc > 1 ? &args[1] : NULL;
@@ -488,9 +489,7 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
 
       /* `[portable {captures} [caps] {body}]`: args[0] (and optional caps list) are name lists,
        * not commands to invoke — only walk the body block (#374). */
-      if (hid == HEAD_NONE && head && head->type == AST_LIT_STRING &&
-          head->data.lit_string.length == 8 &&
-          memcmp(head->data.lit_string.value, "portable", 8) == 0 && argc >= 2) {
+      if (hid == HEAD_PORTABLE && argc >= 2) {
         caps__walk(ca, caller_idx, args[argc - 1], fp, depth + 1);
         return;
       }
@@ -506,6 +505,14 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
           return;
         case HEAD_ENTROPY:
           caps__add_read(fp, "entropy", 7);
+          return;
+        case HEAD_RESOLVE_PIN:
+        case HEAD_USE_PIN:
+          caps__add_read(fp, "resolver", 8);
+          return;
+        case HEAD_ISOLATED:
+          fp->uses_interpret = true;
+          fp->dynamic_caps = true;
           return;
         case HEAD_READ_FILE:
         case HEAD_WRITE_FILE:
@@ -680,20 +687,7 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
             (hl == 3 && memcmp(hn, "and", 3) == 0) ||
             (hl == 2 && memcmp(hn, "or", 2) == 0) ||
             (hl == 3 && memcmp(hn, "not", 3) == 0) ||
-            (hl == 4 && memcmp(hn, "incr", 4) == 0) ||
-            (hl == 8 && memcmp(hn, "portable", 8) == 0) ||
-            (hl == 12 && memcmp(hn, "run-portable", 12) == 0) ||
-            (hl == 8 && memcmp(hn, "query-ir", 8) == 0)) {
-          return;
-        }
-        if ((hl == 11 && memcmp(hn, "resolve-pin", 11) == 0) ||
-            (hl == 7 && memcmp(hn, "use-pin", 7) == 0)) {
-          caps__add_read(fp, "resolver", 8);
-          return;
-        }
-        if (hl == 8 && memcmp(hn, "isolated", 8) == 0) {
-          fp->uses_interpret = true;
-          fp->dynamic_caps = true;
+            (hl == 4 && memcmp(hn, "incr", 4) == 0)) {
           return;
         }
         if (hl == 7 && memcmp(hn, "timeout", 7) == 0) {

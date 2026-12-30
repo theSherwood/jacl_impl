@@ -4,11 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Must match syn_wire.c. v4: the argument wire's header (the call's position and a line/col
- * per position handle) and the node an error result is about. v3: a position handle per node,
- * every expression node kind, and a status byte leading the result wire. v2 widened
- * AST_LIT_INT to 8 bytes (jacl #113). */
-#define SYNW_VERSION 4
+/* Must match syn_wire.c. v5: widen HeadId from 1 byte to 2 bytes (jacl #386). v4: the argument
+ * wire's header (the call's position and a line/col per position handle) and the node an error
+ * result is about. v3: a position handle per node, every expression node kind, and a status byte
+ * leading the result wire. v2 widened AST_LIT_INT to 8 bytes (jacl #113). */
+#define SYNW_VERSION 5
 #define SYNW_RESULT_OK    0
 #define SYNW_RESULT_ERROR 1
 
@@ -40,6 +40,10 @@ typedef struct { const unsigned char *buf; size_t len, pos; int err; } R;
 static unsigned r_u8(R *r) {
   if (r->err || r->pos + 1 > r->len) { r->err = 1; return 0; }
   return r->buf[r->pos++];
+}
+static uint16_t r_u16(R *r) {
+  if (r->err || r->pos + 2 > r->len) { r->err = 1; return 0; }
+  uint16_t v; memcpy(&v, r->buf + r->pos, 2); r->pos += 2; return v;
 }
 static uint32_t r_u32(R *r) {
   if (r->err || r->pos + 4 > r->len) { r->err = 1; return 0; }
@@ -94,7 +98,7 @@ static JaclVal r_node(R *r) {
       v = jacl_vec_push(v, r_str(r));
       break;
     case K_COMMAND:
-      v = jacl_vec_push(v, jaclrt_i32((int32_t)r_u8(r)));        /* head_id */
+      v = jacl_vec_push(v, jaclrt_i32((int32_t)r_u16(r)));       /* head_id */
       v = jacl_vec_push(v, r_opt(r));                             /* head (opt) */
       v = r_nodes(r, v);                                          /* args */
       break;
@@ -119,7 +123,7 @@ static JaclVal r_node(R *r) {
     case K_CONTINUE:
       break;
     case K_SHELL_CMD:
-      v = jacl_vec_push(v, jaclrt_i32((int32_t)r_u8(r)));        /* head_id */
+      v = jacl_vec_push(v, jaclrt_i32((int32_t)r_u16(r)));       /* head_id */
       v = jacl_vec_push(v, jaclrt_i32((int32_t)r_u8(r)));        /* background | stream << 1 */
       v = jacl_vec_push(v, r_node(r));                            /* head */
       v = r_nodes(r, v);                                          /* args */
@@ -202,6 +206,7 @@ static void w_need(W *w, size_t n) {
   }
 }
 static void w_u8(W *w, unsigned v) { w_need(w, 1); if (w->err) return; w->buf[w->len++] = (unsigned char)v; }
+static void w_u16(W *w, uint16_t v) { w_need(w, 2); if (w->err) return; memcpy(w->buf + w->len, &v, 2); w->len += 2; }
 static void w_u32(W *w, uint32_t v) { w_need(w, 4); if (w->err) return; memcpy(w->buf + w->len, &v, 4); w->len += 4; }
 static void w_u64(W *w, uint64_t v) { w_need(w, 8); if (w->err) return; memcpy(w->buf + w->len, &v, 8); w->len += 8; }
 static void w_bytes(W *w, const char *s, uint32_t n) {
@@ -274,7 +279,7 @@ static void w_node(W *w, JaclVal v) {
       break;
     case K_COMMAND:
       if (count < P + 2) { w->err = 1; return; }
-      w_u8(w, (unsigned)jaclrt_as_i32(jacl_vec_get(v, P)));      /* head_id */
+      w_u16(w, (uint16_t)jaclrt_as_i32(jacl_vec_get(v, P)));     /* head_id */
       w_opt(w, jacl_vec_get(v, P + 1));                          /* head */
       w_rest(w, v, P + 2, count);                                /* args */
       break;
@@ -303,7 +308,7 @@ static void w_node(W *w, JaclVal v) {
       break;
     case K_SHELL_CMD:
       if (count < P + 3) { w->err = 1; return; }
-      w_u8(w, (unsigned)jaclrt_as_i32(jacl_vec_get(v, P)));      /* head_id */
+      w_u16(w, (uint16_t)jaclrt_as_i32(jacl_vec_get(v, P)));     /* head_id */
       w_u8(w, (unsigned)jaclrt_as_i32(jacl_vec_get(v, P + 1)));  /* background | stream << 1 */
       w_node(w, jacl_vec_get(v, P + 2));                         /* head */
       w_rest(w, v, P + 3, count);                                /* args */
