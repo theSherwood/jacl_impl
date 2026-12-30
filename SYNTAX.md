@@ -124,13 +124,47 @@ it has domain errors instead. Full rules: `docs/TEMEN_NUMERICS.md`.
 - `use "shapes.jacl" {..}` — import all public bindings
 - Destructuring in proc params deferred — do it in the body instead
 
-## Match/case
+## Schemas and `match`
 
-- `match $val { pattern { body } ... }`
-- Literals match, bare identifiers bind, `$var` pins against variable value
-- Type patterns: `Point {x, y} { ... }`
-- Guards use `[]` predicates: `n [> $n 0] { ... }`
-- Composes with pipes: `get-shape | match { ... }`
+### `schema` declarations
+
+`schema` declares Unir-compatible types directly in JACL source:
+
+```jacl
+schema Pt       {i32 x, i32 y}
+schema FileInfo {text name, i64 size, [Decimal64 2] cost}
+schema Reply    [sum {Ok, Info FileInfo, Error text}]
+schema Steps    [latest-wins text]
+```
+
+- All-flat schemas bridge directly to Type System v2 LP64 LE structs (`sizeof`, `alignof`, `fstruct-to-bytes`, `frame-view`).
+- Rich schemas (`text`, `bytes`, `timestamp`, `[optional T]`, `[list T]`, `[array N T]`, `[secret T]`, `[Decimal64 S]`, `[Decimal128 S]`, `[sum { ... }]`, `[latest-wins T]`) emit canonical pre-order `ConnectionSchema` descriptors via `[schema-desc Name]`, matching `unir-schemac`.
+
+### `match`
+
+`match` is **open by default** for dynamic values and tagged sums (`"Ok"` or `[map "Info" val]`), returning `$nil` when no arm matches unless `else` or `_` is present:
+
+```jacl
+match $reply {
+  Ok      { "done" }
+  Info v  { map-get $v "name" }
+  Error e { concat "err:" $e }
+  else x  { concat "other:" [to-string $x] }
+}
+```
+
+For compile-time exhaustiveness and variant checking against a declared `schema` sum, use `match Schema $val { ... }` or `match $val as Schema { ... }`:
+
+```jacl
+match Reply $reply {
+  Ok      { 1 }
+  Info v  { map-get $v "size" }
+  Error _ { -1 }
+}
+```
+
+- Literals (`0`, `"hi"`, `$true`, `$nil`), variant tags (`Ok`, `Info v`, `Error _`), and wildcards (`_`, `else`, `else x`) are supported.
+- Composes with pipes: `get-reply | match { ... }`
 
 ## Shell interop
 
@@ -871,12 +905,31 @@ Watchers fire synchronously in the thread that committed the change, after every
 - `with-ctx` is the primitive for scoped mutations. Scoped commands like `cd` are expected to be macros that desugar to `with-ctx`, so state changes that should be local become syntactically visible (`cd "build" { ... }`) rather than relying on a hidden per-call fork.
 - An earlier design forked at every proc call. It was abandoned for performance. May be revisited.
 
+### `$$foo` shorthand
+
+`$$field` is lexer-level sugar for `$ctx->field` everywhere — reads, chained field access (`$$cfg->port`), assignments (`set $$verbosity 5`), and string interpolation (`"v=$$verbosity"`):
+
+```jacl
+assert [== $$verbosity $ctx->verbosity]
+with-ctx {verbosity 3} {
+  assert [== "v=$$verbosity" "v=3"]
+}
+```
+
 ### Built-in fields
 
-| Field | Type            | Mutable | Description                                               |
-| ----- | --------------- | ------- | --------------------------------------------------------- |
-| `pwd` | `str`           | yes     | Working directory                                         |
-| `env` | `[map str str]` | yes     | The environment for programs started from here; `with-env` sets it (see Environment variables) |
+| Field | Type | Mutable | Description |
+| ----- | ---- | ------- | ----------- |
+| `pwd` | `str` | yes | Working directory |
+| `env` | `[map str str]` | yes | The environment for programs started from here; `with-env` sets it (see Environment variables) |
+| `clock` | `dyn` | yes | Host clock capability (`[clock]`); override with a proc/constant or deny with `$nil` |
+| `entropy` | `dyn` | yes | Host entropy capability (`[entropy]`) |
+| `fs` | `dyn` | yes | Filesystem capability (`read-file`, `write-file`, `file-exists?`, `list-dir`, ...) |
+| `exec` | `dyn` | yes | External command execution (`!cmd`, `exec`) |
+| `bin` | `dyn` | yes | Binary/tool map (`[bins]`) |
+| `resolver` | `dyn` | yes | Content-addressed pin & petname resolver (`resolve-pin`, `use-pin`, `use #blake3:...`) |
+
+Setting any capability field to `$nil` via `with-ctx` denies that capability fail-closed for the dynamic extent of the block (for example `with-ctx {clock $nil} { ... }`).
 
 ### Dynamic scoping
 
@@ -1262,6 +1315,66 @@ holds a `dyn`; a `dyn` argument reaches a typed param through
 `[to T $v]`. A float, a string or a struct by value can't cross yet,
 and neither can a pointer result: return the address as an `i64`.
 
+## Exact fixed-point decimals (`Decimal64` / `Decimal128`)
+
+JACL provides deterministic base-10 fixed-point values matching Unir Alphabet 4 (`Decimal64(S)` and `Decimal128(S)`):
+
+```jacl
+def a [decimal "0.1"]
+def b [decimal "0.2"]
+assert [== [+ $a $b] [decimal "0.3"]]
+
+def big [decimal128 "12345678901234567890.123456789012"]
+def raw [dec-bytes $big]              # 16-byte canonical LE [Buf 16 u8]
+assert [== [decimal128 $raw 12] $big]
+```
+
+- Constructors: `[decimal VAL [SCALE]]`, `[decimal64 VAL [SCALE]]`, `[decimal128 VAL [SCALE]]` accept strings, integers, existing decimals (rescaling fail-closed on precision loss), or canonical 8-byte / 16-byte `[Buf N u8]` wire buffers.
+- Predicates & accessors: `[decimal? V]`, `[dec-scale D]`, `[dec-width D]`, `[dec-unscaled D]`, `[dec-bytes D]`.
+- Arithmetic: `+`, `-`, `*`, `/`, `==`, `!=`, `<`, `<=`, `>`, `>=`, plus explicit `[dec-add]`, `[dec-sub]`, `[dec-mul]`, `[dec-div A B [SCALE]]` (deterministic half-to-even rounding), and `[dec-cmp A B]`.
+- Overflow, division by zero, and mixing decimals with binary floats (`f64`) fail closed with a catchable error value. Equal decimals with different scales (`1.5` and `1.500`) compare equal and share map buckets.
+
+## Capability manifests (`# caps:`), `analyze-caps`, and `isolated {}`
+
+### Static `# caps: [...]` manifests
+
+A module may declare its required capabilities in a header comment on line 1:
+
+```jacl
+# caps: []              # statically pure — zero ambient host capabilities
+# caps: [clock, fs]     # allows only clock and filesystem operations
+```
+
+The compiler runs a conservative static capability pass over the module (including transitive calls) and fails compilation if any undeclared capability is used. In images that link the compiler (such as the REPL/shell), `[analyze-caps SRC]` returns the inferred capability set as a vector of strings.
+
+### Crash-proof `isolated { expr } [fuel] [mem]`
+
+In REPL/shell images, `[isolated { expr } [fuel] [mem]]` evaluates `expr` inside an isolated, fuel- and memory-budgeted child sandbox (or child vat on Unir). Soft errors (`assert $false`, `panic`), fuel/memory exhaustion, and hard traps (such as integer divide-by-zero) are caught and returned as normal error values without terminating the caller or corrupting live session bindings.
+
+## Portable closures (`[portable]`), `query-ir`, and `$$resolver` pins
+
+### Explicit-capture `[portable]`
+
+`[portable {var1, var2, ...} { body }]` packages a pure, explicit-capture closure as a plain `value.usc`-encodable map (`__portable`, `captures`, `body`, `caps`):
+
+```jacl
+def min_size 1024
+def pred [portable {min_size} { > $it->size $min_size }]
+```
+
+- Captures are verified fail-closed at creation time: mutable cells (`box`, `atom`), secrets, and live capability handles are rejected with an error.
+- `[run-portable CLOSURE ARG]` evaluates a portable closure in a compiler-linked image.
+
+### Declarative pushdown (`[query-ir]`)
+
+`[query-ir FIELDS { pred } [limit]]` compiles a pure predicate over `$it->field` into a canonical `query.usc` acyclic expression DAG suitable for store-side `ReadFiltered` pushdown (unknown fields or impure expressions fail closed).
+
+### Content-addressed pins (`$$resolver`)
+
+- `[resolve-pin "@petname/path"]` queries `$$resolver` (`sys/resolver`) and returns a pinned `"@petname/path#blake3:<64-hex>"` reference.
+- `[use-pin REF]` fetches the artifact via `$$resolver` and independently verifies its BLAKE3 digest fail-closed.
+- `use #blake3:<64-hex> name` and `use @petname/path#blake3:<64-hex> name` lower directly through `$$resolver` with fail-closed digest verification.
+
 ## Open design questions
 
 ### Resolved in this document
@@ -1385,6 +1498,12 @@ The June 2026 syntax redesign revised several decisions; remaining work (just th
 | Services | `[service NAME]`, `[service-call S REQ]`, `[service-event S WAIT]`, `[service-send S MSG]`, `[service-schema S NAME]`: a session with a service vat granted as NAME, requests and replies as plain values, or a subscription to its events (`docs/UNIR_SERVICES.md`) |
 | Multiplexed streams | `[mux NAME [N [OPTS]]]`, `[mux-stream M [PROFILE]]`, `[mux-accept M WAIT]`, `[mux-send M SID [ENTRY] VAL]`, `[mux-recv M SID WAIT]`, `[mux-finish M SID]`, `[mux-reset M SID [CAUSE]]`, `[mux-close M]`: full-duplex multiplexed substreams (`unir-stream::MuxCore`) over a single Unir ring pair with cooperative notification waits (`docs/UNIR_SERVICES.md`, `#308`) |
 | A full-screen job's loop | `[home NAME N]`, `[home-limits H]`, `[home-put H BUF LEN]`, `[home-next H BUF]`, `[home-ended H]`: a store session carrying the frames of a sync held outside JACL; `[region NAME N]`, `[region-present R CELLS ROWS COLS CROW CCOL]`, `[region-next R BUF]`, `[region-close R]`: the job's region; `[job-wait NS]`: one wait over its homes, regions, services and muxes; and the shell's `[full-screen IMAGE ARGS FUEL MEMORY]` (`docs/UNIR_SERVICES.md`) |
+| `$$foo` shorthand & `$ctx` host caps | `$$field` desugars to `$ctx->field`; built-in `clock`, `entropy`, `fs`, `exec`, `bin`, `resolver` live in `$ctx` and can be overridden or denied (`$nil`) with `with-ctx` (`#369`) |
+| `schema` & open/schema-checked `match` | `schema` emits LP64 structs (all-flat) or Unir `ConnectionSchema` descriptors (`[schema-desc Name]`); `match` is open by default or checked via `match Schema $v` / `match $v as Schema` (`#371`) |
+| Capability manifests (`# caps:`) & `[analyze-caps]` | fail-closed static capability analysis at compile time + `[analyze-caps SRC]` in compiler-linked images (`#373`) |
+| `[portable]`, `[run-portable]`, `[query-ir]` & `$$resolver` pins | explicit-capture pure closures, canonical `query.usc` predicate pushdown, `resolve-pin` / `use-pin` / `use #blake3:...` with fail-closed BLAKE3 verification (`#374`) |
+| `isolated { expr } [fuel] [mem]` | budgeted child-sandbox / child-vat evaluation catching soft errors, OOM/fuel exhaustion, and hard traps (`#375`) |
+| `Decimal64` & `Decimal128` | exact base-10 fixed-point values matching Unir Alphabet 4, checked arithmetic, half-to-even `dec-div`, canonical map hashing, 8B/16B `dec-bytes` wire bridging (`#387`) |
 
 ### Not yet implemented
 

@@ -16,9 +16,16 @@
 
 struct Pt {i32 x, i32 y}
 
+# `schema` declares Unir-compatible types. All-flat schemas bridge directly
+# to LP64 LE structs (`sizeof`/`alignof`/`frame-view`); rich schemas emit
+# canonical ConnectionSchema descriptors via `[schema-desc Name]`.
+schema TourShape [sum {Square u32, Empty}]
+schema TourFile  {text name, i64 size, [Decimal64 2] cost}
+
 # `ctx <type> <name> <value>` declares a field of `$ctx`, the dynamic
 # context object visible everywhere. Plain `ctx` is immutable; `ctx mut`
-# allows `with-ctx` overrides. Declarations live at module level.
+# allows `set` and `with-ctx` overrides. `$$name` is shorthand for
+# `$ctx->name`. Declarations live at module level.
 ctx mut i32 verbosity 0
 
 # `defmacro` registers a compile-time rewrite. `syntax-quote [...]` is
@@ -300,20 +307,110 @@ proc main {} {
   assert [== [try { error bad } e { concat "caught: " [error-val $e] }] "caught: bad"]
   assert [error? [error boom]]
 
-  # ----- $ctx (dynamic context) -----
+  # ----- $ctx (dynamic context), $$foo shorthand & host caps -----
   # `$ctx` is the dynamic context object; fields declared with `ctx`
-  # at module level are visible everywhere. `with-ctx {field val ...}
-  # { body }` overrides for the dynamic extent of body; prior values
-  # restore on exit, including via error.
+  # at module level are visible everywhere. `$$field` is shorthand for
+  # `$ctx->field` (reads, `set $$field ...`, chaining, and interpolation).
+  # `with-ctx {field val ...} { body }` overrides for the dynamic extent
+  # of body; prior values restore on exit, including via error.
+  # Built-in host capabilities (`clock`, `entropy`, `fs`, `exec`, `bin`,
+  # `resolver`) live in `$ctx` too, so tests and sandboxes override or
+  # deny them with `with-ctx` (setting a capability to `$nil` denies it).
   assert [== $ctx->verbosity 0]
+  assert [== $$verbosity 0]
+  assert [== "v=$$verbosity" "v=0"]
   with-ctx {verbosity 3} {
+    assert [== $$verbosity 3]
     assert [== $ctx->verbosity 3]
+    assert [== "v=$$verbosity" "v=3"]
   }
-  assert [== $ctx->verbosity 0]
+  assert [== $$verbosity 0]
   try {
     with-ctx {verbosity 99} { error escape }
   } _ {}
-  assert [== $ctx->verbosity 0]
+  assert [== $$verbosity 0]
+  def fake-now [with-ctx {clock [proc {} { 1700000000 }]} { clock }]
+  assert [== $fake-now 1700000000]
+  def denied-clock [with-ctx {clock $nil} { try { clock } e { "denied" } }]
+  assert [== $denied-clock "denied"]
+
+  # ----- schema & match (open-by-default and schema-checked) -----
+  # `schema` declares Unir schemas (`schema-desc` returns the canonical
+  # pre-order descriptor). `match` is open by default on dynamic values
+  # (with optional `else` / `_`), or statically checked against a sum
+  # schema via `match Schema $val { ... }` / `match $val as Schema { ... }`.
+  def tf_desc [schema-desc TourFile]
+  def tf_types [map-get $tf_desc "types"]
+  assert [== [vec-len $tf_types] 4]
+  assert [== [vec-get $tf_types 1] "text"]
+  assert [== [map-get [vec-get $tf_types 3] "decimal64"] 2]
+  def open-res [match [map "Info" "notes"] {
+    Ok      { "ok" }
+    Info v  { concat "info:" $v }
+    else x  { concat "other:" [to-string $x] }
+  }]
+  assert [== $open-res "info:notes"]
+  def checked-res [match TourShape [map "Square" 7] {
+    Square s { * $s $s }
+    Empty    { 0 }
+  }]
+  assert [== $checked-res 49]
+  def as-res [match "Empty" as TourShape {
+    Square s { * $s $s }
+    else     { -1 }
+  }]
+  assert [== $as-res -1]
+
+  # ----- Decimal64 & Decimal128 (exact fixed-point arithmetic) -----
+  # Deterministic base-10 fixed-point values matching Unir Alphabet 4.
+  # Arithmetic is checked (overflow / float-mixing returns an error),
+  # `dec-div` rounds half-to-even, equal decimals with different scales
+  # hash identically in maps, and `dec-bytes` yields canonical 8B/16B LE.
+  def d1 [decimal "0.1"]
+  def d2 [decimal "0.2"]
+  assert [decimal? $d1]
+  assert [== [typeof $d1] "decimal64"]
+  assert [== [+ $d1 $d2] [decimal "0.3"]]
+  assert [== [to-string [+ $d1 $d2]] "0.3"]
+  assert [== [to-string [dec-div [decimal "5"] [decimal "2"] 0]] "2"]
+  def d128 [decimal128 "12345678901234567890.123456789012"]
+  assert [== [typeof $d128] "decimal128"]
+  assert [== [buf-len [dec-bytes $d128]] 16]
+  assert [== [decimal128 [dec-bytes $d128] 12] $d128]
+  def dmap [map [decimal "1.5"] "hit"]
+  assert [== [map-get $dmap [decimal "1.500"]] "hit"]
+  assert [error? [+ $d1 1.0]]
+
+  # ----- portable closures, query-ir & $$resolver pins -----
+  # `[portable {vars...} { body }]` packages an explicit-capture pure
+  # closure (rejecting boxes, atoms, and secrets fail-closed).
+  # `[query-ir $fields { pred } [limit]]` lowers a pure predicate into a
+  # canonical `query.usc` acyclic DAG for store-side pushdown.
+  def min_size 1024
+  def port [portable {min_size} { > $it->size $min_size }]
+  assert [== [map-get $port "__portable"] $true]
+  assert [== [map-get [map-get $port "captures"] "min_size"] 1024]
+  def bad_box [box 1]
+  assert [error? [portable {bad_box} { $bad_box }]]
+  def qfields [vec "size" "kind"]
+  def qdag [query-ir $qfields { && [> $it->size $min_size] [== $it->kind "file"] } 10]
+  assert [== [map-get $qdag "limit"] 10]
+  assert [> [length [map-get $qdag "exprs"]] 3]
+  assert [error? [query-ir $qfields { == $it->missing 1 }]]
+  # `resolve-pin` / `use-pin` consult `$$resolver` and verify BLAKE3 digests
+  # independently fail-closed.
+  def pin_src "def answer 42"
+  def pin_hex "6e55b03e8aabc9a0a6e225b818ca407f673fa73ee9c6992c1edb6746a495a7f0"
+  def mock_res [proc {req} {
+    if [map-has $req "Resolve"] {
+      map "Resolved" [map "digest" $pin_hex]
+    } else {
+      map "PinBytes" $pin_src
+    }
+  }]
+  def resolved_pin [with-ctx {resolver $mock_res} { resolve-pin "@alice/answer" }]
+  assert [== $resolved_pin [concat "@alice/answer#blake3:" $pin_hex]]
+  assert [== [with-ctx {resolver $mock_res} { use-pin $resolved_pin }] $pin_src]
 
   # ----- macros -----
   # `defmacro` (see top of file) rewrites at compile time. `unless` is
@@ -325,7 +422,7 @@ proc main {} {
   unless [== 1 1] { set hit 99 }
   assert [== $hit 5]
 
-  # ----- interpret / sandbox -----
+  # ----- interpret / analyze-caps / run-portable / isolated -----
   # `[interpret SRC]` compiles and runs SRC in a sandbox with the
   # default prelude. `[interpret PRELUDE SRC]` restricts to the
   # entries in PRELUDE, so an empty map yields a no-I/O sandbox.
@@ -333,12 +430,16 @@ proc main {} {
   # you can derive subsets by `map-remove` / `map-set`.
   def safe [map-remove [interpret-prelude] "spawn"]
   assert [not [map-has $safe "spawn"]]
-  # Compiling at run time is the embedder's to grant (the `interp`
-  # capability, or a program that links the compiler, like the shell).
-  # This tour runs without it, so `interpret` is a catchable error value,
-  # as a blocked primitive is.
+  # Modules can also declare static `# caps: [clock, ...]` manifests at
+  # line 1 (verified fail-closed by the compiler). Runtime compilation
+  # primitives (`interpret`, `analyze-caps`, `run-portable`, `isolated`)
+  # require an image that links the compiler (such as the REPL/shell).
+  # This standalone tour runs without it, so they return catchable errors.
   assert [error? [interpret "[+ 1 [* 2 3]]"]]
   assert [error? [interpret $safe "[spawn { 99 }]"]]
+  assert [error? [analyze-caps "clock"]]
+  assert [error? [run-portable $port [map "size" 2048]]]
+  assert [error? [isolated { + 1 2 }]]
 }
 
 main
