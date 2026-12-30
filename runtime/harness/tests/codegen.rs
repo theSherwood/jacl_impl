@@ -3097,6 +3097,24 @@ fn syntax_tour_runs_clean_on_temen() {
     );
 }
 
+const DECIMAL_JACL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/jacl/decimal.jacl");
+
+#[test]
+fn decimal64_and_decimal128_runtime_and_wire_bytes() {
+    let (ret, stdout) = run_jacl_file(DECIMAL_JACL);
+    assert!(
+        !is_jacl_error(ret),
+        "decimal.jacl returned a JACL error (0x{:016x}); stdout={:?}",
+        ret as u64,
+        String::from_utf8_lossy(&stdout)
+    );
+    assert!(
+        stdout.is_empty(),
+        "decimal.jacl is assertion-only; got stdout={:?}",
+        String::from_utf8_lossy(&stdout)
+    );
+}
+
 const CTX_SHORTHAND_JACL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../test/jacl/ctx_shorthand_and_caps.jacl"

@@ -87,6 +87,7 @@ static uint32_t jmap_key_hash(JaclVal k) {
   /* A bigint is a pointer, and hashing the pointer would put two equal numbers in different
    * buckets — the exact failure #107 was. It hashes its limbs instead. */
   if (jaclrt_type_index(k) == 0x09) return jacl_big_hash(k);
+  if (jaclrt_type_index(k) == 0x18) return jacl_dec_hash(k);
   uint64_t x = k & (JACL_TYPE_MASK | JACL_PAYLOAD_MASK); /* scalar: ignore flag bits, matching jacl_val_equal */
   x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33;
   return (uint32_t)x;

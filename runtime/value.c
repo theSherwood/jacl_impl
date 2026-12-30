@@ -126,6 +126,21 @@ static void jv_put(JvEnc *e, JaclVal v, uint64_t at, uint32_t depth) {
     case 0x03: jv_put_le(e, at, jv_Value_F32, 1); jv_put_le(e, u, (uint32_t)v, 4); return;
     case 0x0E: jv_put_le(e, at, jv_Value_I64, 1); jv_put_le(e, u, (uint64_t)jacl_wide_bits(v), 8); return;
     case 0x10: jv_put_le(e, at, jv_Value_F64, 1); jv_put_le(e, u, (uint64_t)jacl_wide_bits(v), 8); return;
+    case 0x18: {                                                        /* Decimal64/128 (#387) */
+      uint64_t lo = 0; int64_t hi = 0; uint8_t sc = 0, w = 64;
+      jacl_dec_raw_parts(v, &lo, &hi, &sc, &w);
+      if (w == 64) {
+        jv_put_le(e, at, jv_Value_I64, 1);
+        jv_put_le(e, u, lo, 8);
+      } else {
+        uint8_t raw[16];
+        for (int k = 0; k < 8; k++) raw[k] = (uint8_t)((lo >> (8 * k)) & 0xFFu);
+        for (int k = 0; k < 8; k++) raw[8 + k] = (uint8_t)(((uint64_t)hi >> (8 * k)) & 0xFFu);
+        jv_put_le(e, at, jv_Value_Bytes, 1);
+        jv_bytes(e, u, raw, 16);
+      }
+      return;
+    }
     case 0x09: {                                                        /* bigint: a u64, or none */
       uint64_t x;
       if (!jacl_big_to_u64(v, &x)) { e->err = jv_err("value: an integer past 64 bits cannot cross", JACL_NIL); return; }

@@ -149,6 +149,7 @@ JACL_WIDE_OP(jacl_wide_mul, __builtin_mul_overflow, jacl_big_mul)
 /* ---- arithmetic (i32) ---- */
 JaclVal jacl_add(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) return jacl_dec_add(a, b);
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b)) {
     int32_t r;
     if (!__builtin_add_overflow(jaclrt_as_i32(a), jaclrt_as_i32(b), &r))
@@ -170,6 +171,7 @@ JaclVal jacl_add(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_sub(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) return jacl_dec_sub(a, b);
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b)) {
     int32_t r;
     if (!__builtin_sub_overflow(jaclrt_as_i32(a), jaclrt_as_i32(b), &r))
@@ -191,6 +193,7 @@ JaclVal jacl_sub(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_mul(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) return jacl_dec_mul(a, b);
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b)) {
     int32_t r;
     if (!__builtin_mul_overflow(jaclrt_as_i32(a), jaclrt_as_i32(b), &r))
@@ -212,6 +215,7 @@ JaclVal jacl_mul(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_div(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) return jacl_dec_div(a, b, JACL_NIL);
   if ((jacl_is_f64(a) || jacl_is_f64(b)) && (jacl_is_anyint(a) || jacl_is_anyfloat(a)) &&
       (jacl_is_anyint(b) || jacl_is_anyfloat(b)))
     return jacl_f64_new(jacl_num_f64(a) / jacl_num_f64(b)) | prop_flags(a, b);
@@ -386,6 +390,12 @@ int jacl_val_equal(JaclVal a, JaclVal b) {
   uint64_t mask = JACL_TYPE_MASK | JACL_PAYLOAD_MASK;
   if (((a ^ b) & mask) == 0) return 1;
   if (jaclrt_is_string(a) && jaclrt_is_string(b)) return jacl_str_eq(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) {
+    if ((jaclrt_is_decimal(a) || (jacl_is_anyint(a) && !jacl_is_bigint(a))) &&
+        (jaclrt_is_decimal(b) || (jacl_is_anyint(b) && !jacl_is_bigint(b))))
+      return jacl_dec_cmp_raw(a, b) == 0;
+    return 0;
+  }
   if ((jacl_is_anyint(a) || jacl_is_anyfloat(a)) && (jacl_is_anyint(b) || jacl_is_anyfloat(b))) {
     if (jacl_is_anyint(a) && jacl_is_anyint(b)) {
       /* A bigint has no int64 to read, so the comparison goes through the tower-wide one.
@@ -476,6 +486,11 @@ JaclVal jacl_ne(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_lt(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) {
+    JaclVal c = jacl_dec_cmp(a, b);
+    if (jaclrt_is_error(c)) return c;
+    return jaclrt_bool(jaclrt_as_i32(c) < 0) | prop_flags(a, b);
+  }
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b))
     return jaclrt_bool(jaclrt_as_i32(a) < jaclrt_as_i32(b)) | prop_flags(a, b);
   if (jacl_is_anyint(a) && jacl_is_anyint(b) && (jacl_is_bigint(a) || jacl_is_bigint(b)))
@@ -488,6 +503,11 @@ JaclVal jacl_lt(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_le(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) {
+    JaclVal c = jacl_dec_cmp(a, b);
+    if (jaclrt_is_error(c)) return c;
+    return jaclrt_bool(jaclrt_as_i32(c) <= 0) | prop_flags(a, b);
+  }
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b))
     return jaclrt_bool(jaclrt_as_i32(a) <= jaclrt_as_i32(b)) | prop_flags(a, b);
   if (jacl_is_anyint(a) && jacl_is_anyint(b) && (jacl_is_bigint(a) || jacl_is_bigint(b)))
@@ -500,6 +520,11 @@ JaclVal jacl_le(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_gt(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) {
+    JaclVal c = jacl_dec_cmp(a, b);
+    if (jaclrt_is_error(c)) return c;
+    return jaclrt_bool(jaclrt_as_i32(c) > 0) | prop_flags(a, b);
+  }
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b))
     return jaclrt_bool(jaclrt_as_i32(a) > jaclrt_as_i32(b)) | prop_flags(a, b);
   if (jacl_is_anyint(a) && jacl_is_anyint(b) && (jacl_is_bigint(a) || jacl_is_bigint(b)))
@@ -512,6 +537,11 @@ JaclVal jacl_gt(JaclVal a, JaclVal b) {
 }
 JaclVal jacl_ge(JaclVal a, JaclVal b) {
   ERR_IF_ERR(a, b);
+  if (jaclrt_is_decimal(a) || jaclrt_is_decimal(b)) {
+    JaclVal c = jacl_dec_cmp(a, b);
+    if (jaclrt_is_error(c)) return c;
+    return jaclrt_bool(jaclrt_as_i32(c) >= 0) | prop_flags(a, b);
+  }
   if (jaclrt_is_i32(a) && jaclrt_is_i32(b))
     return jaclrt_bool(jaclrt_as_i32(a) >= jaclrt_as_i32(b)) | prop_flags(a, b);
   if (jacl_is_anyint(a) && jacl_is_anyint(b) && (jacl_is_bigint(a) || jacl_is_bigint(b)))
@@ -543,6 +573,7 @@ JaclVal jacl_typeof(JaclVal v) {
     case 0x15: return jacl_str_new("stream", 6);
     case 0x16: return jacl_str_new("slice", 5);
     case 0x17: return jacl_str_new("fnptr", 5);
+    case 0x18: return jacl_dec_typeof(v);
     default:   return jacl_str_new("value", 5);
   }
 }
@@ -1868,6 +1899,12 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
     return;
   }
   if (t == 0x10) { repr_fmt_fp(rb, jacl_num_f64(v)); return; }        /* f64: full precision */
+  if (t == 0x18) {                                       /* Decimal64/128: exact fixed-point */
+    char db[64];
+    uint32_t dn = jacl_dec_format(v, db, sizeof db);
+    repr_put(rb, db, dn);
+    return;
+  }
   if (t == 0x06) {                                       /* VECTOR: [vec e0 e1 …] */
     repr_put(rb, "[vec", 4);
     uint32_t n = jacl_vec_count(v);
@@ -1989,7 +2026,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
 JaclVal jacl_to_string(JaclVal v) {
   if (jaclrt_is_string(v)) return v;
   uint32_t t = jaclrt_type_index(v);
-  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x11 && t != 0x12 && t != 0x13 && t != 0x16 && t != 0x17 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
+  if (t != 0x00 && t != 0x01 && t != 0x02 && t != 0x03 && t != 0x06 && t != 0x07 && t != 0x11 && t != 0x12 && t != 0x13 && t != 0x16 && t != 0x17 && t != 0x18 && t != 0x1A && t != 0x1B && t != 0x1C && t != 0x1E && t != 0x09 && t != 0x0E && t != 0x10 && t != 0x0B && t != 0x0C && t != 0x08) return jaclrt_error();
   char buf[2048];
   JaclRepr rb = {buf, 0, sizeof buf, jaclrt_data_flags(v)};
   repr_val(&rb, v, 1, 0);

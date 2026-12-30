@@ -212,6 +212,9 @@ static bool caps__is_known_pure_head(uint16_t hid) {
     case HEAD_SCHEMA_OF: case HEAD_SCHEMA_DESC:
     case HEAD_SCHEMA_INFO: case HEAD_CAP_P:
     case HEAD_PORTABLE: case HEAD_RUN_PORTABLE: case HEAD_QUERY_IR:
+    case HEAD_DECIMAL: case HEAD_DECIMAL64: case HEAD_DECIMAL128: case HEAD_DECIMAL_Q:
+    case HEAD_DEC_SCALE: case HEAD_DEC_WIDTH: case HEAD_DEC_UNSCALED: case HEAD_DEC_BYTES:
+    case HEAD_DEC_ADD: case HEAD_DEC_SUB: case HEAD_DEC_MUL: case HEAD_DEC_DIV: case HEAD_DEC_CMP:
       return true;
     default:
       return false;

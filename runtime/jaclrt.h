@@ -50,6 +50,7 @@ typedef uint64_t JaclVal;
 #define JACL_TAG_STREAM        ((uint64_t)0x15 << JACL_TAG_SHIFT)
 #define JACL_TAG_SLICE         ((uint64_t)0x16 << JACL_TAG_SHIFT)   /* [Slice T]: {ptr, len, owner, esz, ecode} */
 #define JACL_TAG_FNPTR         ((uint64_t)0x17 << JACL_TAG_SHIFT)   /* [FnPtr]: inline funcref index */
+#define JACL_TAG_DECIMAL       ((uint64_t)0x18 << JACL_TAG_SHIFT)   /* exact fixed-point Decimal64/128 (#387) */
 #define JACL_TAG_ARR           ((uint64_t)0x1A << JACL_TAG_SHIFT)   /* mutable array (mirrors src/jacl.h) */
 /* Typed vector `[Vec T]` — SAME representation as a plain vector (RRB root cell), a distinct
  * tag only so print renders it comma-style (`[1, 2, 3]`) vs a dynamic `[vec 1 2 3]`. temen's
@@ -85,8 +86,9 @@ enum {
 
 /* Bitmask of heap-managed type indices (after >> shift) — O(1) is-heap test.
  * Mirrors src/jacl.h's JACL_HEAP_TAG_MASK, with CAP (0x11), FSTRUCT (0x13), STREAM (0x15),
- * SLICE (0x16), ARR (0x1A), TVEC (0x1B), PTR (0x1C), FATPTR (0x1D), FBUF (0x1E), FPTR (0x1F). */
-#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x11) | (1u << 0x13) | (1u << 0x15) | (1u << 0x16) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
+ * SLICE (0x16), DECIMAL (0x18), ARR (0x1A), TVEC (0x1B), PTR (0x1C), FATPTR (0x1D),
+ * FBUF (0x1E), FPTR (0x1F). */
+#define JACL_HEAP_TAG_MASK     (0x07D7DFE0u | (1u << 0x11) | (1u << 0x13) | (1u << 0x15) | (1u << 0x16) | (1u << 0x18) | (1u << 0x1A) | (1u << 0x1B) | (1u << 0x1C) | (1u << 0x1D) | (1u << 0x1E) | (1u << 0x1F))
 
 /* Flag bits (61..63), above the 5-bit type (mirrors src/value.c). */
 #define JACL_FLAG_TAINTED      ((uint64_t)1 << 63)
@@ -101,11 +103,12 @@ enum {
 static inline uint32_t jaclrt_type_index(JaclVal v) {
   return (uint32_t)((v >> JACL_TAG_SHIFT) & 0x1F);
 }
-static inline bool jaclrt_is_nil(JaclVal v)  { return jaclrt_type_index(v) == 0x00; }
-static inline bool jaclrt_is_bool(JaclVal v) { return jaclrt_type_index(v) == 0x01; }
-static inline bool jaclrt_is_i32(JaclVal v)  { return jaclrt_type_index(v) == 0x02; }
-static inline bool jaclrt_is_f32(JaclVal v)  { return jaclrt_type_index(v) == 0x03; }
-static inline bool jaclrt_is_cap(JaclVal v)  { return jaclrt_type_index(v) == 0x11; }
+static inline bool jaclrt_is_nil(JaclVal v)     { return jaclrt_type_index(v) == 0x00; }
+static inline bool jaclrt_is_bool(JaclVal v)    { return jaclrt_type_index(v) == 0x01; }
+static inline bool jaclrt_is_i32(JaclVal v)     { return jaclrt_type_index(v) == 0x02; }
+static inline bool jaclrt_is_f32(JaclVal v)     { return jaclrt_type_index(v) == 0x03; }
+static inline bool jaclrt_is_cap(JaclVal v)     { return jaclrt_type_index(v) == 0x11; }
+static inline bool jaclrt_is_decimal(JaclVal v) { return jaclrt_type_index(v) == 0x18; }
 /* Is this value a heap-managed pointer (the GC must trace/scan its payload)? */
 static inline bool jaclrt_is_heap(JaclVal v) {
   return (JACL_HEAP_TAG_MASK >> jaclrt_type_index(v)) & 1u;
@@ -810,5 +813,29 @@ int     jacl_slice_equal(JaclVal a, JaclVal b);
 void    jacl_fstruct_repr(void *rb, JaclVal sv);
 void    jacl_slice_repr(void *rb, JaclVal sv);
 JaclVal jacl_fstruct_destructure_rest(JaclVal v, JaclVal names, int32_t nn);
+
+/* Exact fixed-point Decimal64(S) and Decimal128(S) (#387). */
+JaclVal  jacl_decimal1(JaclVal v);
+JaclVal  jacl_decimal(JaclVal v, JaclVal scale_v);
+JaclVal  jacl_decimal64_1(JaclVal v);
+JaclVal  jacl_decimal64(JaclVal v, JaclVal scale_v);
+JaclVal  jacl_decimal128_1(JaclVal v);
+JaclVal  jacl_decimal128(JaclVal v, JaclVal scale_v);
+JaclVal  jacl_is_decimal(JaclVal v);
+JaclVal  jacl_dec_scale(JaclVal v);
+JaclVal  jacl_dec_width(JaclVal v);
+JaclVal  jacl_dec_unscaled(JaclVal v);
+JaclVal  jacl_dec_bytes(JaclVal v);
+JaclVal  jacl_dec_add(JaclVal a, JaclVal b);
+JaclVal  jacl_dec_sub(JaclVal a, JaclVal b);
+JaclVal  jacl_dec_mul(JaclVal a, JaclVal b);
+JaclVal  jacl_dec_div2(JaclVal a, JaclVal b);
+JaclVal  jacl_dec_div(JaclVal a, JaclVal b, JaclVal scale_v);
+JaclVal  jacl_dec_cmp(JaclVal a, JaclVal b);
+JaclVal  jacl_dec_typeof(JaclVal v);
+void     jacl_dec_raw_parts(JaclVal v, uint64_t *lo, int64_t *hi, uint8_t *scale, uint8_t *width);
+int      jacl_dec_cmp_raw(JaclVal a, JaclVal b);
+uint32_t jacl_dec_format(JaclVal v, char *out, uint32_t cap);
+uint32_t jacl_dec_hash(JaclVal v);
 
 #endif /* JACLRT_H */

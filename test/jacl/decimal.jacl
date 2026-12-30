@@ -1,0 +1,79 @@
+# caps: []
+# Exact fixed-point Decimal64(S) and Decimal128(S) runtime test (#387).
+# Compiles under `# caps: []` proving all decimal operations are statically pure.
+
+# 1. Exact decimal arithmetic (0.1 + 0.2 == 0.3, no binary-float drift)
+def a [decimal "0.1"]
+def b [decimal "0.2"]
+def c [+ $a $b]
+assert [decimal? $a]
+assert [not [decimal? 42]]
+assert [== [typeof $a] "decimal64"]
+assert [== [dec-scale $a] 1]
+assert [== [dec-width $a] 64]
+assert [== [dec-unscaled $a] 1]
+assert [== $c [decimal "0.3"]]
+assert [== [to-string $c] "0.3"]
+assert [== [decimal "0.10"] [decimal "0.1"]]
+assert [== [dec-cmp [decimal "0.10"] [decimal "0.1"]] 0]
+assert [< [decimal "-0.05"] [decimal "0.05"]]
+assert [> [decimal "1.25"] [decimal "1.249"]]
+assert [== [to-string [decimal "-0.05"]] "-0.05"]
+
+# 2. Subtraction, multiplication, division (half-to-even), and int interop
+def price [decimal "19.99"]
+def total [* $price 3]
+assert [== [to-string $total] "59.97"]
+assert [== [to-string [- $total [decimal "0.97"]]] "59.00"]
+assert [== [to-string [* [decimal "1.25"] [decimal "2.50"]]] "3.1250"]
+assert [== [to-string [dec-div [decimal "10.00"] [decimal "4.00"]]] "2.50"]
+assert [== [to-string [dec-div [decimal "1"] [decimal "3"] 6]] "0.333333"]
+# Half-to-even rounding: 0.5 -> 0, 1.5 -> 2, 2.5 -> 2, 3.5 -> 4
+assert [== [to-string [dec-div [decimal "1"] [decimal "2"] 0]] "0"]
+assert [== [to-string [dec-div [decimal "3"] [decimal "2"] 0]] "2"]
+assert [== [to-string [dec-div [decimal "5"] [decimal "2"] 0]] "2"]
+assert [== [to-string [dec-div [decimal "7"] [decimal "2"] 0]] "4"]
+
+# 3. Decimal128 high precision & cross-scale comparison with Decimal64
+def big [decimal128 "12345678901234567890.123456789012"]
+assert [== [typeof $big] "decimal128"]
+assert [== [dec-width $big] 128]
+assert [== [dec-scale $big] 12]
+assert [== [to-string $big] "12345678901234567890.123456789012"]
+def big2 [+ $big [decimal "0.000000000008"]]
+assert [== [to-string $big2] "12345678901234567890.123456789020"]
+assert [> $big2 $big]
+assert [> $big [decimal64 "999999999999999999"]]
+
+# 4. Canonical Unir Alphabet 4 little-endian wire byte round-trips (8B & 16B)
+def d64 [decimal64 -123456 2]
+assert [== [to-string $d64] "-1234.56"]
+def b64 [dec-bytes $d64]
+assert [== [buf-len $b64] 8]
+def d64_rt [decimal64 $b64 2]
+assert [== $d64_rt $d64]
+assert [== [to-string $d64_rt] "-1234.56"]
+
+def b128 [dec-bytes $big]
+assert [== [buf-len $b128] 16]
+def big_rt [decimal128 $b128 12]
+assert [== $big_rt $big]
+assert [== [to-string $big_rt] "12345678901234567890.123456789012"]
+
+# 5. Canonical map-key hashing (equal decimals with different scales share map bucket)
+def m [map [decimal "1.5"] "found"]
+assert [== [map-get $m [decimal "1.500"]] "found"]
+
+# 6. Fail-closed checked errors
+def e_trunc [decimal "1.234" 2]
+assert [error? $e_trunc]
+def e_ovf [decimal64 "999999999999999999999"]
+assert [error? $e_ovf]
+def e_zero [dec-div [decimal "1.00"] [decimal "0.00"]]
+assert [error? $e_zero]
+def e_mix [+ [decimal "1.0"] 1.0]
+assert [error? $e_mix]
+def e_cmp [< [decimal "1.0"] 1.0]
+assert [error? $e_cmp]
+
+0

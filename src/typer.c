@@ -517,6 +517,19 @@ static bool typer__check_builtin_arity(TyperCtx* tc, AstNode* node, uint16_t hid
     { HEAD_TRANSFORM,   "transform",  2,  2 },
     { HEAD_FILTER,      "filter",     2,  2 },
     { HEAD_TRY,         "try",        3,  3 },
+    { HEAD_DECIMAL,     "decimal",    1,  2 },
+    { HEAD_DECIMAL64,   "decimal64",  1,  2 },
+    { HEAD_DECIMAL128,  "decimal128", 1,  2 },
+    { HEAD_DECIMAL_Q,   "decimal?",   1,  1 },
+    { HEAD_DEC_SCALE,   "dec-scale",  1,  1 },
+    { HEAD_DEC_WIDTH,   "dec-width",  1,  1 },
+    { HEAD_DEC_UNSCALED,"dec-unscaled",1, 1 },
+    { HEAD_DEC_BYTES,   "dec-bytes",  1,  1 },
+    { HEAD_DEC_ADD,     "dec-add",    2,  2 },
+    { HEAD_DEC_SUB,     "dec-sub",    2,  2 },
+    { HEAD_DEC_MUL,     "dec-mul",    2,  2 },
+    { HEAD_DEC_DIV,     "dec-div",    2,  3 },
+    { HEAD_DEC_CMP,     "dec-cmp",    2,  2 },
   };
   for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
     if (table[i].hid != hid) continue;

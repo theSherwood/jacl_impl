@@ -7,6 +7,7 @@
 #include "builtins.c"
 #include "bigint.c"     /* after builtins.c: uses jacl_int_result / jacl_wide_bits */
 #include "flatbuf.c"
+#include "decimal.c"    /* after flatbuf.c/bigint.c: exact fixed-point Decimal64/128 (#387) */
 #include "flat_v2.c"
 #include "closure.c"
 #include "fiber.c"

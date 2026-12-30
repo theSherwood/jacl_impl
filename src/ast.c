@@ -228,6 +228,11 @@ typedef enum {
   HEAD_PORTABLE, HEAD_RUN_PORTABLE, HEAD_QUERY_IR,
   HEAD_RESOLVE_PIN, HEAD_USE_PIN, HEAD_ISOLATED,
 
+  /* Exact fixed-point Decimal64(S) and Decimal128(S) (#387) */
+  HEAD_DECIMAL, HEAD_DECIMAL64, HEAD_DECIMAL128, HEAD_DECIMAL_Q,
+  HEAD_DEC_SCALE, HEAD_DEC_WIDTH, HEAD_DEC_UNSCALED, HEAD_DEC_BYTES,
+  HEAD_DEC_ADD, HEAD_DEC_SUB, HEAD_DEC_MUL, HEAD_DEC_DIV, HEAD_DEC_CMP,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint16_t */
 } HeadId;
 
@@ -374,6 +379,12 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "secret?", 7) == 0) return HEAD_SECRET_Q;
       if (memcmp(s, "alignof", 7) == 0) return HEAD_ALIGNOF;
       if (memcmp(s, "use-pin", 7) == 0) return HEAD_USE_PIN;
+      if (memcmp(s, "decimal", 7) == 0) return HEAD_DECIMAL;
+      if (memcmp(s, "dec-add", 7) == 0) return HEAD_DEC_ADD;
+      if (memcmp(s, "dec-sub", 7) == 0) return HEAD_DEC_SUB;
+      if (memcmp(s, "dec-mul", 7) == 0) return HEAD_DEC_MUL;
+      if (memcmp(s, "dec-div", 7) == 0) return HEAD_DEC_DIV;
+      if (memcmp(s, "dec-cmp", 7) == 0) return HEAD_DEC_CMP;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -404,6 +415,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "portable", 8) == 0) return HEAD_PORTABLE;
       if (memcmp(s, "query-ir", 8) == 0) return HEAD_QUERY_IR;
       if (memcmp(s, "isolated", 8) == 0) return HEAD_ISOLATED;
+      if (memcmp(s, "decimal?", 8) == 0) return HEAD_DECIMAL_Q;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -436,6 +448,10 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "schema-of", 9) == 0) return HEAD_SCHEMA_OF;
       if (memcmp(s, "conn-send", 9) == 0) return HEAD_CONN_SEND;
       if (memcmp(s, "conn-recv", 9) == 0) return HEAD_CONN_RECV;
+      if (memcmp(s, "decimal64", 9) == 0) return HEAD_DECIMAL64;
+      if (memcmp(s, "dec-scale", 9) == 0) return HEAD_DEC_SCALE;
+      if (memcmp(s, "dec-width", 9) == 0) return HEAD_DEC_WIDTH;
+      if (memcmp(s, "dec-bytes", 9) == 0) return HEAD_DEC_BYTES;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -460,6 +476,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "mount-read", 10) == 0) return HEAD_MOUNT_READ;
       if (memcmp(s, "conn-serve", 10) == 0) return HEAD_CONN_SERVE;
       if (memcmp(s, "conn-close", 10) == 0) return HEAD_CONN_CLOSE;
+      if (memcmp(s, "decimal128", 10) == 0) return HEAD_DECIMAL128;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -500,6 +517,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "tui-password", 12) == 0) return HEAD_TUI_PASSWORD;
       if (memcmp(s, "taint-origin", 12) == 0) return HEAD_TAINT_ORIGIN;
       if (memcmp(s, "run-portable", 12) == 0) return HEAD_RUN_PORTABLE;
+      if (memcmp(s, "dec-unscaled", 12) == 0) return HEAD_DEC_UNSCALED;
       return HEAD_NONE;
     case 13:
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
