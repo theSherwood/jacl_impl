@@ -917,6 +917,15 @@ static int repl_builtin_arity(uint16_t hid, int *min_out, int *max_out) {
       *min_out = 1; *max_out = 1; return 1;
     case HEAD_ISOLATED:
       *min_out = 1; *max_out = 3; return 1;
+    case HEAD_DECIMAL: case HEAD_DECIMAL64: case HEAD_DECIMAL128:
+      *min_out = 1; *max_out = 2; return 1;
+    case HEAD_DECIMAL_Q: case HEAD_DEC_SCALE: case HEAD_DEC_WIDTH:
+    case HEAD_DEC_UNSCALED: case HEAD_DEC_BYTES:
+      *min_out = 1; *max_out = 1; return 1;
+    case HEAD_DEC_ADD: case HEAD_DEC_SUB: case HEAD_DEC_MUL: case HEAD_DEC_CMP:
+      *min_out = 2; *max_out = 2; return 1;
+    case HEAD_DEC_DIV:
+      *min_out = 2; *max_out = 3; return 1;
     default:
       return 0;
   }

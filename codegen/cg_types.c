@@ -1416,6 +1416,23 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint16_t hid, int *
       {HEAD_CLEAR_SECRET,"jacl_clear_secret_v2",2},
       {HEAD_SECRET_Q,   "jacl_is_secret_v",1},
       {HEAD_SECRET_ORIGIN,"jacl_secret_origin_v",1},
+      {HEAD_DECIMAL,      "jacl_decimal1",     1},
+      {HEAD_DECIMAL,      "jacl_decimal",      2},
+      {HEAD_DECIMAL64,    "jacl_decimal64_1",  1},
+      {HEAD_DECIMAL64,    "jacl_decimal64",    2},
+      {HEAD_DECIMAL128,   "jacl_decimal128_1", 1},
+      {HEAD_DECIMAL128,   "jacl_decimal128",   2},
+      {HEAD_DECIMAL_Q,    "jacl_is_decimal",   1},
+      {HEAD_DEC_SCALE,    "jacl_dec_scale",    1},
+      {HEAD_DEC_WIDTH,    "jacl_dec_width",    1},
+      {HEAD_DEC_UNSCALED, "jacl_dec_unscaled", 1},
+      {HEAD_DEC_BYTES,    "jacl_dec_bytes",    1},
+      {HEAD_DEC_ADD,      "jacl_dec_add",      2},
+      {HEAD_DEC_SUB,      "jacl_dec_sub",      2},
+      {HEAD_DEC_MUL,      "jacl_dec_mul",      2},
+      {HEAD_DEC_DIV,      "jacl_dec_div2",     2},
+      {HEAD_DEC_DIV,      "jacl_dec_div",      3},
+      {HEAD_DEC_CMP,      "jacl_dec_cmp",      2},
     };
     /* Stamped-element static check: [arr-push $a LIT] against a typed binding. */
     if ((HeadId)hid == HEAD_ARR_PUSH && node->data.command.arg_count == 2 &&

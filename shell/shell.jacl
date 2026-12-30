@@ -180,7 +180,7 @@ proc words {line} {
 }
 
 ## Core keywords and builtins offered alongside compiled env symbols in completion.
-def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "portable" "run-portable" "query-ir" "resolve-pin" "use-pin" "isolated" "jobs" "fg" "bg" "kill" "quit"]
+def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "portable" "run-portable" "query-ir" "resolve-pin" "use-pin" "isolated" "decimal" "decimal64" "decimal128" "decimal?" "dec-scale" "dec-width" "dec-unscaled" "dec-bytes" "dec-add" "dec-sub" "dec-mul" "dec-div" "dec-cmp" "jobs" "fg" "bg" "kill" "quit"]
 
 ## Builtin $ctx field names offered for `$$` completion (#369).
 def ctx-fields [vec "out" "in" "store" "mount" "vault" "pane" "env" "pwd" "clock" "entropy" "fs" "exec" "bin" "resolver" "line_fuel" "line_mem"]
