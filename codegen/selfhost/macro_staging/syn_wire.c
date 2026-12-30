@@ -5,13 +5,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* v4: the argument wire leads with the call's position and a (line, col) per position handle
- * (for `syntax-pos`), and an error result names the node it is about. v3: every node carries
- * a position handle, every expression node kind crosses, and the result wire leads with a
- * status byte. v2 widened AST_LIT_INT from 4 bytes to 8 (jacl #113). Both ends of this wire
- * are built from these sources in-tree, so there is no old-reader compatibility to keep — but
- * any prebuilt `.temen` that embeds the codec has to be rebuilt. Keep in step with syn_rt.c. */
-#define SYNW_VERSION 4
+/* v5: widen HeadId from 1 byte to 2 bytes (jacl #386). v4: the argument wire leads with the
+ * call's position and a (line, col) per position handle (for `syntax-pos`), and an error result
+ * names the node it is about. v3: every node carries a position handle, every expression node
+ * kind crosses, and the result wire leads with a status byte. v2 widened AST_LIT_INT from 4 bytes
+ * to 8 (jacl #113). Both ends of this wire are built from these sources in-tree, so there is no
+ * old-reader compatibility to keep — but any prebuilt `.temen` that embeds the codec has to be
+ * rebuilt. Keep in step with syn_rt.c. */
+#define SYNW_VERSION 5
 
 /* The frontend's head-id table (via the unity driver, as codegen.c uses it): a command the macro
  * built with `make-syntax` comes back with no head id, and codegen dispatches on it. */
@@ -62,6 +63,7 @@ static void w_need(W *w, size_t n) {
   }
 }
 static void w_u8(W *w, unsigned v) { w_need(w, 1); if (w->err) return; w->buf[w->len++] = (unsigned char)v; }
+static void w_u16(W *w, uint16_t v) { w_need(w, 2); if (w->err) return; memcpy(w->buf + w->len, &v, 2); w->len += 2; }
 static void w_u32(W *w, uint32_t v) { w_need(w, 4); if (w->err) return; memcpy(w->buf + w->len, &v, 4); w->len += 4; }
 static void w_u64(W *w, uint64_t v) { w_need(w, 8); if (w->err) return; memcpy(w->buf + w->len, &v, 8); w->len += 8; }
 static void w_str(W *w, const char *s, uint32_t n) { w_u32(w, n); w_need(w, n); if (w->err) return; if (n) memcpy(w->buf + w->len, s, n); w->len += n; }
@@ -121,7 +123,7 @@ static void w_node(W *w, AstNode *n) {
     case AST_LIT_STRING: w_str(w, n->data.lit_string.value, n->data.lit_string.length); break;
     case AST_VAR_REF:    w_str(w, n->data.var_ref.name, n->data.var_ref.length); break;
     case AST_COMMAND:
-      w_u8(w, n->data.command.head_id);
+      w_u16(w, n->data.command.head_id);
       w_opt(w, n->data.command.head);
       w_nodes(w, n->data.command.args, n->data.command.arg_count);
       break;
@@ -141,7 +143,7 @@ static void w_node(W *w, AstNode *n) {
     case AST_RETURN:           w_opt(w, n->data.return_stmt.value); break;
     case AST_CONTINUE:         break;
     case AST_SHELL_CMD:
-      w_u8(w, n->data.shell_cmd.head_id);
+      w_u16(w, n->data.shell_cmd.head_id);
       w_u8(w, (unsigned)((n->data.shell_cmd.background ? 1u : 0u) | (n->data.shell_cmd.stream ? 2u : 0u)));
       w_node(w, n->data.shell_cmd.head);
       w_nodes(w, n->data.shell_cmd.args, n->data.shell_cmd.arg_count);
@@ -197,6 +199,7 @@ unsigned char *synw_encode_args(MacroEntry *entry, AstNode *call, size_t *out_le
 typedef struct { const unsigned char *buf; size_t len, pos; int err; arena_t *arena; SynwCall *call; } R;
 
 static unsigned r_u8(R *r) { if (r->err || r->pos + 1 > r->len) { r->err = 1; return 0; } return r->buf[r->pos++]; }
+static uint16_t r_u16(R *r) { if (r->err || r->pos + 2 > r->len) { r->err = 1; return 0; } uint16_t v; memcpy(&v, r->buf + r->pos, 2); r->pos += 2; return v; }
 static uint32_t r_u32(R *r) { if (r->err || r->pos + 4 > r->len) { r->err = 1; return 0; } uint32_t v; memcpy(&v, r->buf + r->pos, 4); r->pos += 4; return v; }
 static uint64_t r_u64(R *r) { if (r->err || r->pos + 8 > r->len) { r->err = 1; return 0; } uint64_t v; memcpy(&v, r->buf + r->pos, 8); r->pos += 8; return v; }
 static const char *r_str(R *r, uint32_t *out_n) {
@@ -284,13 +287,13 @@ static AstNode *r_node(R *r) {
       if (!r->err) r_name_gensym(r, n, handle);
       break;
     case AST_COMMAND:
-      n->data.command.head_id = (uint8_t)r_u8(r);
+      n->data.command.head_id = r_u16(r);
       n->data.command.head = r_opt(r);
       n->data.command.args = r_nodes(r, &n->data.command.arg_count);
       /* A command the macro built with `make-syntax` carries no head id; give it the one the
        * parser would have, so `[make-syntax "command" if …]` is an `if`. */
       if (!r->err && handle == 0 && n->data.command.head_id == HEAD_NONE)
-        n->data.command.head_id = (uint8_t)jacl_compute_head_id_bridge(n->data.command.head);
+        n->data.command.head_id = (uint16_t)jacl_compute_head_id_bridge(n->data.command.head);
       break;
     case AST_BLOCK:
       n->data.block.trailing_semi = r_u8(r) ? true : false;
@@ -308,7 +311,7 @@ static AstNode *r_node(R *r) {
     case AST_RETURN:           n->data.return_stmt.value = r_opt(r); break;
     case AST_CONTINUE:         break;
     case AST_SHELL_CMD: {
-      n->data.shell_cmd.head_id = (uint8_t)r_u8(r);
+      n->data.shell_cmd.head_id = r_u16(r);
       unsigned bits = r_u8(r);
       n->data.shell_cmd.background = (bits & 1u) ? 1 : 0;
       n->data.shell_cmd.stream = (bits & 2u) ? 1 : 0;

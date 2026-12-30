@@ -213,7 +213,7 @@ static int expr_flat_sdef(Cx *cx, AstNode *n) {
       if (cx->sdefs[i].tidx == n->inferred_struct_idx) { sidx = i; break; }
   }
   if (sidx < 0 && n->type == AST_COMMAND) {
-    uint8_t hid = n->data.command.head_id;
+    uint16_t hid = n->data.command.head_id;
     AstNode *hd = n->data.command.head;
     if ((hid == HEAD_UNBOX || hid == HEAD_FRAME_VIEW) && n->data.command.arg_count == 2 &&
         n->data.command.args[0]->type == AST_LIT_STRING) {
@@ -639,7 +639,7 @@ static int cg_sizeof_alignof_node(Cx *cx, AstNode *node, uint32_t *out_val) {
  * and each is called exactly once — at -O2 clang would inline it straight back and undo the
  * split (measured: without this the caller's estimated emitted size barely moves). */
 __attribute__((noinline))
-static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *handled) {
+static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint16_t hid, int *handled) {
   *handled = 1;
   /* Struct constructor `[Point x 1 y 2]` — named (field value) pairs; declared
    * fields not given stay zero-initialized. */
@@ -1549,16 +1549,14 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, BI[bi].fn, a, (int)BI[bi].arity + 1);
     }
   }
-  /* #374: `[portable {captures} [caps] {body}]`, `[run-portable ...]`, `[query-ir $fields {pred} [limit]]`,
-   * `[resolve-pin ...]`, `[use-pin ...]` — matched by head name when hid == HEAD_NONE. */
-  if (hid == HEAD_NONE && node->data.command.head &&
-      node->data.command.head->type == AST_LIT_STRING) {
-    const char *hn = node->data.command.head->data.lit_string.value;
-    uint32_t hl = node->data.command.head->data.lit_string.length;
+  /* #374 / #375 / #386: `[portable ...]`, `[run-portable ...]`, `[query-ir ...]`,
+   * `[resolve-pin ...]`, `[use-pin ...]`, `[isolated ...]` — dispatched by HeadId. */
+  if (hid == HEAD_PORTABLE || hid == HEAD_RUN_PORTABLE || hid == HEAD_RESOLVE_PIN ||
+      hid == HEAD_USE_PIN || hid == HEAD_ISOLATED || hid == HEAD_QUERY_IR) {
     uint32_t argc = node->data.command.arg_count;
     AstNode **args = node->data.command.args;
 
-    if (hl == 8 && memcmp(hn, "portable", 8) == 0 && argc >= 2 && argc <= 3) {
+    if (hid == HEAD_PORTABLE && argc >= 2 && argc <= 3) {
       /* Extract capture names from args[0] and build captures map [map "x" $x ...]. */
       const char *cnames[64];
       uint32_t clens[64];
@@ -1666,7 +1664,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, "jacl_portable_new", a, 4);
     }
 
-    if (hl == 12 && memcmp(hn, "run-portable", 12) == 0 && argc >= 2 && argc <= 4) {
+    if (hid == HEAD_RUN_PORTABLE && argc >= 2 && argc <= 4) {
       int pm = pin_mark(cx);
       for (uint32_t i = 0; i < argc; i++) {
         IrVal v = compile_expr(cx, args[i]);
@@ -1683,21 +1681,21 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, "jacl_run_portable", a, 5);
     }
 
-    if (hl == 11 && memcmp(hn, "resolve-pin", 11) == 0 && argc == 1) {
+    if (hid == HEAD_RESOLVE_PIN && argc == 1) {
       IrVal s = compile_expr(cx, args[0]);
       if (cx->failed) return 0;
       IrVal a[] = {cx->sp, s};
       return emit_rt_call(cx, "jacl_resolve_pin", a, 2);
     }
 
-    if (hl == 7 && memcmp(hn, "use-pin", 7) == 0 && argc == 1) {
+    if (hid == HEAD_USE_PIN && argc == 1) {
       IrVal s = compile_expr(cx, args[0]);
       if (cx->failed) return 0;
       IrVal a[] = {cx->sp, s};
       return emit_rt_call(cx, "jacl_use_pin", a, 2);
     }
 
-    if (hl == 8 && memcmp(hn, "isolated", 8) == 0 && argc >= 1 && argc <= 3) {
+    if (hid == HEAD_ISOLATED && argc >= 1 && argc <= 3) {
       /* #375: `[isolated {expr} [fuel [mem]]]` evaluates expr inside a one-shot budgeted child
        * vat (or isolated child task outside vats), returning its value or catchable trap error. */
       IrVal src_v;
@@ -1724,7 +1722,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
       return emit_rt_call(cx, "jacl_isolated_eval", ia, 4);
     }
 
-    if (hl == 8 && memcmp(hn, "query-ir", 8) == 0 && argc >= 2 && argc <= 3) {
+    if (hid == HEAD_QUERY_IR && argc >= 2 && argc <= 3) {
       /* Lower `[query-ir $fields { pred } [limit]]` to a canonical unir-fs-vat/query.usc map. */
       IrVal fields_v = compile_expr(cx, args[0]);
       if (cx->failed) return 0;
@@ -1780,7 +1778,7 @@ static IrVal compile_cmd_struct_forms(Cx *cx, AstNode *node, uint8_t hid, int *h
         /* Check unary / binary query.usc operators. */
         int unary_op = -1, bin_op = -1;
         if (cur->type == AST_COMMAND) {
-          uint8_t chid = cur->data.command.head_id;
+          uint16_t chid = cur->data.command.head_id;
           AstNode *ch = cur->data.command.head;
           const char *cn = (ch && ch->type == AST_LIT_STRING) ? ch->data.lit_string.value : NULL;
           uint32_t cl2 = (ch && ch->type == AST_LIT_STRING) ? ch->data.lit_string.length : 0;

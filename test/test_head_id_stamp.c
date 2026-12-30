@@ -19,6 +19,12 @@ static HeadId expected_for(const char* s, uint32_t len) {
   if (len == 2 && memcmp(s, "==", 2) == 0) return HEAD_EQ_EQ;
   if (len == 5 && memcmp(s, "print", 5) == 0) return HEAD_PRINT;
   if (len == 6 && memcmp(s, "return", 6) == 0) return HEAD_RETURN;
+  if (len == 8 && memcmp(s, "portable", 8) == 0) return HEAD_PORTABLE;
+  if (len == 12 && memcmp(s, "run-portable", 12) == 0) return HEAD_RUN_PORTABLE;
+  if (len == 8 && memcmp(s, "query-ir", 8) == 0) return HEAD_QUERY_IR;
+  if (len == 11 && memcmp(s, "resolve-pin", 11) == 0) return HEAD_RESOLVE_PIN;
+  if (len == 7 && memcmp(s, "use-pin", 7) == 0) return HEAD_USE_PIN;
+  if (len == 8 && memcmp(s, "isolated", 8) == 0) return HEAD_ISOLATED;
   return HEAD_NONE;
 }
 
@@ -65,7 +71,18 @@ int main(void) {
     "def v [vec 1 2 3]\n"
     "def y [+ 1 2]\n"
     "while [== $x 1] { def z [vec-get $v 0] }\n"
-    "proc f {a b} { def r [+ $a $b]; return $r }\n";
+    "proc f {a b} { def r [+ $a $b]; return $r }\n"
+    "def p [portable {x} { + $x 1 }]\n"
+    "def rp [run-portable $p 1]\n"
+    "def q [query-ir [map] { == 1 1 }]\n"
+    "def pin [resolve-pin \"@foo\"]\n"
+    "def up [use-pin \"#blake3:0\"]\n"
+    "def iso [isolated { + 1 2 }]\n";
+
+  if (HEAD_ID_COUNT <= 256) {
+    fprintf(stderr, "FAIL: expected HEAD_ID_COUNT > 256 to exercise uint16_t HeadId\n");
+    return 1;
+  }
 
   arena_t arena = {0};
   LexResult lex = lexer_lex(src, &arena);

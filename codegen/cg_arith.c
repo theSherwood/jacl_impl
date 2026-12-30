@@ -56,7 +56,7 @@ static void ovf_mark(Cx *cx, int ovf_slot, IrVal bad) {
 /* True when `[op …]` can be lowered to native i32 arithmetic (typer proved i32). */
 static int i32_arith(AstNode *node) {
   if (node->type != AST_COMMAND || node->inferred_type != TYPE_I32) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   return hid == HEAD_PLUS || hid == HEAD_MINUS || hid == HEAD_STAR ||
          hid == HEAD_PLUS_PCT || hid == HEAD_MINUS_PCT || hid == HEAD_STAR_PCT ||
          hid == HEAD_SLASH || hid == HEAD_PERCENT;
@@ -64,9 +64,9 @@ static int i32_arith(AstNode *node) {
 /* Division and remainder need the domain cases handled *before* the native op runs: a zero
  * divisor, and `INT32_MIN / -1` whose true quotient is not an i32. Both would trap the host,
  * so neither can simply be computed and checked afterwards. */
-static int i32_divrem(uint8_t hid) { return hid == HEAD_SLASH || hid == HEAD_PERCENT; }
+static int i32_divrem(uint16_t hid) { return hid == HEAD_SLASH || hid == HEAD_PERCENT; }
 /* Does this typed head wrap by definition (`+% -% *%`)? Then no overflow check. */
-static int i32_arith_wraps(uint8_t hid) {
+static int i32_arith_wraps(uint16_t hid) {
   return hid == HEAD_PLUS_PCT || hid == HEAD_MINUS_PCT || hid == HEAD_STAR_PCT;
 }
 /* Can lowering `node` leave the current block? Literals and variable reads cannot (a read is
@@ -164,7 +164,7 @@ static IrVal compile_i32(Cx *cx, AstNode *node, int ovf_slot) {
     }
   }
   if (i32_arith(node)) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     int wraps = i32_arith_wraps(hid);
     int divrem = i32_divrem(hid);
     IrBinOp op = (hid == HEAD_PLUS || hid == HEAD_PLUS_PCT) ? IRB_ADD
@@ -239,7 +239,7 @@ static void emit_error_branch_if(Cx *cx, IrVal truth, IrVal errv);   /* fwd */
 static IrVal emit_is_error_bit(Cx *cx, IrVal v);                     /* fwd */
 static int i64_arith(AstNode *node) {
   if (node->type != AST_COMMAND || node->inferred_type != TYPE_I64) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   return hid == HEAD_PLUS || hid == HEAD_MINUS || hid == HEAD_STAR ||
          hid == HEAD_PLUS_PCT || hid == HEAD_MINUS_PCT || hid == HEAD_STAR_PCT ||
          hid == HEAD_SLASH || hid == HEAD_PERCENT;
@@ -341,7 +341,7 @@ static IrVal compile_raw_i64(Cx *cx, AstNode *node, int ovf_slot) {
     }
   }
   if (i64_arith(node)) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     int wraps = i32_arith_wraps(hid);
     int divrem = i32_divrem(hid);
     IrBinOp op = (hid == HEAD_PLUS || hid == HEAD_PLUS_PCT) ? IRB_ADD
@@ -457,7 +457,7 @@ static IrVal compile_i64_tree(Cx *cx, AstNode *node) {
 static int uint_arith(AstNode *node, int bits) {
   if (node->type != AST_COMMAND) return 0;
   if (node->inferred_type != (bits == 32 ? TYPE_U32 : TYPE_U64)) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   return hid == HEAD_PLUS || hid == HEAD_MINUS || hid == HEAD_STAR ||
          hid == HEAD_PLUS_PCT || hid == HEAD_MINUS_PCT || hid == HEAD_STAR_PCT ||
          hid == HEAD_SLASH || hid == HEAD_PERCENT;
@@ -597,7 +597,7 @@ static IrVal compile_uint(Cx *cx, AstNode *node, int bits, int ovf_slot) {
     }
   }
   if (uint_arith(node, bits)) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     int wraps = i32_arith_wraps(hid);
     int divrem = i32_divrem(hid);
     IrBinOp op = (hid == HEAD_PLUS || hid == HEAD_PLUS_PCT) ? IRB_ADD
@@ -793,7 +793,7 @@ static Proc *tail_call_proc(Cx *cx, AstNode *node) {
 static int typed_cmp_width(AstNode *node, int *uns) {
   *uns = 0;
   if (node->type != AST_COMMAND || node->data.command.arg_count != 2) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   if (hid != HEAD_LT && hid != HEAD_LE && hid != HEAD_GT && hid != HEAD_GE &&
       hid != HEAD_EQ_EQ && hid != HEAD_BANG_EQ) return 0;
   uint8_t a = node->data.command.args[0]->inferred_type;
@@ -805,7 +805,7 @@ static int typed_cmp_width(AstNode *node, int *uns) {
 
 /* `==` and `!=` are bitwise, so they are the same op either way; only the four orderings
  * split. */
-static IrCmpOp typed_cmp_op(uint8_t hid, int uns) {
+static IrCmpOp typed_cmp_op(uint16_t hid, int uns) {
   switch (hid) {
     case HEAD_LT: return uns ? IRB_LT_U : IRB_LT_S;
     case HEAD_LE: return uns ? IRB_LE_U : IRB_LE_S;
@@ -852,7 +852,7 @@ static int float_arith(AstNode *node, int *is_f64) {
   if (node->type != AST_COMMAND) return 0;
   uint8_t t = node->inferred_type;
   if (t != TYPE_F32 && t != TYPE_F64) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   if (hid == HEAD_MINUS && node->data.command.arg_count == 1) {
     *is_f64 = (t == TYPE_F64);
     return 1;
@@ -865,7 +865,7 @@ static int float_arith(AstNode *node, int *is_f64) {
 
 static int float_cmp_width(AstNode *node) {
   if (node->type != AST_COMMAND || node->data.command.arg_count != 2) return 0;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   if (hid != HEAD_LT && hid != HEAD_LE && hid != HEAD_GT && hid != HEAD_GE &&
       hid != HEAD_EQ_EQ && hid != HEAD_BANG_EQ) return 0;
   uint8_t a = node->data.command.args[0]->inferred_type;
@@ -927,7 +927,7 @@ static IrVal compile_float_val(Cx *cx, AstNode *node, int is_f64) {
   }
   int sub_f64 = 0;
   if (float_arith(node, &sub_f64) && sub_f64 == is_f64) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     uint32_t argc = node->data.command.arg_count;
     AstNode **args = node->data.command.args;
     if (hid == HEAD_MINUS && argc == 1) {
@@ -1012,7 +1012,7 @@ static IrVal compile_float_tree(Cx *cx, AstNode *node, int is_f64) {
 
 static IrVal compile_float_cmp(Cx *cx, AstNode *node, int is_f64) {
   AstNode **args = node->data.command.args;
-  uint8_t hid = node->data.command.head_id;
+  uint16_t hid = node->data.command.head_id;
   IrFloatCmpOp fop = hid == HEAD_LT ? IRB_FLT : hid == HEAD_LE ? IRB_FLE
                    : hid == HEAD_GT ? IRB_FGT : hid == HEAD_GE ? IRB_FGE
                    : hid == HEAD_EQ_EQ ? IRB_FEQ : IRB_FNE;

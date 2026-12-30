@@ -25,7 +25,7 @@ static int64_t jaclval_i32(int32_t x) {
 
 /* Runtime function for a binary operator head, or NULL. Arithmetic folds for >2
  * args; comparisons are used binary (in conditions). */
-static const char *binary_runtime_fn(uint8_t head_id) {
+static const char *binary_runtime_fn(uint16_t head_id) {
   switch (head_id) {
     case HEAD_PLUS:    return "jacl_add";
     case HEAD_PLUS_PCT:  return "jacl_wrap_add";
@@ -743,7 +743,7 @@ static void scan_top_globals(Cx *cx, AstNode **nodes, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
     AstNode *n = nodes[i];
     if (n->type != AST_COMMAND) continue;
-    uint8_t hid = n->data.command.head_id;
+    uint16_t hid = n->data.command.head_id;
     if (hid != HEAD_DEF && hid != HEAD_MUT) continue;
     AstNode **a = n->data.command.args; uint32_t ac = n->data.command.arg_count;
     if (ac < 2) continue;
@@ -1225,7 +1225,7 @@ static IrVal compile_expr_node(Cx *cx, AstNode *node) {
     }
 
     case AST_COMMAND: {
-      uint8_t hid = node->data.command.head_id;
+      uint16_t hid = node->data.command.head_id;
 
       /* Pipe `[| LHS RHS]` threads the LHS result as the first argument of the RHS command
        * (`[| L [f a]]` → `[f L a]`; `[| L val]` → `[val L]`) — so `!cmd | write-file path`
@@ -1464,7 +1464,7 @@ static void compile_tail(Cx *cx, AstNode *node) {
   }
 
   if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     if (hid == HEAD_IF) { compile_if_tail(cx, node->data.command.args, node->data.command.arg_count, 0); return; }
     /* A tail-position proc call becomes a real tail call. A user proc name may
      * collide with a builtin head id (e.g. `count`), so match by the proc table, not
@@ -1533,7 +1533,7 @@ static void compile_tail(Cx *cx, AstNode *node) {
 static int contains_yield(AstNode *node) {
   if (!node) return 0;
   if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     if (hid == HEAD_YIELD) return 1;
     if (hid == HEAD_PROC) return 0;
     AstNode *h = node->data.command.head;
@@ -1564,7 +1564,7 @@ static int is_proc_def(AstNode *n) {
 static int node_uses_concurrency(AstNode *node) {
   if (!node) return 0;
   if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     if (hid == HEAD_SPAWN || hid == HEAD_AWAIT || hid == HEAD_PARALLEL ||
         hid == HEAD_RACE || hid == HEAD_YIELD || hid == HEAD_SLEEP ||
         hid == HEAD_CANCEL || hid == HEAD_SUSPEND || hid == HEAD_RESUME ||

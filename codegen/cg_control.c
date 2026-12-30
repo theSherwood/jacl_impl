@@ -24,7 +24,7 @@ static void collect_bound(AstNode *node, const char **ns, uint32_t *ls, int *n) 
   } else if (node->type == AST_RETURN) {
     if (node->data.return_stmt.value) collect_bound(node->data.return_stmt.value, ns, ls, n);
   } else if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     AstNode **args = node->data.command.args; uint32_t argc = node->data.command.arg_count;
     /* def/mut/for introduce bindings; `set` only mutates an existing one (so it does
      * not make the name closure-local — a `set` on a captured var still captures). */
@@ -259,7 +259,7 @@ static void capset_scan(Cx *cx, AstNode *node) {
     return;
   }
   if (node->type == AST_COMMAND) {
-    uint8_t hid = node->data.command.head_id;
+    uint16_t hid = node->data.command.head_id;
     /* spawn/parallel/race run each { block } as a 0-param closure (compile_closure). Treat
      * those blocks like closure bodies here so a `mut` they capture is boxed at its
      * declaration — otherwise the capture site hits "captured mutable not boxed". */
@@ -768,7 +768,7 @@ static Proc *generator_call(Cx *cx, AstNode *n) {
  * the typedness of their source. Used to stamp the result vector with JACL_TAG_TVEC. */
 static int expr_is_typed_stream(Cx *cx, AstNode *n) {
   if (!n || n->type != AST_COMMAND) return 0;
-  uint8_t hid = n->data.command.head_id;
+  uint16_t hid = n->data.command.head_id;
   AstNode **a = n->data.command.args;
   uint32_t ac = n->data.command.arg_count;
   if (hid == HEAD_COLLECT && ac == 1) return expr_is_typed_stream(cx, a[0]);
@@ -1162,7 +1162,7 @@ static void emit_stmt_error_check(Cx *cx, IrVal v) {
  * `def e [error …]` can be inspected with error?/error-val. */
 static int stmt_is_binding(AstNode *stmt) {
   if (stmt->type != AST_COMMAND) return 0;
-  uint8_t hid = stmt->data.command.head_id;
+  uint16_t hid = stmt->data.command.head_id;
   return hid == HEAD_DEF || hid == HEAD_MUT || hid == HEAD_SET;
 }
 
