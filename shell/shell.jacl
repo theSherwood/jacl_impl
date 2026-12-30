@@ -180,7 +180,7 @@ proc words {line} {
 }
 
 ## Core keywords and builtins offered alongside compiled env symbols in completion.
-def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "jobs" "fg" "bg" "kill" "quit"]
+def core-cmds [vec "def" "mut" "set" "proc" "struct" "defmacro" "if" "elif" "else" "while" "for" "match" "return" "break" "continue" "print" "emit" "map" "vec" "concat" "slice" "length" "index" "range" "spawn" "await" "sleep" "schema" "typeof" "clock" "portable" "run-portable" "query-ir" "resolve-pin" "use-pin" "isolated" "jobs" "fg" "bg" "kill" "quit"]
 
 ## Builtin $ctx field names offered for `$$` completion (#369).
 def ctx-fields [vec "out" "in" "store" "mount" "vault" "pane" "env" "pwd" "clock" "entropy" "fs" "exec" "bin" "resolver" "line_fuel" "line_mem"]
@@ -796,6 +796,15 @@ proc list-bins {} {
 }
 
 proc main {} {
+  ## One-shot isolated child vat mode (`isolated { expr }`, #375): evaluate SRC with optional
+  ## budgets and return directly over `unir.stderr` (`jacl_stage_finish`) with zero pane/store.
+  def my-args [args]
+  if [&& [not [error? $my-args]] [>= [length $my-args] 2] [== [index $my-args 0] "__isolated"]] {
+    def isrc [index $my-args 1]
+    def ifuel [if [>= [length $my-args] 3] { [index $my-args 2] } else { -1 }]
+    def imem [if [>= [length $my-args] 4] { [index $my-args 3] } else { -1 }]
+    return [repl-eval $isrc $ifuel $imem]
+  }
   def s [service "store"]
   assert [not [error? $s]]
   ## The writer's own session, opened before the pane: the vat answers none of this program's

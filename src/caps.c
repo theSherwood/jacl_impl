@@ -691,6 +691,11 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
           caps__add_read(fp, "resolver", 8);
           return;
         }
+        if (hl == 8 && memcmp(hn, "isolated", 8) == 0) {
+          fp->uses_interpret = true;
+          fp->dynamic_caps = true;
+          return;
+        }
         if (hl == 7 && memcmp(hn, "timeout", 7) == 0) {
           caps__add_read(fp, "clock", 5);
           fp->uses_mut_state = true;

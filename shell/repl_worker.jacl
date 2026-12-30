@@ -1,0 +1,177 @@
+# mode: concurrent
+##
+## repl_worker — persistent REPL worker vat for the crash-proof 2-vat shell
+## (jacl_impl#375, theSherwood/unir#800).
+##
+## Runs as a detached child vat supervised by `shell-ui` over `shell_worker.usc`
+## (`shell/worker.requests` / `shell/worker.events`):
+##   - Holds `Jit`, the JACL compiler (`repl_guest.c`), and live cross-line session state
+##     (`repl_globals`, closures, structs, atoms) for zero-marshal REPL execution.
+##   - Holds optional `store`, `mount`, `sec/vault`, and `sys/resolver` capabilities (`$$store`,
+##     `$$mount`, `$$vault`, `$$resolver`), NEVER raw `pane` control (`SecretPrompt` stays
+##     exclusively in `shell-ui` volatile RAM, unir#682).
+##   - Handles one-shot `__isolated` child-vat evaluation for `isolated { expr }` (#375).
+##   - Any hard trap (OOB `[Ptr T]`, div-by-zero, stack overflow, hard OOM, or `unir_kill` on
+##     double `Ctrl-C`) terminates only this worker; `shell-ui` catches the exit via `unir_join`,
+##     records a trap block in `~shell/transcript`, respawns a fresh worker via Stage 4 PIC, and
+##     sends `ReloadBootstrap` (`~shell/commands` + `profile`).
+##
+
+ctx dyn store $nil
+ctx dyn mount $nil
+ctx dyn vault $nil
+ctx dyn resolver $nil
+ctx dyn line_fuel 0
+ctx dyn line_mem 0
+
+proc now-ns {} {
+  def c [clock]
+  if [error? $c] { 0 } else { $c }
+}
+
+proc list-bins {} {
+  def bm [bins]
+  if [error? $bm] { [vec] } else { [map-keys $bm] }
+}
+
+proc starts-with-str? {s, pfx} {
+  def n [length $pfx]
+  if [< [length $s] $n] { $false } else { [== [slice $s 0 $n] $pfx] }
+}
+
+proc compute-worker-complete {line, cursor, env-items, bin-names} {
+  def llen [length $line]
+  def cur [if [> $cursor $llen] { $llen } else { $cursor }]
+  mut start $cur
+  while [&& [> $start 0] [!= [index $line [- $start 1]] " "] [!= [index $line [- $start 1]] "["] [!= [index $line [- $start 1]] "{"] [!= [index $line [- $start 1]] ";"] [!= [index $line [- $start 1]] "\n"]] {
+    set start [- $start 1]
+  }
+  def prefix [slice $line $start $cur]
+  mut cands [vec]
+  if [> [length $prefix] 0] {
+    for $env-items item {
+      if [&& [== [typeof $item] "map"] [map-has $item "name"]] {
+        def nm [map-get $item "name"]
+        if [starts-with-str? $nm $prefix] { set cands [vec-push $cands $nm] }
+      }
+    }
+    for $bin-names bn {
+      if [starts-with-str? $bn $prefix] { set cands [vec-push $cands $bn] }
+    }
+  }
+  map "start" $start "len" [- $cur $start] "candidates" $cands
+}
+
+proc main {} {
+  ## One-shot isolated child vat mode (`isolated { expr }`, #375).
+  def my-args [args]
+  if [&& [not [error? $my-args]] [>= [length $my-args] 2] [== [index $my-args 0] "__isolated"]] {
+    def isrc [index $my-args 1]
+    def ifuel [if [>= [length $my-args] 3] { [index $my-args 2] } else { -1 }]
+    def imem [if [>= [length $my-args] 4] { [index $my-args 3] } else { -1 }]
+    return [repl-eval $isrc $ifuel $imem]
+  }
+
+  ## Connect to the `shell-ui` supervisor over `shell/worker` (`shell_worker.usc`).
+  ## Notice: `pane` is intentionally never opened here (unir#682, unir#800).
+  def w [service "shell/worker" "n"]
+  assert [not [error? $w]]
+
+  def ssvc [service "store"]
+  def store [if [error? $ssvc] { $nil } else { $ssvc }]
+  def msvc [service "mount"]
+  def mount [if [error? $msvc] { $nil } else { $msvc }]
+  def vsvc [service "sec/vault"]
+  def vault [if [error? $vsvc] { $nil } else { $vsvc }]
+  def rsvc [service "sys/resolver"]
+  def resolver [if [error? $rsvc] { $nil } else { $rsvc }]
+  def lfuel [atom -1]
+  def lmem [atom -1]
+  def bin-names [list-bins]
+
+  ## Declare dynamic capability fields for every evaluated REPL line.
+  assert [not [error? [repl-eval "ctx dyn store \$nil; ctx dyn mount \$nil; ctx dyn vault \$nil; ctx dyn resolver \$nil"]]]
+
+  ## Announce worker ready to `shell-ui`.
+  service-send $w [map "events" "Ready"]
+
+  def jobs [atom [map]]
+  mut running $true
+  while $running {
+    ## Reap finished job tasks and report `EvalDone` back to `shell-ui`.
+    for [map-keys [deref $jobs]] jid {
+      def j [map-get [deref $jobs] $jid]
+      if [done? [map-get $j "f"]] {
+        def v [await [map-get $j "f"]]
+        def dur [- [now-ns] [map-get $j "t0"]]
+        if [error? $v] {
+          def why [to-string [error-val $v]]
+          def is-can [== $why "cancelled"]
+          service-send $w [map "events" [map "EvalDone" [map "job_id" $jid "ok" $false "cancelled" $is-can "value_type" "error" "summary" $why "duration_ns" $dur]]]
+        } else {
+          def ty [typeof $v]
+          def sum [if [secret? $v] { "[secret]" } else { [to-string $v] }]
+          service-send $w [map "events" [map "EvalDone" [map "job_id" $jid "ok" $true "cancelled" $false "value_type" $ty "summary" $sum "duration_ns" $dur]]]
+        }
+        reset $jobs [map-remove [deref $jobs] $jid]
+      }
+    }
+
+    def ev [service-event $w [if [== [length [map-keys [deref $jobs]]] 0] { -1 } else { $false }]]
+    if [&& [!= $ev $nil] [not [error? $ev]] [map-has $ev "requests"]] {
+      def req [map-get $ev "requests"]
+      if [== $req "Shutdown"] {
+        set running $false
+      } elif [&& [== [typeof $req] "map"] [map-has $req "ReloadBootstrap"]] {
+        def b [map-get $req "ReloadBootstrap"]
+        def cmds [map-get $b "commands"]
+        def prof [map-get $b "profile"]
+        if [> [length $cmds] 0] {
+          with-ctx {store $store; mount $mount; vault $vault; resolver $resolver; line_fuel $lfuel; line_mem $lmem} { repl-eval $cmds }
+        }
+        if [> [length $prof] 0] {
+          with-ctx {store $store; mount $mount; vault $vault; resolver $resolver; line_fuel $lfuel; line_mem $lmem} { repl-eval $prof }
+        }
+        service-send $w [map "events" "Ready"]
+      } elif [&& [== [typeof $req] "map"] [map-has $req "Eval"]] {
+        def er [map-get $req "Eval"]
+        def jid [map-get $er "job_id"]
+        def line [map-get $er "line"]
+        def rf [map-get $er "fuel"]
+        def rm [map-get $er "mem"]
+        def t0 [now-ns]
+        def fut [with-ctx {store $store; mount $mount; vault $vault; resolver $resolver; line_fuel $lfuel; line_mem $lmem} { spawn { repl-eval $line $rf $rm } }]
+        reset $jobs [map-set [deref $jobs] $jid [map "f" $fut "t0" $t0]]
+      } elif [&& [== [typeof $req] "map"] [map-has $req "Cancel"]] {
+        def jid [map-get [map-get $req "Cancel"] "job_id"]
+        if [map-has [deref $jobs] $jid] {
+          cancel [map-get [map-get [deref $jobs] $jid] "f"]
+        }
+      } elif [&& [== [typeof $req] "map"] [map-has $req "Analyze"]] {
+        def ar [map-get $req "Analyze"]
+        def seq [map-get $ar "seq"]
+        def line [map-get $ar "line"]
+        def ana [with-ctx {store $store; mount $mount; vault $vault; resolver $resolver} { repl-analyze $line }]
+        def is-open [if [&& [not [error? $ana]] [map-has $ana "open"]] { [map-get $ana "open"] } else { $false }]
+        def diag [if [&& [not [error? $ana]] [map-has $ana "diag"]] { [map-get $ana "diag"] } else { "" }]
+        service-send $w [map "events" [map "AnalyzeResult" [map "seq" $seq "open" $is-open "diag" $diag "styles" [vec]]]]
+      } elif [&& [== [typeof $req] "map"] [map-has $req "Complete"]] {
+        def cr [map-get $req "Complete"]
+        def seq [map-get $cr "seq"]
+        def line [map-get $cr "line"]
+        def cur [map-get $cr "cursor"]
+        def env-items [repl-env]
+        def ei [if [error? $env-items] { [vec] } else { $env-items }]
+        def res [compute-worker-complete $line $cur $ei $bin-names]
+        service-send $w [map "events" [map "CompleteResult" [map "seq" $seq "start" [map-get $res "start"] "len" [map-get $res "len"] "candidates" [map-get $res "candidates"]]]]
+      }
+    } else {
+      if [> [length [map-keys [deref $jobs]]] 0] { sleep 0.002 }
+    }
+  }
+
+  for [map-keys [deref $jobs]] jid { cancel [map-get [map-get [deref $jobs] $jid] "f"] }
+  0
+}
+
+main

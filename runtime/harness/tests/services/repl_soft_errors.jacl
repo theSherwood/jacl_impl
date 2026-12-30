@@ -1,0 +1,12 @@
+## #375: soft-error containment and `isolated {}` preserve live session bindings & closures.
+print [repl-eval "def base 41; proc bump {n} { + \x24n \x24base }; def cl [\\ + \x24it \x24base]; bump 1"]
+## `assert $false` and `panic` return catchable errors without killing the REPL or poisoning globals.
+print [repl-eval "error? [assert \x24false]"]
+print [repl-eval "error? [panic \"soft-boom\"]"]
+## `isolated {}` evaluates expressions in an isolated budgeted sandbox and catches failures.
+print [repl-eval "isolated { + 20 22 }"]
+print [repl-eval "error? [isolated { assert \x24false }]"]
+print [repl-eval "error? [isolated { while \x24true { 0 } } 2000 0]"]
+print [repl-eval "error? [isolated { mut v [vec]; while \x24true { set v [vec-push \x24v \"0123456789abcdef\"] } } -1 65536]"]
+## All live bindings, procs, and closures from earlier lines survive intact.
+print [repl-eval "concat [to-string \x24base] \"|\" [to-string [bump 1]] \"|\" [to-string [cl 1]]"]
