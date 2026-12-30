@@ -519,6 +519,17 @@ JaclVal jacl_conn_send(JaclVal c, JaclVal entry, JaclVal frame);
 JaclVal jacl_conn_recv(JaclVal c);
 JaclVal jacl_conn_recv_w(JaclVal c, JaclVal wait);
 JaclVal jacl_conn_close(JaclVal c);
+JaclVal jacl_rpc_connect(JaclVal name, JaclVal schema);
+JaclVal jacl_rpc_connect_n(JaclVal name, JaclVal schema, JaclVal note);
+JaclVal jacl_rpc_serve(JaclVal name, JaclVal schema);
+JaclVal jacl_rpc_serve_n(JaclVal name, JaclVal schema, JaclVal note);
+JaclVal jacl_rpc_send(JaclVal r, JaclVal entry, JaclVal frame);
+JaclVal jacl_rpc_recv(JaclVal r);
+JaclVal jacl_rpc_recv_w(JaclVal r, JaclVal wait);
+JaclVal jacl_rpc_call(JaclVal r, JaclVal req_entry, JaclVal req_frame, JaclVal rep_entry);
+JaclVal jacl_rpc_call_w(JaclVal r, JaclVal req_entry, JaclVal req_frame, JaclVal rep_entry, JaclVal wait);
+JaclVal jacl_rpc_queued(JaclVal r);
+JaclVal jacl_rpc_close(JaclVal r);
 /* Capability namespace reflection via Temen CAP_SELF LIST/LABEL (jacl_impl#304). */
 JaclVal jacl_caps(void);                              /* [caps]: map of live named capabilities */
 JaclVal jacl_bins(void);                              /* [bins]: map of bin.<name> / bin/<name> capabilities */

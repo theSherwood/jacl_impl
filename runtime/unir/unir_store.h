@@ -714,6 +714,14 @@ int32_t unir_store_supply(unir_store *store, uint64_t version, const uint8_t *wa
 #define UNIR_READ_REF_LIST 10u
 #define UNIR_READ_VERSIONS 11u
 #define UNIR_READ_ELEMS 12u
+#define UNIR_READ_INFO 13u
+#define UNIR_READ_ANNOTATIONS 14u
+#define UNIR_READ_FILTERED 15u
+#define UNIR_READ_MOVE_LOG 16u
+#define UNIR_READ_VIEWS 17u
+
+#define UNIR_VIEW_QUERY 1u
+#define UNIR_VIEW_DATALOG 2u
 
 #define UNIR_CUT_HEAD_ONLY 1u
 #define UNIR_CUT_DIFF 2u
@@ -820,6 +828,10 @@ int64_t unir_stream_client_commit_splice_elems(unir_stream_client *c, uint32_t s
 int64_t unir_stream_client_send_read_elems(unir_stream_client *c, uint32_t sid, uint64_t tag,
                                            uint64_t v_src, uint64_t v_ctr, uint32_t pin,
                                            uint64_t at, uint32_t len);
+int64_t unir_stream_client_send_read_filtered(unir_stream_client *c, uint32_t sid, uint64_t tag,
+                                              uint64_t v_src, uint64_t v_ctr, uint32_t pin,
+                                              uint64_t at, uint32_t len, const uint8_t *query,
+                                              uint64_t query_len);
 
 #ifdef __cplusplus
 }

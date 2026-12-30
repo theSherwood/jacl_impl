@@ -28,6 +28,7 @@ typedef struct unir_tui unir_tui;
 typedef struct unir_home unir_home;
 typedef struct unir_ns unir_ns;
 typedef struct unir_conn unir_conn;
+typedef struct unir_rpc unir_rpc;
 typedef struct unir_mux unir_mux;
 typedef struct unir_stream_fs unir_stream_fs;
 
@@ -948,6 +949,34 @@ int64_t unir_conn_disarm(unir_vat *vat, unir_conn *c);
 uint32_t unir_conn_ended(unir_conn *c);
 void unir_conn_free(unir_vat *vat, unir_conn *c);
 
+/* Typed request/reply + event-queue RPC helpers over unir_conn (#803). */
+unir_rpc *unir_rpc_serve(unir_vat *vat, const unir_schema *schema, int64_t req_cap,
+                         uint32_t req_capacity, uint32_t req_slot_size, int64_t rep_cap,
+                         uint32_t rep_capacity, uint32_t rep_slot_size, int64_t post_cap,
+                         int64_t timeout_ns, int64_t *status);
+unir_rpc *unir_rpc_connect(unir_vat *vat, const unir_schema *schema, int64_t req_cap,
+                           uint32_t req_capacity, uint32_t req_slot_size, int64_t rep_cap,
+                           uint32_t rep_capacity, uint32_t rep_slot_size, int64_t post_cap,
+                           int64_t timeout_ns, int64_t *status);
+unir_rpc *unir_rpc_serve_named(unir_vat *vat, const unir_schema *schema, const uint8_t *name,
+                               uint64_t name_len, uint32_t capacity, uint32_t slot_size,
+                               int64_t timeout_ns, int64_t *status);
+unir_rpc *unir_rpc_connect_named(unir_vat *vat, const unir_schema *schema, const uint8_t *name,
+                                 uint64_t name_len, uint32_t capacity, uint32_t slot_size,
+                                 int64_t timeout_ns, int64_t *status);
+int64_t unir_rpc_send(unir_vat *vat, unir_rpc *r, uint32_t entry, const uint8_t *frame,
+                      uint64_t len, int64_t timeout_ns);
+int64_t unir_rpc_recv(unir_vat *vat, unir_rpc *r, int64_t timeout_ns, uint32_t *entry,
+                      uint8_t *out, uint64_t cap);
+int64_t unir_rpc_call(unir_vat *vat, unir_rpc *r, uint32_t req_entry, const uint8_t *req_frame,
+                      uint64_t req_len, uint32_t rep_entry, int64_t timeout_ns, uint8_t *out,
+                      uint64_t cap);
+uint64_t unir_rpc_queued(const unir_rpc *r);
+int64_t unir_rpc_arm(unir_vat *vat, unir_rpc *r);
+int64_t unir_rpc_disarm(unir_vat *vat, unir_rpc *r);
+uint32_t unir_rpc_ended(unir_rpc *r);
+void unir_rpc_free(unir_vat *vat, unir_rpc *r);
+
 /* Multiplexed streams (`MuxCore` / `MuxSession`, #651) and stream-native store sessions
  * (`stream_proto`, #651) over a single bidirectional ring pair. */
 #define UNIR_MUX_INITIATOR 0u
@@ -1051,6 +1080,33 @@ int64_t unir_stream_fs_refs(unir_stream_fs *f, uint32_t sid, uint64_t tag, const
                             uint64_t prefix_len);
 int64_t unir_stream_fs_digest(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                               uint64_t version_source, uint64_t version_counter);
+int64_t unir_stream_fs_version_info(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                    uint64_t version_source, uint64_t version_counter);
+int64_t unir_stream_fs_annotations(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                   uint64_t version_source, uint64_t version_counter, uint32_t pin);
+int64_t unir_stream_fs_txn_annotate(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                    const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                    uint64_t start, uint64_t len, uint8_t assoc, uint64_t id,
+                                    const uint8_t *payload, uint64_t payload_len, uint32_t durable);
+int64_t unir_stream_fs_flush(unir_stream_fs *f, uint32_t sid, uint64_t tag);
+int64_t unir_stream_fs_history(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                               const uint8_t *ref_name, uint64_t ref_len, uint32_t limit);
+int64_t unir_stream_fs_move_ref(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                const uint8_t *ref_name, uint64_t ref_len, uint32_t has_expected,
+                                uint64_t expected_source, uint64_t expected_counter,
+                                uint64_t to_source, uint64_t to_counter, uint32_t durable);
+int64_t unir_stream_fs_move_log(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                const uint8_t *ref_name, uint64_t ref_len, uint32_t limit);
+int64_t unir_stream_fs_create_view(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                   const uint8_t *name, uint64_t name_len, uint32_t kind,
+                                   const uint8_t *sources_nul, uint64_t sources_len,
+                                   const uint8_t *def, uint64_t def_len,
+                                   const uint8_t *elem_schema, uint64_t elem_schema_len,
+                                   const uint8_t *target_rel, uint64_t target_len);
+int64_t unir_stream_fs_drop_view(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                                 const uint8_t *name, uint64_t name_len);
+int64_t unir_stream_fs_list_views(unir_stream_fs *f, uint32_t sid, uint64_t tag);
+int64_t unir_stream_fs_shed_derived(unir_stream_fs *f, uint32_t sid, uint64_t tag);
 int64_t unir_stream_fs_pump(unir_vat *vat, unir_stream_fs *f);
 int64_t unir_stream_fs_recv_txn(unir_stream_fs *f, uint32_t sid, unir_txn_reply *reply);
 int64_t unir_stream_fs_recv_read(unir_stream_fs *f, uint32_t sid, unir_read_reply *reply,

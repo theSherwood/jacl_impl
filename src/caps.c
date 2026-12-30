@@ -594,6 +594,8 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
         case HEAD_STREAM_FS:
         case HEAD_CONN_CONNECT:
         case HEAD_CONN_SERVE:
+        case HEAD_RPC_CONNECT:
+        case HEAD_RPC_SERVE:
         case HEAD_TRANSCRIPT:
         case HEAD_HOME:
         case HEAD_REGION:
@@ -622,6 +624,11 @@ static void caps__walk(CapsAnalyzer* ca, int32_t caller_idx, AstNode* node,
         case HEAD_CONN_SEND:
         case HEAD_CONN_RECV:
         case HEAD_CONN_CLOSE:
+        case HEAD_RPC_SEND:
+        case HEAD_RPC_RECV:
+        case HEAD_RPC_CALL:
+        case HEAD_RPC_QUEUED:
+        case HEAD_RPC_CLOSE:
         case HEAD_MUX_STREAM:
         case HEAD_MUX_ACCEPT:
         case HEAD_MUX_SEND:
