@@ -77,7 +77,7 @@ proc main {} {
   def w [service "shell/worker" "n"]
   assert [not [error? $w]]
 
-  def ssvc [service "store"]
+  def ssvc [stream-fs "store"]
   def store [if [error? $ssvc] { $nil } else { $ssvc }]
   def msvc [service "mount"]
   def mount [if [error? $msvc] { $nil } else { $msvc }]

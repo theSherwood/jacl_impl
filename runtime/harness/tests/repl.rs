@@ -251,8 +251,12 @@ fn shell_session(
     script: &'static [(&'static str, &'static str, usize)],
 ) -> String {
     use jacl_runtime_harness::pane;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    let dir = std::env::temp_dir().join(format!("jacl_shell_{}_{backend:?}", std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("jacl_shell_{}_{seq}_{backend:?}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let shown = Arc::new(Mutex::new(String::new()));

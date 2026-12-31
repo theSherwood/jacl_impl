@@ -176,7 +176,7 @@ impl Keys {
     }
 }
 
-fn code_cache() -> temen_run::JitCodeCache {
+pub fn code_cache() -> temen_run::JitCodeCache {
     static CACHE: std::sync::OnceLock<temen_run::JitCodeCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(temen_run::JitCodeCache::default).clone()
 }

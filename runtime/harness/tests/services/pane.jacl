@@ -35,14 +35,21 @@ proc unlock {s} {
   reset [map-get $s "lock"] $false
 }
 
-## The payload of reply REQ's variant KIND; any other reply fails the program.
-proc ask {s, req, kind} {
+proc same-ver {a, b} {
+  if [&& [== $a $nil] [== $b $nil]] { $true } else {
+    if [|| [== $a $nil] [== $b $nil]] { $false } else {
+      && [== [map-get $a "source"] [map-get $b "source"]] [== [map-get $a "counter"] [map-get $b "counter"]]
+    }
+  }
+}
+
+## Calls OP on S's stream-fs store session under its lock; fails on error.
+proc sfs {s, op, arg} {
   lock $s
-  def r [service-call [map-get $s "s"] $req]
+  def r [stream-fs-call [map-get $s "s"] $op $arg]
   unlock $s
   assert [not [error? $r]]
-  assert [map-has $r $kind]
-  map-get $r $kind
+  $r
 }
 
 ## Asserts that R, what a transcript call returned, is not an error.
@@ -53,8 +60,10 @@ proc ok {r} {
 ## The text of version V (none: empty).
 proc text {s, v} {
   if [== $v $nil] { "" } else {
-    def len [map-get [ask $s [map "Info" $v] "Info"] "len"]
-    buf-string [ask $s [map "Read" [map "version" $v "at" 0 "len" $len]] "Data"]
+    def len [map-get [sfs $s "info" $v] "len"]
+    if [== $len 0] { "" } else {
+      buf-string [sfs $s "read" [map "version" $v "at" 0 "len" $len]]
+    }
   }
 }
 
@@ -79,22 +88,28 @@ proc say {s, command, job, text} {
 
 ## Appends the line LINE to file NAME (its own ref) and puts it in directory `dir`.
 proc add {s, name, line} {
-  def base [ask $s [map "Head" $name] "Head"]
+  def base [sfs $s "head" $name]
   def at [byte-length [text $s $base]]
-  def edit [map "at" $at "delete" 0 "insert" [concat $line "\n"]]
-  def v [ask $s [map "Commit" [map "name" $name "base" $base "edits" [vec $edit]]] "Version"]
-  def dir [ask $s [map "Head" "dir"] "Head"]
+  def v [if [== $base $nil] {
+    sfs $s "splice" [map "ref" $name "create" $true "at" $at "delete" 0 "insert" [concat $line "\n"]]
+  } else {
+    sfs $s "splice" [map "ref" $name "base" $base "at" $at "delete" 0 "insert" [concat $line "\n"]]
+  }]
+  def dir [sfs $s "head" "dir"]
+  if [== $dir $nil] {
+    sfs $s "create" [map "ref" "dir" "kind" "dir"]
+  }
   def entry [map "path" $name "version" $v]
-  ask $s [map "Put" [map "name" "dir" "base" $dir "entries" [vec $entry]]] "Version"
+  sfs $s "pin-puts" [map "ref" "dir" "entries" [vec $entry]]
 }
 
 ## The directory, as a table: a block of job JOB's whose values are rows of the File schema in
 ## S, each file's name (text) and size (an integer).
 proc ls {s, job} {
-  def dir [ask $s [map "Head" "dir"] "Head"]
+  def dir [sfs $s "head" "dir"]
   mut rows [vec]
   if [!= $dir $nil] {
-    def entries [ask $s [map "List" [map "version" $dir "at" 0]] "Entries"]
+    def entries [sfs $s "dir-entries" $dir]
     for $entries e {
       def size [byte-length [text $s [map-get $e "version"]]]
       set rows [vec-push $rows [map "file" [map-get $e "path"] "bytes" $size]]
@@ -115,10 +130,10 @@ proc ls {s, job} {
 proc watch {s, w, running} {
   mut last $nil
   while [deref $running] {
-    def v [ask $s [map "Head" "view"] "Head"]
-    if [&& [!= $v $nil] [!= $v $last]] {
+    def v [sfs $s "head" "view"]
+    if [&& [!= $v $nil] [not [same-ver $v $last]]] {
       set last $v
-      def pins [map-get [ask $s [map "Pins" $v] "Pins"] "pins"]
+      def pins [map-get [sfs $s "info" $v] "pins"]
       def view [text $s [vec-get $pins 1]]
       def shown [if [== [byte-length $view] 0] { "none\n" } else { $view }]
       write $w [concat "dangling: " $shown]
@@ -195,7 +210,7 @@ proc words {line} {
 def file-schema [map "types" [vec "text" "u64" [map "struct" [map "name" "File" "fields" [vec [map "name" "file" "type" 0] [map "name" "bytes" "type" 1]]]]] "substreams" [vec [map "name" "files" "type" 2 "profile" 1]]]
 
 proc main {} {
-  def session [service "store"]
+  def session [stream-fs "store"]
   assert [not [error? $session]]
   ## The writer's own session, opened before the pane: the vat answers none of this program's
   ## sessions until it has connected them all, in order, and the terminal reads the store before
@@ -279,7 +294,7 @@ proc main {} {
     await [vec-get $job 0]
     await [vec-get $job 1]
   }
-  ask $s [map "Commit" [map "name" "~done" "base" $nil "edits" [vec]]] "Version"
+  sfs $s "create" [map "ref" "~done" "kind" "text"]
   0
 }
 
