@@ -63,6 +63,7 @@ pub fn run(
                 |s, (name, _)| format!("{s} {name}"),
             )
             .into_bytes(),
+        jit_code: Some(crate::node::code_cache()),
         ..Default::default()
     };
     setup(&mut config);

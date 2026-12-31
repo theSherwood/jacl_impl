@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 int64_t unir_sync_print_test(void) {
-  static char text[1024];
+  static char text[4096];
   unir_store *store = unir_store_open(1, 0, 0);
   if (!store) return -1;
   unir_limits limits = {4096, 4096, 4096};

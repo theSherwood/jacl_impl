@@ -10,43 +10,49 @@
 ## first main.
 ##
 
-## The payload of reply REQ's variant KIND; any other reply fails the program.
-proc ask {s, req, kind} {
-  def r [service-call $s $req]
+proc ok {r} {
   assert [not [error? $r]]
-  assert [map-has $r $kind]
-  map-get $r $kind
+  $r
 }
 
 ## The text of version V.
 proc text {s, v} {
-  def info [ask $s [map "Info" $v] "Info"]
-  buf-string [ask $s [map "Read" [map "version" $v "at" 0 "len" [map-get $info "len"]]] "Data"]
+  def info [ok [stream-fs-call $s "info" $v]]
+  def len [map-get $info "len"]
+  if [== $len 0] { "" } else {
+    buf-string [ok [stream-fs-call $s "read" [map "version" $v "at" 0 "len" $len]]]
+  }
 }
 
 ## Writes TEXT as the whole of file NAME: a new version on ref `file/NAME`; the version.
 proc write-file {s, name, body} {
   def ref [concat "file/" $name]
-  def head [ask $s [map "Head" $ref] "Head"]
-  def len [if [== $head $nil] { 0 } else { map-get [ask $s [map "Info" $head] "Info"] "len" }]
-  def edit [map "at" 0 "delete" $len "insert" $body]
-  ask $s [map "Commit" [map "name" $ref "base" $head "edits" [vec $edit]]] "Version"
+  def head [ok [stream-fs-call $s "head" $ref]]
+  if [== $head $nil] {
+    ok [stream-fs-call $s "splice" [map "ref" $ref "create" $true "at" 0 "delete" 0 "insert" $body]]
+  } else {
+    def len [map-get [ok [stream-fs-call $s "info" $head]] "len"]
+    ok [stream-fs-call $s "splice" [map "ref" $ref "base" $head "at" 0 "delete" $len "insert" $body]]
+  }
 }
 
 ## Commits the files NAMES, at their refs' heads, into `root`; the new directory version.
 proc commit {s, names} {
   mut entries [vec]
   for $names n {
-    set entries [vec-push $entries [map "path" $n "version" [ask $s [map "Head" [concat "file/" $n]] "Head"]]]
+    set entries [vec-push $entries [map "path" $n "version" [ok [stream-fs-call $s "head" [concat "file/" $n]]]]]
   }
-  def root [ask $s [map "Head" "root"] "Head"]
-  ask $s [map "Put" [map "name" "root" "base" $root "entries" $entries]] "Version"
+  def root [ok [stream-fs-call $s "head" "root"]]
+  if [== $root $nil] {
+    ok [stream-fs-call $s "create" [map "ref" "root" "kind" "dir"]]
+  }
+  ok [stream-fs-call $s "pin-puts" [map "ref" "root" "entries" $entries]]
 }
 
 ## Directory D's entries, as a map from name to version.
 proc ls {s, d} {
   mut out [map]
-  for [ask $s [map "List" [map "version" $d "at" 0]] "Entries"] e {
+  for [ok [stream-fs-call $s "dir-entries" $d]] e {
     set out [map-set $out [map-get $e "path"] [map-get $e "version"]]
   }
   $out
@@ -63,7 +69,7 @@ proc first-run {s} {
   assert [== [map-len $tree] 3]
   assert [== [text $s [map-get $tree "src/main.jacl"]] "puts {hello, tree}\n"]
   assert [== [text $s [map-get [ls $s $c1] "src/main.jacl"]] "puts hello\n"]
-  ask $s "Flush" "Durable"
+  ok [stream-fs-call $s "flush"]
   0
 }
 
@@ -73,7 +79,7 @@ proc second-run {s, root} {
   assert [== [text $s [map-get $tree "README"]] "a tree in the store\n"]
   assert [== [text $s [map-get $tree "notes"]] "todo: merge\n"]
   ## The commit before: its main is the first one written.
-  def parents [map-get [ask $s [map "Info" $root] "Info"] "parents"]
+  def parents [map-get [ok [stream-fs-call $s "info" $root]] "parents"]
   def first [ls $s [vec-get $parents 0]]
   assert [== [map-len $first] 2]
   assert [== [text $s [map-get $first "src/main.jacl"]] "puts hello\n"]
@@ -81,9 +87,9 @@ proc second-run {s, root} {
 }
 
 proc main {} {
-  def s [service "store"]
+  def s [stream-fs "store"]
   assert [not [error? $s]]
-  def root [ask $s [map "Head" "root"] "Head"]
+  def root [ok [stream-fs-call $s "head" "root"]]
   if [== $root $nil] { first-run $s } else { second-run $s $root }
 }
 

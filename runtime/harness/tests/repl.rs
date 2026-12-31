@@ -251,8 +251,12 @@ fn shell_session(
     script: &'static [(&'static str, &'static str, usize)],
 ) -> String {
     use jacl_runtime_harness::pane;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    let dir = std::env::temp_dir().join(format!("jacl_shell_{}_{backend:?}", std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("jacl_shell_{}_{seq}_{backend:?}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let shown = Arc::new(Mutex::new(String::new()));
@@ -1155,7 +1159,7 @@ main
 
 #[test]
 fn the_shell_exposes_first_class_caps_and_schema_info() {
-    // #370: live Unir session verifies JACL_TAG_CAP handles for $$store / [schema "link"],
+    // #370: live Unir session verifies JACL_TAG_CAP handles for $$store / $$pane / [schema "link"],
     // fail-closed rejection of raw integer handles, [schema-info] reflection via unir#798,
     // and mock closure dispatch through with-ctx + $$store.
     const CAP_SCRIPT: &[(&str, &str, usize)] = &[
@@ -1165,8 +1169,8 @@ fn the_shell_exposes_first_class_caps_and_schema_info() {
             1,
         ),
         (
-            "def si [schema-info $$store]; concat \"subs=\" [to-string [length [map-get $si \"substreams\"]]] \"|types=\" [to-string [> [length [map-get $si \"types\"]] 0]]\r",
-            "true|cap|#<service store>|store",
+            "def si [schema-info $$pane]; concat \"subs=\" [to-string [length [map-get $si \"substreams\"]]] \"|types=\" [to-string [> [length [map-get $si \"types\"]] 0]]\r",
+            "true|cap|#<stream-fs store>|store",
             1,
         ),
         (
@@ -1185,7 +1189,7 @@ fn the_shell_exposes_first_class_caps_and_schema_info() {
     let (client, log2) =
         jacl_runtime_harness::repl::shell_image(Path::new(SHELL_JACL), true).expect("shell image");
     let out = shell_session(&client, log2, &[], temen_run::Backend::Jit, CAP_SCRIPT);
-    assert!(out.contains("true|cap|#<service store>|store"), "{out}");
+    assert!(out.contains("true|cap|#<stream-fs store>|store"), "{out}");
     assert!(out.contains("types=true"), "{out}");
     assert!(out.contains("#<schema link>|true"), "{out}");
     assert!(out.contains("int_err=true|mock=ok"), "{out}");
@@ -1195,11 +1199,10 @@ fn the_shell_exposes_first_class_caps_and_schema_info() {
 fn the_shell_live_schema_completions_and_diagnostics() {
     // #372: live Unir shell verifies:
     //  1) `$$st` -> `$$store` completion,
-    //  2) `[service-call $$store [map "H` -> `"Head"` live schema variant completion,
-    //  3) `[service-send $$pane [map "p` -> `"prompt"` live pane substream completion,
-    //  4) macro-free error-recovering `[repl-analyze]` catches arity/unknown-command/unknown-var
+    //  2) `[service-send $$pane [map "p` -> `"prompt"` live pane substream completion,
+    //  3) macro-free error-recovering `[repl-analyze]` catches arity/unknown-command/unknown-var
     //     without running user macros and survives deeply nested partial lines (64 KiB stack safe),
-    //  5) live inline diagnostic overlay renders on `~shell/line` before pressing Enter.
+    //  4) live inline diagnostic overlay renders on `~shell/line` before pressing Enter.
     const SCRIPT: &[(&str, &str, usize)] = &[
         // Verify macro-free [repl-analyze] diagnostics and deep-nesting stack safety.
         // `boom` calls `syntax-error` if expanded; repl-analyze must not run it.
@@ -1211,11 +1214,8 @@ fn the_shell_live_schema_completions_and_diagnostics() {
         // Type `$$st` -> ghost text offers `ore`, then Tab accepts `$$store`.
         ("$$st", "d3=|open=true", 1),
         ("\t", "\x1b[2more\x1b[0m", 1),
-        // Clear line, type `[service-call $$store [map "H` -> live store schema offers `"Head"`.
-        ("\x03[service-call $$store [map \"H", "$$store", 1),
-        ("\t", "\x1b[2mead\"\x1b[0m", 1),
         // Clear line, type `[service-send $$pane [map "p` -> live pane schema offers `"prompt"`.
-        ("\x03[service-send $$pane [map \"p", "\"Head\"", 1),
+        ("\x03[service-send $$pane [map \"p", "$$store", 1),
         ("\t", "\x1b[2mrompt\"\x1b[0m", 1),
         // Clear line, type an arity error without pressing Enter to observe the inline diagnostic overlay.
         ("\x03[cap? 1 2]", "\"prompt\"", 1),
@@ -1230,7 +1230,6 @@ fn the_shell_live_schema_completions_and_diagnostics() {
     assert!(out.contains("d3=|open=true"), "repl-analyze must not execute user macros: {out}");
     assert!(out.contains("$$store"), "missing $$st -> $$store completion: {out}");
     assert!(!out.contains("ungranted $$store"), "granted $$store should not show ungranted warning: {out}");
-    assert!(out.contains("\"Head\""), "missing live store schema completion: {out}");
     assert!(out.contains("\"prompt\""), "missing live pane schema completion: {out}");
     assert!(out.contains("cap?: expected at most 1"), "missing inline line diagnostic overlay: {out}");
 }

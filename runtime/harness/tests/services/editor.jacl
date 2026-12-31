@@ -15,19 +15,23 @@
 ## other branch back from `doc/world`.
 ##
 
-## The payload of reply REQ's variant KIND; any other reply fails the editor.
-proc ask {s, req, kind} {
-  def r [service-call $s $req]
+proc ok {r} {
   assert [not [error? $r]]
-  assert [map-has $r $kind]
-  map-get $r $kind
+  $r
+}
+
+proc same-ver {a, b} {
+  && [== [map-get $a "source"] [map-get $b "source"]] [== [map-get $a "counter"] [map-get $b "counter"]]
 }
 
 ## The text of version V (none: empty).
 proc text {s, v} {
   if [== $v $nil] { return "" }
-  def info [ask $s [map "Info" $v] "Info"]
-  buf-string [ask $s [map "Read" [map "version" $v "at" 0 "len" [map-get $info "len"]]] "Data"]
+  def info [ok [stream-fs-call $s "info" $v]]
+  def len [map-get $info "len"]
+  if [== $len 0] { "" } else {
+    buf-string [ok [stream-fs-call $s "read" [map "version" $v "at" 0 "len" $len]]]
+  }
 }
 
 ## Types STR at AT on version HEAD of `doc`, one commit per character; the last version.
@@ -35,8 +39,12 @@ proc type {s, head, at, str} {
   mut h $head
   mut i 0
   while [< $i [length $str]] {
-    def edit [map "at" [+ $at $i] "delete" 0 "insert" [index $str $i]]
-    set h [ask $s [map "Commit" [map "name" "doc" "base" $h "edits" [vec $edit]]] "Version"]
+    def ch [index $str $i]
+    if [== $h $nil] {
+      set h [ok [stream-fs-call $s "splice" [map "ref" "doc" "create" $true "at" [+ $at $i] "delete" 0 "insert" $ch]]]
+    } else {
+      set h [ok [stream-fs-call $s "splice" [map "ref" "doc" "base" $h "at" [+ $at $i] "delete" 0 "insert" $ch]]]
+    }
     set i [+ $i 1]
   }
   $h
@@ -44,12 +52,12 @@ proc type {s, head, at, str} {
 
 ## Moves ref NAME from FROM to TO; TO.
 proc move {s, name, from, to} {
-  ask $s [map "Advance" [map "name" $name "expected" $from "to" $to]] "Version"
+  ok [stream-fs-call $s "move-ref" [map "ref" $name "expected" $from "to" $to]]
 }
 
 ## Undo: `doc` from HEAD back to its parent; the parent.
 proc undo {s, head} {
-  def parents [map-get [ask $s [map "Info" $head] "Info"] "parents"]
+  def parents [map-get [ok [stream-fs-call $s "info" $head]] "parents"]
   move $s "doc" $head [vec-get $parents 0]
 }
 
@@ -71,47 +79,57 @@ proc first-run {s} {
   move $s "doc/world" $nil $tip
   set h [type $s $h 5 " there"]
   assert [== [text $s $h] "hello there"]
-  def id [ask $s [map "Id" $h] "Id"]
-  assert [map-has $id "source"]
-  assert [map-has $id "counter"]
-  assert [== [vec-len [ask $s [map "Digest" $h] "Digest"]] 32]
-  ask $s "Flush" "Durable"
+  assert [map-has $h "source"]
+  assert [map-has $h "counter"]
+  assert [== [buf-len [ok [stream-fs-call $s "digest" $h]]] 32]
+  ok [stream-fs-call $s "flush"]
   set h [type $s $h 11 "!!!"]
   assert [== [text $s $h] "hello there!!!"]
   0
 }
 
-## `doc`'s position, as the store vat's event: the store's epoch (how many times it has been
-## opened) at the move, the ref's move sequence, and the version.
-proc change {epoch, seq, to} {
-  map "changes" [map "name" "doc" "epoch" $epoch "seq" $seq "to" $to]
+## Next non-frontier cut event on cut stream CSID within WAIT.
+proc next-change {s, csid, wait} {
+  mut ev [stream-fs-call $s "cut-recv" [map "sid" $csid "wait" $wait]]
+  while [&& [!= $ev $nil] [not [error? $ev]] [== [map-get $ev "kind"] "frontier"]] {
+    set ev [stream-fs-call $s "cut-recv" [map "sid" $csid "wait" $wait]]
+  }
+  $ev
+}
+
+proc check-change {ev, epoch, seq, to} {
+  assert [not [error? $ev]]
+  assert [!= $ev $nil]
+  assert [== [map-get $ev "epoch"] $epoch]
+  assert [== [map-get $ev "seq"] $seq]
+  assert [same-ver $ev $to]
 }
 
 proc second-run {s, head} {
   assert [== [text $s $head] "hello there"]
-  assert [== [ask $s [map "Follow" "doc"] "Head"] $head]
+  def csid [ok [stream-fs-call $s "cut-open" [map "ref" "doc" "mode" "every" "payload" "head"]]]
   ## Following hears the position now: `doc` moved 25 times before the save (11 keystrokes,
   ## 6 undos, a redo, an undo, 6 more keystrokes); the 3 unsaved moves are gone. Each undo and
   ## redo after it is one more, in this run's epoch: the second time the store was opened.
-  assert [== [service-event $s $true] [change 1 25 $head]]
+  check-change [next-change $s $csid $true] 1 25 $head
   def back [undo $s $head]
   assert [== [text $s $back] "hello ther"]
-  assert [== [service-event $s $true] [change 2 26 $back]]
+  check-change [next-change $s $csid $true] 2 26 $back
   move $s "doc" $back $head
   ## A wait of a number of seconds (#219): the event that comes within it, else nil once it has
   ## passed. A WAIT that is neither a boolean nor seconds is an error.
-  assert [== [service-event $s 60] [change 2 27 $head]]
-  assert [== [service-event $s 0.01] $nil]
-  assert [error? [service-event $s "soon"]]
-  assert [== [service-event $s $false] $nil]
-  assert [== [text $s [ask $s [map "Head" "doc/world"] "Head"]] "hello world"]
+  check-change [next-change $s $csid 60] 2 27 $head
+  assert [== [next-change $s $csid 0.01] $nil]
+  assert [error? [stream-fs-call $s "cut-recv" [map "sid" $csid "wait" "soon"]]]
+  assert [== [next-change $s $csid $false] $nil]
+  assert [== [text $s [ok [stream-fs-call $s "head" "doc/world"]]] "hello world"]
   0
 }
 
 proc main {} {
-  def s [service "store"]
+  def s [stream-fs "store"]
   assert [not [error? $s]]
-  def head [ask $s [map "Head" "doc"] "Head"]
+  def head [ok [stream-fs-call $s "head" "doc"]]
   if [== $head $nil] { first-run $s } else { second-run $s $head }
 }
 

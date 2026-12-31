@@ -31,6 +31,7 @@ typedef struct unir_conn unir_conn;
 typedef struct unir_rpc unir_rpc;
 typedef struct unir_mux unir_mux;
 typedef struct unir_stream_fs unir_stream_fs;
+typedef struct unir_mount_session unir_mount_session;
 
 /* One named capability in a child's endowment. */
 typedef struct unir_grant {
@@ -1056,6 +1057,16 @@ int64_t unir_stream_fs_txn_pin_put(unir_stream_fs *f, uint32_t sid, uint64_t req
                                    const uint8_t *entry_name, uint64_t entry_len,
                                    uint64_t target_source, uint64_t target_counter,
                                    uint32_t durable);
+int64_t unir_stream_fs_txn_pin_puts(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                    const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
+                                    const uint8_t *entries, uint64_t entries_len,
+                                    uint32_t durable);
+int64_t unir_stream_fs_txn_splice_base(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
+                                       const uint8_t *ref_name, uint64_t ref_len,
+                                       uint32_t basis_kind, uint64_t base_source,
+                                       uint64_t base_counter, uint32_t pin, uint64_t at,
+                                       uint64_t delete_len, const uint8_t *insert,
+                                       uint64_t insert_len, uint32_t durable);
 int64_t unir_stream_fs_txn_pin_remove(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
                                       const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
                                       const uint8_t *entry_name, uint64_t entry_len,
@@ -1087,7 +1098,8 @@ int64_t unir_stream_fs_annotations(unir_stream_fs *f, uint32_t sid, uint64_t tag
 int64_t unir_stream_fs_txn_annotate(unir_stream_fs *f, uint32_t sid, uint64_t req_id,
                                     const uint8_t *ref_name, uint64_t ref_len, uint32_t pin,
                                     uint64_t start, uint64_t len, uint8_t assoc, uint64_t id,
-                                    const uint8_t *payload, uint64_t payload_len, uint32_t durable);
+                                    const uint8_t *payload, uint64_t payload_len, uint64_t stamp,
+                                    uint32_t durable);
 int64_t unir_stream_fs_flush(unir_stream_fs *f, uint32_t sid, uint64_t tag);
 int64_t unir_stream_fs_history(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                                const uint8_t *ref_name, uint64_t ref_len, uint32_t limit);
@@ -1095,6 +1107,10 @@ int64_t unir_stream_fs_move_ref(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                                 const uint8_t *ref_name, uint64_t ref_len, uint32_t has_expected,
                                 uint64_t expected_source, uint64_t expected_counter,
                                 uint64_t to_source, uint64_t to_counter, uint32_t durable);
+int64_t unir_stream_fs_merge(unir_stream_fs *f, uint32_t sid, uint64_t tag,
+                             const uint8_t *ref_name, uint64_t ref_len, uint64_t theirs_source,
+                             uint64_t theirs_counter, uint32_t has_expected,
+                             uint64_t expected_source, uint64_t expected_counter, uint32_t durable);
 int64_t unir_stream_fs_move_log(unir_stream_fs *f, uint32_t sid, uint64_t tag,
                                 const uint8_t *ref_name, uint64_t ref_len, uint32_t limit);
 int64_t unir_stream_fs_create_view(unir_stream_fs *f, uint32_t sid, uint64_t tag,
@@ -1116,5 +1132,24 @@ int64_t unir_stream_fs_recv_cut(unir_stream_fs *f, uint32_t sid, unir_cut_event 
 int64_t unir_stream_fs_arm(unir_vat *vat, unir_stream_fs *f);
 int64_t unir_stream_fs_disarm(unir_vat *vat, unir_stream_fs *f);
 void unir_stream_fs_free(unir_vat *vat, unir_stream_fs *f);
+
+/* Non-blocking host-directory mount controller client (`host_mount::Client`, #836). */
+#define UNIR_MOUNT_REP_OPENED 0u
+#define UNIR_MOUNT_REP_FLUSHED 1u
+#define UNIR_MOUNT_REP_FAIL 2u
+#define UNIR_MOUNT_FAIL_NONE 0xffu
+
+unir_mount_session *unir_mount_session_open(unir_vat *vat, const uint8_t *name, uint64_t name_len,
+                                            uint32_t capacity, uint32_t slot_size,
+                                            int64_t *status);
+int64_t unir_mount_session_send_open(unir_vat *vat, unir_mount_session *m, const uint8_t *path,
+                                     uint64_t path_len, int64_t timeout_ns);
+int64_t unir_mount_session_send_flush(unir_vat *vat, unir_mount_session *m, const uint8_t *path,
+                                      uint64_t path_len, int64_t timeout_ns);
+int64_t unir_mount_session_recv(unir_vat *vat, unir_mount_session *m, int64_t timeout_ns,
+                                uint32_t *kind, uint32_t *fail_code);
+int64_t unir_mount_session_arm(unir_vat *vat, unir_mount_session *m);
+int64_t unir_mount_session_disarm(unir_vat *vat, unir_mount_session *m);
+void unir_mount_session_free(unir_vat *vat, unir_mount_session *m);
 
 #endif

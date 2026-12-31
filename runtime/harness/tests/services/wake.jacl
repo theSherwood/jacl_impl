@@ -14,7 +14,7 @@ proc ok {r} {
 }
 
 proc main {} {
-  def s [service "store"]
+  def s [stream-fs "store"]
   ok $s
   def t [transcript "transcript" "wake/transcript" "wake/line"]
   ok $t
@@ -50,7 +50,7 @@ proc main {} {
   while [== $k $nil] { set k [service-event $p 600] }
   assert [map-has $k "keys"]
   ok [transcript-line $t "keyed"]
-  assert [map-has [service-call $s [map "Commit" [map "name" "~done" "base" $nil "edits" [vec]]]] "Version"]
+  ok [stream-fs-call $s "create" [map "ref" "~done" "kind" "text"]]
   0
 }
 

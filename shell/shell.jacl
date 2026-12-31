@@ -80,23 +80,18 @@ proc fmt-dur {ns} {
   }
 }
 
-## The payload of reply REQ's variant KIND; any other reply fails the program.
-proc ask {s, req, kind} {
-  def r [service-call $s $req]
-  assert [not [error? $r]]
-  assert [map-has $r $kind]
-  map-get $r $kind
-}
-
-## The text of version V of a document in the store S, read 2 KiB at a time: a reply is one of
-## the session's frames, which hold 4 KiB.
+## The text of version V of a document in the store S, read 2 KiB at a time.
 proc text {s, v} {
-  def len [map-get [ask $s [map "Info" $v] "Info"] "len"]
+  def info [stream-fs-call $s "info" $v]
+  assert [not [error? $info]]
+  def len [map-get $info "len"]
   mut out ""
   mut at 0
   while [< $at $len] {
     def n [if [< [- $len $at] 2048] { [- $len $at] } else { 2048 }]
-    set out [concat $out [buf-string [ask $s [map "Read" [map "version" $v "at" $at "len" $n]] "Data"]]]
+    def chunk [stream-fs-call $s "read" [map "version" $v "at" $at "len" $n]]
+    assert [not [error? $chunk]]
+    set out [concat $out [buf-string $chunk]]
     set at [+ $at $n]
   }
   $out
@@ -805,7 +800,7 @@ proc main {} {
     def imem [if [>= [length $my-args] 4] { [index $my-args 3] } else { -1 }]
     return [repl-eval $isrc $ifuel $imem]
   }
-  def s [service "store"]
+  def s [stream-fs "store"]
   assert [not [error? $s]]
   ## The writer's own session, opened before the pane: the vat answers none of this program's
   ## sessions until it has connected them all, in order.
@@ -931,7 +926,8 @@ proc set-line-mem {n} {
   ## The commands and then the profile, evaluated here, before the first prompt: what they define
   ## every line sees, and what fails in one shows as a block.
   for [vec "~shell/commands" "profile"] doc {
-    def v [ask $s [map "Head" $doc] "Head"]
+    def v [stream-fs-call $s "head" $doc]
+    assert [not [error? $v]]
     if [!= $v $nil] {
       def r [repl-eval [text $s $v]]
       if [error? $r] { say $t $doc 0 [concat "error: " [concat [to-string [error-val $r]] "\n"]] }
@@ -1197,7 +1193,13 @@ proc set-line-mem {n} {
     set idle [not $any]
   }
   for [map-keys [deref $jobs]] n { cancel [map-get [map-get [deref $jobs] $n] "f"] }
-  ask $s [map "Commit" [map "name" "~done" "base" $nil "edits" [vec]]] "Version"
+  def done [stream-fs-call $s "head" "~done"]
+  assert [not [error? $done]]
+  if [== $done $nil] {
+    assert [not [error? [stream-fs-call $s "create" [map "ref" "~done" "kind" "text"]]]]
+  } else {
+    assert [not [error? [stream-fs-call $s "splice" [map "ref" "~done" "at" 0 "delete" 0 "insert" ""]]]]
+  }
   0
 }
 

@@ -11,37 +11,39 @@
 ## merge, "> hello world!", then make ref `~done`, which ends replication.
 ##
 
-## The payload of reply REQ's variant KIND; any other reply fails the editor.
-proc ask {s, req, kind} {
-  def r [service-call $s $req]
+proc ok {r} {
   assert [not [error? $r]]
-  assert [map-has $r $kind]
-  map-get $r $kind
+  $r
 }
 
 ## The length of version V (none: 0).
 proc doc-len {s, v} {
-  if [== $v $nil] { 0 } else { map-get [ask $s [map "Info" $v] "Info"] "len" }
+  if [== $v $nil] { 0 } else { map-get [ok [stream-fs-call $s "info" $v]] "len" }
 }
 
 ## The text of version V (none: empty).
 proc text {s, v} {
   if [== $v $nil] { "" } else {
-    buf-string [ask $s [map "Read" [map "version" $v "at" 0 "len" [doc-len $s $v]]] "Data"]
+    def len [doc-len $s $v]
+    if [== $len 0] { "" } else {
+      buf-string [ok [stream-fs-call $s "read" [map "version" $v "at" 0 "len" $len]]]
+    }
   }
 }
 
 ## Inserts STR into `doc` at AT, or at its end when AT is nil, as one commit; on a conflict (the
 ## other machine's typing arrived first) again on the head it lost to. The new version.
 proc put {s, at, str} {
-  mut head [ask $s [map "Head" "doc"] "Head"]
+  mut head [ok [stream-fs-call $s "head" "doc"]]
   mut made $nil
   while [== $made $nil] {
     def pos [if [== $at $nil] { doc-len $s $head } else { $at }]
-    def edit [map "at" $pos "delete" 0 "insert" $str]
-    def r [service-call $s [map "Commit" [map "name" "doc" "base" $head "edits" [vec $edit]]]]
-    assert [not [error? $r]]
-    if [map-has $r "Version"] { set made [map-get $r "Version"] } else { set head [map-get $r "Conflict"] }
+    def r [if [== $head $nil] {
+      stream-fs-call $s "splice" [map "ref" "doc" "create" $true "at" $pos "delete" 0 "insert" $str]
+    } else {
+      stream-fs-call $s "splice" [map "ref" "doc" "base" $head "at" $pos "delete" 0 "insert" $str]
+    }]
+    if [not [error? $r]] { set made $r } else { set head [ok [stream-fs-call $s "head" "doc"]] }
   }
   $made
 }
@@ -55,43 +57,52 @@ proc type {s, at, str} {
   }
 }
 
+## Next non-frontier cut event on CSID.
+proc next-change {s, csid} {
+  mut ev [ok [stream-fs-call $s "cut-recv" [map "sid" $csid "wait" $true]]]
+  while [== [map-get $ev "kind"] "frontier"] {
+    set ev [ok [stream-fs-call $s "cut-recv" [map "sid" $csid "wait" $true]]]
+  }
+  $ev
+}
+
 ## Waits, following `doc`, until it is at least N characters long; the version that is. A
 ## follower that lags hears only the latest position (unir decision 58), so it may skip every
 ## version between two it sees: wait for a condition later versions keep, not for one text.
-proc until-len {s, n} {
-  mut h [ask $s [map "Head" "doc"] "Head"]
+proc until-len {s, csid, n} {
+  mut h [ok [stream-fs-call $s "head" "doc"]]
   while [< [doc-len $s $h] $n] {
-    set h [map-get [map-get [service-event $s $true] "changes"] "to"]
+    set h [next-change $s $csid]
   }
   $h
 }
 
 ## Waits, following `doc`, until its text is WANT, which must be one no later version changes;
 ## the version that has it.
-proc until-text {s, want} {
-  mut h [ask $s [map "Head" "doc"] "Head"]
+proc until-text {s, csid, want} {
+  mut h [ok [stream-fs-call $s "head" "doc"]]
   while [not [== [text $s $h] $want]] {
-    set h [map-get [map-get [service-event $s $true] "changes"] "to"]
+    set h [next-change $s $csid]
   }
   $h
 }
 
 proc main {} {
-  def s [service "store"]
+  def s [stream-fs "store"]
   assert [not [error? $s]]
-  ask $s [map "Follow" "doc"] "Head"
+  def csid [ok [stream-fs-call $s "cut-open" [map "ref" "doc" "mode" "coalesce" "payload" "head"]]]
   if [== [role] 0] {
     type $s $nil "hello"
     ## "hello world", or already "hello world!": machine 1 types on without waiting.
-    until-len $s 11
+    until-len $s $csid 11
     type $s 0 "> "
   } else {
-    until-text $s "hello"
+    until-text $s $csid "hello"
     type $s $nil " world"
     type $s $nil "!"
   }
-  until-text $s "> hello world!"
-  ask $s [map "Commit" [map "name" "~done" "base" $nil "edits" [vec]]] "Version"
+  until-text $s $csid "> hello world!"
+  ok [stream-fs-call $s "create" [map "ref" "~done" "kind" "text"]]
   0
 }
 
