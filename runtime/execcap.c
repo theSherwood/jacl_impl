@@ -13,22 +13,40 @@
 
 extern int  __vm_cap_resolve(const char *name, long len);
 extern long __vm_host_call(int h, int op, long a, long b, long c, long d);
+extern long __vm_region_len(int region);
+extern long __vm_region_map_any(int region, long off, long len, int prot, int repeat);
 
-/* exec wire ops (crates/temen-exec/src/lib.rs). */
-#define JEXEC_RUN       0   /* run(argv_ptr, argv_len, stdin_ptr, stdin_len) -> job | -errno */
-#define JEXEC_READ_OUT  1   /* read_out(job, buf, cap) -> n | 0 = EOF | -errno */
+/* Universal B exec wire ops (crates/temen-exec/src/lib.rs, temen#3565). */
+#define JEXEC_RUN       0   /* run(off, argv_len, stdin_len) -> job | -errno */
+#define JEXEC_READ_OUT  1   /* read_out(job, off, cap) -> n | 0 = EOF | -errno */
 #define JEXEC_STATUS    3   /* status(job) -> exit code | -errno */
 #define JEXEC_CLOSE     4   /* close(job) -> 0 | -errno */
 
-/* Pointer→long across the noinline seam (matches fscap.c; keeps the address opaque to the
- * optimizer so the confinement mask on the host-call argument survives). */
-__attribute__((noinline)) static long jacl_exec_pti(const void *p) { return (long)(uintptr_t)p; }
-
-/* Probe once, cache the handle. -2 = unprobed; negative = not granted; >=0 = the handle. */
+/* Probe once, cache the handle and mapped companion `exec.msg` region.
+ * -2 = unprobed; negative = not granted; >=0 = the handle. */
 static int jacl_exec_handle = -2;
+static char *jacl_exec_msg_base = (char *)0;
+static long jacl_exec_msg_cap = 0;
+static int jacl_exec_msg_init = 0;
+
 static int jacl_exec_h(void) {
   if (jacl_exec_handle == -2) jacl_exec_handle = __vm_cap_resolve("exec", 4);
   return jacl_exec_handle;
+}
+static int jacl_exec_msg_ensure(void) {
+  if (!jacl_exec_msg_init) {
+    jacl_exec_msg_init = 1;
+    int r = __vm_cap_resolve("exec.msg", 8);
+    if (r >= 0) {
+      long cap = __vm_region_len(r);
+      long base = cap > 0 ? __vm_region_map_any(r, 0, cap, 3, 1) : -1;
+      if (base > 0) {
+        jacl_exec_msg_base = (char *)(uintptr_t)base;
+        jacl_exec_msg_cap = cap;
+      }
+    }
+  }
+  return jacl_exec_msg_base != (char *)0 && jacl_exec_msg_cap > 0;
 }
 int jacl_exec_granted(void) { return jacl_exec_h() >= 0; }
 
@@ -78,18 +96,22 @@ JaclVal jacl_exec_capture(JaclVal argv) {
   }
 
   int h = jacl_exec_h();
-  if (h < 0) return jaclrt_error();
+  if (h < 0 || !jacl_exec_msg_ensure() || (long)alen > jacl_exec_msg_cap) return jaclrt_error();
 
-  long job = __vm_host_call(h, JEXEC_RUN, jacl_exec_pti(ab), (long)alen, 0, 0);
+  if (alen > 0) memcpy(jacl_exec_msg_base, ab, alen);
+  long job = __vm_host_call(h, JEXEC_RUN, 0, (long)alen, 0, 0);
   if (job < 0) return jaclrt_error();
 
-  /* Drain stdout in chunks until EOF (0). */
+  /* Drain stdout in chunks through `exec.msg` until EOF (0). */
   static char out[1 << 16];
   uint32_t got = 0;
   for (;;) {
-    long r = __vm_host_call(h, JEXEC_READ_OUT, job, jacl_exec_pti(out + got),
-                            (long)(sizeof out - got), 0);
+    long want = (long)(sizeof out - got);
+    if (want > jacl_exec_msg_cap) want = jacl_exec_msg_cap;
+    long r = __vm_host_call(h, JEXEC_READ_OUT, job, 0, want, 0);
     if (r <= 0) break;
+    if (r > want) r = want;
+    memcpy(out + got, jacl_exec_msg_base, (size_t)r);
     got += (uint32_t)r;
     if (got >= sizeof out) break;
   }

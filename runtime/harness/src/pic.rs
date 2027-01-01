@@ -49,10 +49,10 @@ pub struct PicRunOpts {
     pub stdin: Vec<u8>,
     pub env: Vec<Vec<u8>>,
     pub profile: PicRuntimeProfile,
-    /// Optional confined filesystem capability (`fs` grant, e.g. `host_fs_cap_handler` or `MemFsHandle::cap_handler`).
-    pub fs_handler: Option<Arc<dyn CapHandler>>,
-    /// Optional allowlisted subprocess capability (`exec` grant, e.g. `host_exec_cap_handler`).
-    pub exec_handler: Option<Arc<dyn CapHandler>>,
+    /// Optional confined filesystem capability (`fs` + `fs.msg` grant via [`host_fs_grant`] or [`mem_fs_grant`]).
+    pub fs_grant: Option<GrantKind>,
+    /// Optional allowlisted subprocess capability (`exec` + `exec.msg` grant via [`host_exec_grant`]).
+    pub exec_grant: Option<GrantKind>,
     /// Additional named host capability handlers routed on `cap_id::GUEST_IMPL_BASE`.
     pub host_caps: Vec<(String, Arc<dyn CapHandler>)>,
     /// Additional non-host [`InitialGrant`]s (e.g. `Instantiator`, `LinkedProgram`, `BudgetLimits`).
@@ -64,14 +64,55 @@ pub struct PicRunOpts {
     pub mode: RunMode,
 }
 
+fn vtable_from_ops(
+    ops: Vec<(String, temen_ir::FuncType)>,
+) -> Arc<(Vec<String>, Vec<temen_ir::FuncType>)> {
+    let (names, sigs) = ops.into_iter().unzip();
+    Arc::new((names, sigs))
+}
+
+/// Builds a Universal B `fs` + `fs.msg` [`GrantKind`] rooted at host directory `root`.
+pub fn host_fs_grant(root: PathBuf) -> GrantKind {
+    GrantKind::HostVtableWithMsg {
+        type_id: cap_id::GUEST_IMPL_BASE,
+        vtable: vtable_from_ops(temen_fs::fs_iface_ops()),
+        msg_size: temen_fs::FS_MSG_REGION_SIZE,
+        make: Arc::new(move |region| temen_run::fs::host_fs_cap_handler(root.clone(), region)),
+    }
+}
+
+/// Builds a Universal B `fs` + `fs.msg` [`GrantKind`] backed by an in-memory [`temen_fs::MemFsHandle`].
+pub fn mem_fs_grant(handle: temen_fs::MemFsHandle) -> GrantKind {
+    GrantKind::HostVtableWithMsg {
+        type_id: cap_id::GUEST_IMPL_BASE,
+        vtable: vtable_from_ops(temen_fs::fs_iface_ops()),
+        msg_size: temen_fs::FS_MSG_REGION_SIZE,
+        make: Arc::new(move |region| handle.cap_handler(region)),
+    }
+}
+
+/// Builds a Universal B `exec` + `exec.msg` [`GrantKind`] attenuated by `allowlist`.
+pub fn host_exec_grant(allowlist: &[&str]) -> GrantKind {
+    let allow: Vec<String> = allowlist.iter().map(|s| (*s).to_string()).collect();
+    GrantKind::HostVtableWithMsg {
+        type_id: cap_id::GUEST_IMPL_BASE,
+        vtable: vtable_from_ops(temen_run::exec::exec_iface_ops()),
+        msg_size: temen_run::exec::EXEC_MSG_SIZE,
+        make: Arc::new(move |region| {
+            let refs: Vec<&str> = allow.iter().map(String::as_str).collect();
+            temen_run::exec::host_exec_cap_handler(&refs, region)
+        }),
+    }
+}
+
 impl Default for PicRunOpts {
     fn default() -> Self {
         Self {
             stdin: Vec::new(),
             env: Vec::new(),
             profile: PicRuntimeProfile::Auto,
-            fs_handler: None,
-            exec_handler: None,
+            fs_grant: None,
+            exec_grant: None,
             host_caps: Vec::new(),
             extra_grants: Vec::new(),
             jit_table_log2: None,
@@ -485,14 +526,20 @@ impl PicLibraryCache {
                 },
             });
         };
-        if let Some(fs) = opts.fs_handler {
-            add_host_cap("fs".to_string(), fs);
-        }
-        if let Some(exec) = opts.exec_handler {
-            add_host_cap("exec".to_string(), exec);
-        }
         for (name, handler) in opts.host_caps {
             add_host_cap(name, handler);
+        }
+        if let Some(fs) = opts.fs_grant {
+            cfg.initial_grants.push(InitialGrant {
+                name: "fs".to_string(),
+                kind: fs,
+            });
+        }
+        if let Some(exec) = opts.exec_grant {
+            cfg.initial_grants.push(InitialGrant {
+                name: "exec".to_string(),
+                kind: exec,
+            });
         }
         if next_inner > 1 {
             cfg.caps = Arc::new(router);
