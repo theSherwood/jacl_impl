@@ -159,30 +159,32 @@ fn cmd_run(args: &[String]) -> ! {
         } else {
             jacl_runtime_harness::pic::PicEngine::Cranelift
         };
-        let fs_handler = match &grant {
+        let fs_grant = match &grant {
             FsGrant::None => None,
             FsGrant::Root(dir) => {
                 std::fs::create_dir_all(dir.join("tmp"))
                     .unwrap_or_else(|e| die(&format!("--fs-root {}: {e}", dir.display())));
-                Some(temen_run::fs::host_fs_cap_handler(dir.clone()))
+                Some(jacl_runtime_harness::pic::host_fs_grant(dir.clone()))
             }
             FsGrant::Image(file) => {
                 let bytes = std::fs::read(file)
                     .unwrap_or_else(|e| die(&format!("--fs-image {}: {e}", file.display())));
                 let (files, dirs) = temen_run::fs::decode_image(&bytes)
                     .unwrap_or_else(|e| die(&format!("--fs-image {}: {e}", file.display())));
-                Some(temen_fs::MemFsHandle::seeded(&files, &dirs).cap_handler())
+                Some(jacl_runtime_harness::pic::mem_fs_grant(
+                    temen_fs::MemFsHandle::seeded(&files, &dirs),
+                ))
             }
         };
-        let exec_handler = exec_allow.as_ref().map(|allow| {
+        let exec_grant = exec_allow.as_ref().map(|allow| {
             let refs: Vec<&str> = allow.iter().map(String::as_str).collect();
-            temen_run::exec::host_exec_cap_handler(&refs)
+            jacl_runtime_harness::pic::host_exec_grant(&refs)
         });
         let mut cache = jacl_runtime_harness::pic::PicLibraryCache::open_default();
         let opts = jacl_runtime_harness::pic::PicRunOpts {
             env: env_vars,
-            fs_handler,
-            exec_handler,
+            fs_grant,
+            exec_grant,
             ..Default::default()
         };
         let res = cache

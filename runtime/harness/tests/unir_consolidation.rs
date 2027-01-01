@@ -667,7 +667,7 @@ fn pic_codedir_v5_persists_and_replays_across_caches() {
 /// `exec` (`host_exec`) capability grants while sharing compiled `libtemen_gc` + `libjaclrt_core`.
 #[test]
 fn pic_fs_and_exec_grants_share_code_across_domains() {
-    use jacl_runtime_harness::pic::PicRunOpts;
+    use jacl_runtime_harness::pic::{host_exec_grant, host_fs_grant, mem_fs_grant, PicRunOpts};
 
     let dir = std::env::temp_dir().join(format!("jacl_pic_caps_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -691,7 +691,7 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
                 "fs_host",
                 m_fs.clone(),
                 PicRunOpts {
-                    fs_handler: Some(temen_run::fs::host_fs_cap_handler(fs_root.clone())),
+                    fs_grant: Some(host_fs_grant(fs_root.clone())),
                     ..Default::default()
                 },
             )
@@ -715,7 +715,7 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
                 "fs_mem",
                 m_fs.clone(),
                 PicRunOpts {
-                    fs_handler: Some(mem_fs.cap_handler()),
+                    fs_grant: Some(mem_fs_grant(mem_fs)),
                     ..Default::default()
                 },
             )
@@ -733,7 +733,7 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
                 "exec1",
                 m_exec.clone(),
                 PicRunOpts {
-                    exec_handler: Some(temen_run::exec::host_exec_cap_handler(&["echo"])),
+                    exec_grant: Some(host_exec_grant(&["echo"])),
                     ..Default::default()
                 },
             )
@@ -755,7 +755,7 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
                 "exec2",
                 m_exec.clone(),
                 PicRunOpts {
-                    exec_handler: Some(temen_run::exec::host_exec_cap_handler(&["echo"])),
+                    exec_grant: Some(host_exec_grant(&["echo"])),
                     ..Default::default()
                 },
             )

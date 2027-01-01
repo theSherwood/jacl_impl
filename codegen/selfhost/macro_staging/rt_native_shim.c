@@ -23,6 +23,8 @@ int  __vm_cap_list(void *buf, long cap) { (void)buf; (void)cap; return 0; }
 int  __vm_cap_label(int handle, char *buf, long cap) { (void)handle; (void)buf; (void)cap; return 0; }
 long __vm_read(int h, void *buf, long n) { (void)h; (void)buf; (void)n; return 0; }
 long __vm_host_call(int h, int op, long a, long b, long c, long d) { (void)h;(void)op;(void)a;(void)b;(void)c;(void)d; return -1; }
+long __vm_region_len(int r) { (void)r; return -1; }
+long __vm_region_map_any(int r, long off, long len, int prot, int rep) { (void)r;(void)off;(void)len;(void)prot;(void)rep; return -1; }
 int  __vm_thread_spawn(long (*fn)(long), void *stack, long arg) { (void)fn;(void)stack;(void)arg; return -1; }
 long __vm_thread_join(int h, long *status) { (void)h; *status = 0; return 0; }
 long __vm_fiber_new(long (*f)(long), void *stack) { (void)f; (void)stack; return 0; }
