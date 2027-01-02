@@ -169,17 +169,29 @@ struct Base {
 fn unir_base() -> &'static Base {
     static BASE: std::sync::OnceLock<Base> = std::sync::OnceLock::new();
     BASE.get_or_init(|| {
-        let path = format!("{RUNTIME_DIR}/unir/unir_cabi.temeno");
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        let module = temen_encode::decode_unit(&bytes)
-            .unwrap_or_else(|e| panic!("decode {path}: {e:?}"));
-        let unit = temen_ir::LinkUnit {
-            exports: module.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
-            data_exports: module.data_exports.clone(),
-            module,
+        let cabi_path = format!("{RUNTIME_DIR}/unir/unir_cabi.temeno");
+        let cabi_bytes = std::fs::read(&cabi_path).unwrap_or_else(|e| panic!("{cabi_path}: {e}"));
+        let cabi_mod = temen_encode::decode_unit(&cabi_bytes)
+            .unwrap_or_else(|e| panic!("decode {cabi_path}: {e:?}"));
+        let cabi_unit = temen_ir::LinkUnit {
+            exports: cabi_mod.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
+            data_exports: cabi_mod.data_exports.clone(),
+            module: cabi_mod,
         };
-        let module = temen_ir::link_base(&[temen_ir::LinkUnitRef::from(&unit)])
-            .expect("unir's C ABI lays out as a base");
+        let dd_path = format!("{RUNTIME_DIR}/unir/libunir_dd.temeno");
+        let dd_bytes = std::fs::read(&dd_path).unwrap_or_else(|e| panic!("{dd_path}: {e}"));
+        let dd_mod = temen_encode::decode_unit(&dd_bytes)
+            .unwrap_or_else(|e| panic!("decode {dd_path}: {e:?}"));
+        let dd_unit = temen_ir::LinkUnit {
+            exports: dd_mod.exports.iter().map(|e| (e.name.clone(), e.func)).collect(),
+            data_exports: dd_mod.data_exports.clone(),
+            module: dd_mod,
+        };
+        let module = temen_ir::link_base(&[
+            temen_ir::LinkUnitRef::from(&cabi_unit),
+            temen_ir::LinkUnitRef::from(&dd_unit),
+        ])
+        .expect("unir's C ABI and libunir_dd lay out as a base");
         let exports = module.exports.iter().map(|e| (e.name.clone(), e.func)).collect();
         Base { module, exports }
     })
@@ -534,6 +546,7 @@ pub fn program_uses_unir(program: &temen_ir::Module) -> bool {
         "jacl_stage_",
         "jacl_embed_",
         "jacl_host_call",
+        "jacl_dd_",
         "unir_",
     ];
     program.imports.iter().any(|imp| {

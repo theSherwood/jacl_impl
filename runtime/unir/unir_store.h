@@ -405,6 +405,42 @@ int64_t unir_schema_encode(const unir_schema *s, uint32_t entry, const void *hea
                            uint64_t head_len, const unir_piece *pieces, uint64_t n,
                            uint8_t *out, uint64_t cap);
 
+/* Dynamic schema field inspection and zero-copy canonical frame field access (#865). */
+typedef struct unir_schema_field_info {
+  uint32_t field_idx;
+  uint32_t type_idx;
+  uint32_t byte_offset;
+  uint32_t byte_len;
+  uint8_t kind_tag;
+  uint8_t is_slot;
+  uint8_t pad0;
+  uint8_t pad1;
+  uint32_t name_len;
+} unir_schema_field_info;
+
+typedef struct unir_field_slice {
+  uint32_t offset;
+  uint32_t len;
+  uint8_t kind_tag;
+  uint8_t is_slot;
+  uint8_t pad0;
+  uint8_t pad1;
+} unir_field_slice;
+
+int64_t unir_schema_field_count(const unir_schema *s, uint32_t entry);
+int64_t unir_schema_field_info_at(const unir_schema *s, uint32_t entry, uint32_t field_idx,
+                                  unir_schema_field_info *out, uint8_t *name_out,
+                                  uint64_t name_cap);
+int64_t unir_schema_field_find(const unir_schema *s, uint32_t entry, const uint8_t *name,
+                               uint64_t name_len, unir_schema_field_info *out);
+int64_t unir_schema_field_slice(const unir_schema *s, uint32_t entry, uint32_t field_idx,
+                                const uint8_t *frame, uint64_t frame_len,
+                                unir_field_slice *out);
+int64_t unir_schema_field_u64(const unir_schema *s, uint32_t entry, uint32_t field_idx,
+                              const uint8_t *frame, uint64_t frame_len, uint64_t *out);
+int64_t unir_schema_field_i64(const unir_schema *s, uint32_t entry, uint32_t field_idx,
+                              const uint8_t *frame, uint64_t frame_len, int64_t *out);
+
 /* ---- Strided batch & caller-owned output arena C99 ABI (#634) ----
  * Every batch call takes one zero-defaulted parameter struct (`{0}` in C99), supports byte strides
  * per argument (`0` broadcasts a single scalar across all `tasks` for zero-repack AoS/SoA), and

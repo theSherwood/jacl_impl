@@ -82,6 +82,7 @@ enum {
   JACL_CAP_TRANSCRIPT = 3,
   JACL_CAP_MUX        = 4,
   JACL_CAP_STREAM_FS  = 5,
+  JACL_CAP_DD_SCOPE   = 6,
 };
 
 /* Bitmask of heap-managed type indices (after >> shift) — O(1) is-heap test.
@@ -848,5 +849,46 @@ void     jacl_dec_raw_parts(JaclVal v, uint64_t *lo, int64_t *hi, uint8_t *scale
 int      jacl_dec_cmp_raw(JaclVal a, JaclVal b);
 uint32_t jacl_dec_format(JaclVal v, char *out, uint32_t cap);
 uint32_t jacl_dec_hash(JaclVal v);
+
+/* Differential Dataflow PIC runtime & declarative logic/compositions/solve (#395). */
+JaclVal jacl_dd_scope(void);
+JaclVal jacl_dd_close(JaclVal scope);
+JaclVal jacl_dd_input(JaclVal scope);
+JaclVal jacl_dd_input_schema(JaclVal scope, JaclVal schema_or_fp);
+JaclVal jacl_dd_input_summary(JaclVal scope, JaclVal summary_or_sfs);
+JaclVal jacl_dd_input_summary_ref(JaclVal scope, JaclVal sfs, JaclVal ref_or_ver);
+JaclVal jacl_dd_input_summary_pin(JaclVal scope, JaclVal sfs, JaclVal ref_or_ver, JaclVal pin);
+JaclVal jacl_dd_push(JaclVal scope, JaclVal stream, JaclVal row, JaclVal diff);
+JaclVal jacl_dd_arrange(JaclVal scope, JaclVal stream, JaclVal key_off, JaclVal key_len);
+JaclVal jacl_dd_project(JaclVal scope, JaclVal stream, JaclVal slices);
+JaclVal jacl_dd_project_schema(JaclVal scope, JaclVal stream, JaclVal slices, JaclVal out_schema);
+JaclVal jacl_dd_distinct(JaclVal scope, JaclVal stream);
+JaclVal jacl_dd_concat(JaclVal scope, JaclVal a, JaclVal b);
+JaclVal jacl_dd_join(JaclVal scope, JaclVal arr_a, JaclVal arr_b, JaclVal spec);
+JaclVal jacl_dd_join_schema(JaclVal scope, JaclVal arr_a, JaclVal arr_b, JaclVal spec, JaclVal out_schema);
+JaclVal jacl_dd_antijoin(JaclVal scope, JaclVal left, JaclVal key_off, JaclVal key_len, JaclVal exclude_arr);
+JaclVal jacl_dd_iterate(JaclVal scope, JaclVal seed, JaclVal edge_arr, JaclVal spec);
+JaclVal jacl_dd_iterate_schema(JaclVal scope, JaclVal seed, JaclVal edge_arr, JaclVal spec, JaclVal out_schema);
+JaclVal jacl_dd_reduce(JaclVal scope, JaclVal arr, JaclVal monoid, JaclVal val_off);
+JaclVal jacl_dd_reduce_schema(JaclVal scope, JaclVal arr, JaclVal monoid, JaclVal val_off, JaclVal out_schema);
+JaclVal jacl_dd_sink_map(JaclVal scope, JaclVal stream);
+JaclVal jacl_dd_sink_pinmap(JaclVal scope, JaclVal stream);
+JaclVal jacl_dd_sink_pinmap_opts(JaclVal scope, JaclVal stream, JaclVal opts);
+JaclVal jacl_dd_sink_annotations(JaclVal scope, JaclVal stream);
+JaclVal jacl_dd_sink_forbid(JaclVal scope, JaclVal stream, JaclVal name);
+JaclVal jacl_dd_step(JaclVal scope, JaclVal epoch, JaclVal seq);
+JaclVal jacl_dd_poll(JaclVal scope, JaclVal stream);
+JaclVal jacl_dd_cursor(JaclVal scope, JaclVal arr);
+JaclVal jacl_dd_pinmap_row(JaclVal name, JaclVal src, JaclVal ctr);
+JaclVal jacl_dd_row_view(JaclVal bytes, JaclVal schema);
+JaclVal jacl_dd_schema_fields(JaclVal schema);
+JaclVal jacl_dd_composition(JaclVal name, JaclVal spec);
+JaclVal jacl_dd_logic(JaclVal name, JaclVal spec);
+JaclVal jacl_dd_query_at(JaclVal snapshot, JaclVal spec);
+JaclVal jacl_dd_why(JaclVal prog, JaclVal rel, JaclVal tuple);
+JaclVal jacl_dd_what_if(JaclVal prog, JaclVal deltas);
+JaclVal jacl_dd_what_if_rel(JaclVal prog, JaclVal deltas, JaclVal rel);
+JaclVal jacl_dd_solve(JaclVal problem);
+JaclVal jacl_dd_compile_node(JaclVal name, JaclVal spec);
 
 #endif /* JACLRT_H */

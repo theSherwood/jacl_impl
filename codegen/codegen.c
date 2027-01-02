@@ -1575,7 +1575,7 @@ static int node_uses_concurrency(AstNode *node) {
         hid == HEAD_CONN_RECV || hid == HEAD_CONN_CLOSE ||
         hid == HEAD_RPC_CONNECT || hid == HEAD_RPC_SERVE || hid == HEAD_RPC_SEND ||
         hid == HEAD_RPC_RECV || hid == HEAD_RPC_CALL || hid == HEAD_RPC_QUEUED ||
-        hid == HEAD_RPC_CLOSE ||
+        hid == HEAD_RPC_CLOSE || hid == HEAD_DD_INPUT_SUMMARY ||
         hid == HEAD_REPL_EVAL)
       return 1;
     if (node->data.command.head && node->data.command.head->type == AST_LIT_STRING) {

@@ -926,6 +926,31 @@ static int repl_builtin_arity(uint16_t hid, int *min_out, int *max_out) {
       *min_out = 2; *max_out = 2; return 1;
     case HEAD_DEC_DIV:
       *min_out = 2; *max_out = 3; return 1;
+    case HEAD_DD_SCOPE:
+      *min_out = 0; *max_out = 0; return 1;
+    case HEAD_DD_CLOSE: case HEAD_DD_SCHEMA_FIELDS: case HEAD_SOLVE:
+      *min_out = 1; *max_out = 1; return 1;
+    case HEAD_DD_INPUT:
+      *min_out = 1; *max_out = 2; return 1;
+    case HEAD_DD_DISTINCT: case HEAD_DD_SINK_MAP: case HEAD_DD_SINK_ANNOTATIONS:
+    case HEAD_DD_POLL: case HEAD_DD_CURSOR: case HEAD_DD_ROW_VIEW:
+    case HEAD_COMPOSITION: case HEAD_LOGIC: case HEAD_QUERY_AT: case HEAD_COMPILE_DD_NODE:
+      *min_out = 2; *max_out = 2; return 1;
+    case HEAD_DD_SINK_PINMAP: case HEAD_WHAT_IF:
+      *min_out = 2; *max_out = 3; return 1;
+    case HEAD_DD_INPUT_SUMMARY:
+      *min_out = 2; *max_out = 4; return 1;
+    case HEAD_DD_CONCAT: case HEAD_DD_SINK_FORBID: case HEAD_DD_STEP:
+    case HEAD_DD_PINMAP_ROW: case HEAD_WHY:
+      *min_out = 3; *max_out = 3; return 1;
+    case HEAD_DD_PROJECT:
+      *min_out = 3; *max_out = 4; return 1;
+    case HEAD_DD_PUSH: case HEAD_DD_ARRANGE:
+      *min_out = 4; *max_out = 4; return 1;
+    case HEAD_DD_JOIN: case HEAD_DD_ITERATE: case HEAD_DD_REDUCE:
+      *min_out = 4; *max_out = 5; return 1;
+    case HEAD_DD_ANTIJOIN:
+      *min_out = 5; *max_out = 5; return 1;
     default:
       return 0;
   }

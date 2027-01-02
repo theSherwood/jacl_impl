@@ -12,6 +12,7 @@
  * functions too, the native static library's, and below are the edges its syncs travel over
  * here (`unir_home_*`). */
 #include "unir_store.h"
+#include "unir_dd.h"
 
 typedef struct unir_vat unir_vat;
 typedef struct unir_producer unir_producer;

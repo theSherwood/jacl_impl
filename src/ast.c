@@ -235,6 +235,17 @@ typedef enum {
   HEAD_DEC_SCALE, HEAD_DEC_WIDTH, HEAD_DEC_UNSCALED, HEAD_DEC_BYTES,
   HEAD_DEC_ADD, HEAD_DEC_SUB, HEAD_DEC_MUL, HEAD_DEC_DIV, HEAD_DEC_CMP,
 
+  /* Differential Dataflow PIC runtime & declarative compositions/logic/solve (#395) */
+  HEAD_DD_SCOPE, HEAD_DD_CLOSE, HEAD_DD_INPUT, HEAD_DD_INPUT_SUMMARY,
+  HEAD_DD_PUSH, HEAD_DD_ARRANGE, HEAD_DD_PROJECT, HEAD_DD_DISTINCT,
+  HEAD_DD_CONCAT, HEAD_DD_JOIN, HEAD_DD_ANTIJOIN, HEAD_DD_ITERATE,
+  HEAD_DD_REDUCE, HEAD_DD_SINK_MAP, HEAD_DD_SINK_PINMAP,
+  HEAD_DD_SINK_ANNOTATIONS, HEAD_DD_SINK_FORBID, HEAD_DD_STEP,
+  HEAD_DD_POLL, HEAD_DD_CURSOR, HEAD_DD_PINMAP_ROW,
+  HEAD_DD_ROW_VIEW, HEAD_DD_SCHEMA_FIELDS,
+  HEAD_COMPOSITION, HEAD_LOGIC, HEAD_QUERY_AT, HEAD_WHY, HEAD_WHAT_IF,
+  HEAD_SOLVE, HEAD_COMPILE_DD_NODE,
+
   HEAD_ID_COUNT  /* sentinel; must fit in uint16_t */
 } HeadId;
 
@@ -284,6 +295,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "map", 3) == 0) return HEAD_MAP;
       if (memcmp(s, "box", 3) == 0) return HEAD_BOX;
       if (memcmp(s, "mux", 3) == 0) return HEAD_MUX;
+      if (memcmp(s, "why", 3) == 0) return HEAD_WHY;
       return HEAD_NONE;
     case 4:
       if (memcmp(s, "proc", 4) == 0) return HEAD_PROC;
@@ -333,6 +345,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "quote", 5) == 0) return HEAD_QUOTE;
       if (memcmp(s, "panic", 5) == 0) return HEAD_PANIC;
       if (memcmp(s, "range", 5) == 0) return HEAD_RANGE;
+      if (memcmp(s, "logic", 5) == 0) return HEAD_LOGIC;
+      if (memcmp(s, "solve", 5) == 0) return HEAD_SOLVE;
       return HEAD_NONE;
     case 6:
       if (memcmp(s, "schema", 6) == 0) return HEAD_SCHEMA;
@@ -387,6 +401,11 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "dec-mul", 7) == 0) return HEAD_DEC_MUL;
       if (memcmp(s, "dec-div", 7) == 0) return HEAD_DEC_DIV;
       if (memcmp(s, "dec-cmp", 7) == 0) return HEAD_DEC_CMP;
+      if (memcmp(s, "dd-push", 7) == 0) return HEAD_DD_PUSH;
+      if (memcmp(s, "dd-join", 7) == 0) return HEAD_DD_JOIN;
+      if (memcmp(s, "dd-step", 7) == 0) return HEAD_DD_STEP;
+      if (memcmp(s, "dd-poll", 7) == 0) return HEAD_DD_POLL;
+      if (memcmp(s, "what-if", 7) == 0) return HEAD_WHAT_IF;
       return HEAD_NONE;
     case 8:
       if (memcmp(s, "continue", 8) == 0) return HEAD_CONTINUE;
@@ -421,6 +440,10 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "rpc-send", 8) == 0) return HEAD_RPC_SEND;
       if (memcmp(s, "rpc-recv", 8) == 0) return HEAD_RPC_RECV;
       if (memcmp(s, "rpc-call", 8) == 0) return HEAD_RPC_CALL;
+      if (memcmp(s, "dd-scope", 8) == 0) return HEAD_DD_SCOPE;
+      if (memcmp(s, "dd-close", 8) == 0) return HEAD_DD_CLOSE;
+      if (memcmp(s, "dd-input", 8) == 0) return HEAD_DD_INPUT;
+      if (memcmp(s, "query-at", 8) == 0) return HEAD_QUERY_AT;
       return HEAD_NONE;
     case 9:
       if (memcmp(s, "transform", 9) == 0) return HEAD_TRANSFORM;
@@ -459,6 +482,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "dec-scale", 9) == 0) return HEAD_DEC_SCALE;
       if (memcmp(s, "dec-width", 9) == 0) return HEAD_DEC_WIDTH;
       if (memcmp(s, "dec-bytes", 9) == 0) return HEAD_DEC_BYTES;
+      if (memcmp(s, "dd-concat", 9) == 0) return HEAD_DD_CONCAT;
+      if (memcmp(s, "dd-reduce", 9) == 0) return HEAD_DD_REDUCE;
+      if (memcmp(s, "dd-cursor", 9) == 0) return HEAD_DD_CURSOR;
       return HEAD_NONE;
     case 10:
       if (memcmp(s, "transcript", 10) == 0) return HEAD_TRANSCRIPT;
@@ -485,6 +511,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "conn-close", 10) == 0) return HEAD_CONN_CLOSE;
       if (memcmp(s, "rpc-queued", 10) == 0) return HEAD_RPC_QUEUED;
       if (memcmp(s, "decimal128", 10) == 0) return HEAD_DECIMAL128;
+      if (memcmp(s, "dd-arrange", 10) == 0) return HEAD_DD_ARRANGE;
+      if (memcmp(s, "dd-project", 10) == 0) return HEAD_DD_PROJECT;
+      if (memcmp(s, "dd-iterate", 10) == 0) return HEAD_DD_ITERATE;
       return HEAD_NONE;
     case 11:
       if (memcmp(s, "byte-length", 11) == 0) return HEAD_BYTE_LENGTH;
@@ -508,6 +537,11 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "schema-info", 11) == 0) return HEAD_SCHEMA_INFO;
       if (memcmp(s, "resolve-pin", 11) == 0) return HEAD_RESOLVE_PIN;
       if (memcmp(s, "rpc-connect", 11) == 0) return HEAD_RPC_CONNECT;
+      if (memcmp(s, "dd-distinct", 11) == 0) return HEAD_DD_DISTINCT;
+      if (memcmp(s, "dd-antijoin", 11) == 0) return HEAD_DD_ANTIJOIN;
+      if (memcmp(s, "dd-sink-map", 11) == 0) return HEAD_DD_SINK_MAP;
+      if (memcmp(s, "dd-row-view", 11) == 0) return HEAD_DD_ROW_VIEW;
+      if (memcmp(s, "composition", 11) == 0) return HEAD_COMPOSITION;
       return HEAD_NONE;
     case 12:
       if (memcmp(s, "syntax-quote", 12) == 0) return HEAD_SYNTAX_QUOTE;
@@ -532,6 +566,7 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "service-event", 13) == 0) return HEAD_SERVICE_EVENT;
       if (memcmp(s, "try-read-line", 13) == 0) return HEAD_TRY_READ_LINE;
       if (memcmp(s, "secret-origin", 13) == 0) return HEAD_SECRET_ORIGIN;
+      if (memcmp(s, "dd-pinmap-row", 13) == 0) return HEAD_DD_PINMAP_ROW;
       return HEAD_NONE;
     case 14:
       if (memcmp(s, "service-schema", 14) == 0) return HEAD_SERVICE_SCHEMA;
@@ -539,6 +574,8 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "transcript-end", 14) == 0) return HEAD_TRANSCRIPT_END;
       if (memcmp(s, "transcript-job", 14) == 0) return HEAD_TRANSCRIPT_JOB;
       if (memcmp(s, "region-present", 14) == 0) return HEAD_REGION_PRESENT;
+      if (memcmp(s, "dd-sink-pinmap", 14) == 0) return HEAD_DD_SINK_PINMAP;
+      if (memcmp(s, "dd-sink-forbid", 14) == 0) return HEAD_DD_SINK_FORBID;
       return HEAD_NONE;
     case 15:
       if (memcmp(s, "transcript-line", 15) == 0) return HEAD_TRANSCRIPT_LINE;
@@ -546,11 +583,14 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
       if (memcmp(s, "transcript-push", 15) == 0) return HEAD_TRANSCRIPT_PUSH;
       if (memcmp(s, "syntax-commands", 15) == 0) return HEAD_SYNTAX_COMMANDS;
       if (memcmp(s, "range-inclusive", 15) == 0) return HEAD_RANGE_INCLUSIVE;
+      if (memcmp(s, "compile-dd-node", 15) == 0) return HEAD_COMPILE_DD_NODE;
       return HEAD_NONE;
     case 16:
       if (memcmp(s, "transcript-block", 16) == 0) return HEAD_TRANSCRIPT_BLOCK;
       if (memcmp(s, "transcript-write", 16) == 0) return HEAD_TRANSCRIPT_WRITE;
       if (memcmp(s, "transcript-flush", 16) == 0) return HEAD_TRANSCRIPT_FLUSH;
+      if (memcmp(s, "dd-input-summary", 16) == 0) return HEAD_DD_INPUT_SUMMARY;
+      if (memcmp(s, "dd-schema-fields", 16) == 0) return HEAD_DD_SCHEMA_FIELDS;
       return HEAD_NONE;
     case 17:
       if (memcmp(s, "transcript-output", 17) == 0) return HEAD_TRANSCRIPT_OUTPUT;
@@ -561,6 +601,9 @@ static HeadId ast__head_id_for(const char* s, uint32_t len) {
     case 18:
       if (memcmp(s, "transcript-job-end", 18) == 0) return HEAD_TRANSCRIPT_JOB_END;
       if (memcmp(s, "transcript-overlay", 18) == 0) return HEAD_TRANSCRIPT_OVERLAY;
+      return HEAD_NONE;
+    case 19:
+      if (memcmp(s, "dd-sink-annotations", 19) == 0) return HEAD_DD_SINK_ANNOTATIONS;
       return HEAD_NONE;
     case 20:
       if (memcmp(s, "transcript-line-full", 20) == 0) return HEAD_TRANSCRIPT_LINE_FULL;
