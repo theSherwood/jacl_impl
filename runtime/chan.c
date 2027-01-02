@@ -297,6 +297,7 @@ JaclVal jacl_chan_close(JaclVal ch) {
 #include "unir/job_unir.c"
 #include "unir/tui_unir.c"
 #include "unir/transcript_unir.c"
+#include "unir/dd_unir.c"
 #include "unir/pipe_unir.c"
 #else
 static int     chan_be_open(uint32_t cap, void **w, void **r, uint32_t *max, uint32_t *armable) { (void)cap; (void)w; (void)r; (void)max; (void)armable; return 0; }
@@ -403,6 +404,45 @@ JaclVal jacl_transcript_pick(JaclVal t, JaclVal b, JaclVal v) { (void)t; (void)b
 JaclVal jacl_handler_open(JaclVal i, JaclVal a, JaclVal t, JaclVal f, JaclVal m) { (void)i; (void)a; (void)t; (void)f; (void)m; return chan_err("handler-open: unavailable without vats"); }
 JaclVal jacl_legacy_job(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("legacy-job: unavailable without vats"); }
 JaclVal jacl_full_screen(JaclVal i, JaclVal a, JaclVal f, JaclVal m) { (void)i; (void)a; (void)f; (void)m; return chan_err("full-screen: unavailable without vats"); }
+JaclVal jacl_dd_scope(void) { return chan_err("dd-scope: unavailable without unir"); }
+JaclVal jacl_dd_close(JaclVal s) { (void)s; return chan_err("dd-close: unavailable without unir"); }
+JaclVal jacl_dd_input(JaclVal s) { (void)s; return chan_err("dd-input: unavailable without unir"); }
+JaclVal jacl_dd_input_schema(JaclVal s, JaclVal sc) { (void)s; (void)sc; return chan_err("dd-input: unavailable without unir"); }
+JaclVal jacl_dd_input_summary(JaclVal s, JaclVal x) { (void)s; (void)x; return chan_err("dd-input-summary: unavailable without unir"); }
+JaclVal jacl_dd_input_summary_ref(JaclVal s, JaclVal fs, JaclVal r) { (void)s; (void)fs; (void)r; return chan_err("dd-input-summary: unavailable without unir"); }
+JaclVal jacl_dd_input_summary_pin(JaclVal s, JaclVal fs, JaclVal r, JaclVal p) { (void)s; (void)fs; (void)r; (void)p; return chan_err("dd-input-summary: unavailable without unir"); }
+JaclVal jacl_dd_push(JaclVal s, JaclVal st, JaclVal r, JaclVal d) { (void)s; (void)st; (void)r; (void)d; return chan_err("dd-push: unavailable without unir"); }
+JaclVal jacl_dd_arrange(JaclVal s, JaclVal st, JaclVal ko, JaclVal kl) { (void)s; (void)st; (void)ko; (void)kl; return chan_err("dd-arrange: unavailable without unir"); }
+JaclVal jacl_dd_project(JaclVal s, JaclVal st, JaclVal sl) { (void)s; (void)st; (void)sl; return chan_err("dd-project: unavailable without unir"); }
+JaclVal jacl_dd_project_schema(JaclVal s, JaclVal st, JaclVal sl, JaclVal sc) { (void)s; (void)st; (void)sl; (void)sc; return chan_err("dd-project: unavailable without unir"); }
+JaclVal jacl_dd_distinct(JaclVal s, JaclVal st) { (void)s; (void)st; return chan_err("dd-distinct: unavailable without unir"); }
+JaclVal jacl_dd_concat(JaclVal s, JaclVal a, JaclVal b) { (void)s; (void)a; (void)b; return chan_err("dd-concat: unavailable without unir"); }
+JaclVal jacl_dd_join(JaclVal s, JaclVal a, JaclVal b, JaclVal sp) { (void)s; (void)a; (void)b; (void)sp; return chan_err("dd-join: unavailable without unir"); }
+JaclVal jacl_dd_join_schema(JaclVal s, JaclVal a, JaclVal b, JaclVal sp, JaclVal sc) { (void)s; (void)a; (void)b; (void)sp; (void)sc; return chan_err("dd-join: unavailable without unir"); }
+JaclVal jacl_dd_antijoin(JaclVal s, JaclVal l, JaclVal ko, JaclVal kl, JaclVal e) { (void)s; (void)l; (void)ko; (void)kl; (void)e; return chan_err("dd-antijoin: unavailable without unir"); }
+JaclVal jacl_dd_iterate(JaclVal s, JaclVal sd, JaclVal e, JaclVal sp) { (void)s; (void)sd; (void)e; (void)sp; return chan_err("dd-iterate: unavailable without unir"); }
+JaclVal jacl_dd_iterate_schema(JaclVal s, JaclVal sd, JaclVal e, JaclVal sp, JaclVal sc) { (void)s; (void)sd; (void)e; (void)sp; (void)sc; return chan_err("dd-iterate: unavailable without unir"); }
+JaclVal jacl_dd_reduce(JaclVal s, JaclVal a, JaclVal m, JaclVal vo) { (void)s; (void)a; (void)m; (void)vo; return chan_err("dd-reduce: unavailable without unir"); }
+JaclVal jacl_dd_reduce_schema(JaclVal s, JaclVal a, JaclVal m, JaclVal vo, JaclVal sc) { (void)s; (void)a; (void)m; (void)vo; (void)sc; return chan_err("dd-reduce: unavailable without unir"); }
+JaclVal jacl_dd_sink_map(JaclVal s, JaclVal st) { (void)s; (void)st; return chan_err("dd-sink-map: unavailable without unir"); }
+JaclVal jacl_dd_sink_pinmap(JaclVal s, JaclVal st) { (void)s; (void)st; return chan_err("dd-sink-pinmap: unavailable without unir"); }
+JaclVal jacl_dd_sink_pinmap_opts(JaclVal s, JaclVal st, JaclVal o) { (void)s; (void)st; (void)o; return chan_err("dd-sink-pinmap: unavailable without unir"); }
+JaclVal jacl_dd_sink_annotations(JaclVal s, JaclVal st) { (void)s; (void)st; return chan_err("dd-sink-annotations: unavailable without unir"); }
+JaclVal jacl_dd_sink_forbid(JaclVal s, JaclVal st, JaclVal n) { (void)s; (void)st; (void)n; return chan_err("dd-sink-forbid: unavailable without unir"); }
+JaclVal jacl_dd_step(JaclVal s, JaclVal e, JaclVal q) { (void)s; (void)e; (void)q; return chan_err("dd-step: unavailable without unir"); }
+JaclVal jacl_dd_poll(JaclVal s, JaclVal st) { (void)s; (void)st; return chan_err("dd-poll: unavailable without unir"); }
+JaclVal jacl_dd_cursor(JaclVal s, JaclVal a) { (void)s; (void)a; return chan_err("dd-cursor: unavailable without unir"); }
+JaclVal jacl_dd_pinmap_row(JaclVal n, JaclVal src, JaclVal ctr) { (void)n; (void)src; (void)ctr; return chan_err("dd-pinmap-row: unavailable without unir"); }
+JaclVal jacl_dd_row_view(JaclVal b, JaclVal sc) { (void)b; (void)sc; return chan_err("dd-row-view: unavailable without unir"); }
+JaclVal jacl_dd_schema_fields(JaclVal sc) { (void)sc; return chan_err("dd-schema-fields: unavailable without unir"); }
+JaclVal jacl_dd_composition(JaclVal n, JaclVal sp) { (void)n; (void)sp; return chan_err("composition: unavailable without unir"); }
+JaclVal jacl_dd_logic(JaclVal n, JaclVal sp) { (void)n; (void)sp; return chan_err("logic: unavailable without unir"); }
+JaclVal jacl_dd_query_at(JaclVal sn, JaclVal sp) { (void)sn; (void)sp; return chan_err("query-at: unavailable without unir"); }
+JaclVal jacl_dd_why(JaclVal p, JaclVal r, JaclVal t) { (void)p; (void)r; (void)t; return chan_err("why: unavailable without unir"); }
+JaclVal jacl_dd_what_if(JaclVal p, JaclVal d) { (void)p; (void)d; return chan_err("what-if: unavailable without unir"); }
+JaclVal jacl_dd_what_if_rel(JaclVal p, JaclVal d, JaclVal r) { (void)p; (void)d; (void)r; return chan_err("what-if: unavailable without unir"); }
+JaclVal jacl_dd_solve(JaclVal p) { (void)p; return chan_err("solve: unavailable without unir"); }
+JaclVal jacl_dd_compile_node(JaclVal n, JaclVal sp) { (void)n; (void)sp; return chan_err("compile-dd-node: unavailable without unir"); }
 #endif
 JaclVal jacl_env_cur = JACL_NIL;
 JaclVal jacl_env(void) {

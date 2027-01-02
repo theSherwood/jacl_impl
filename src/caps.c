@@ -215,6 +215,15 @@ static bool caps__is_known_pure_head(uint16_t hid) {
     case HEAD_DECIMAL: case HEAD_DECIMAL64: case HEAD_DECIMAL128: case HEAD_DECIMAL_Q:
     case HEAD_DEC_SCALE: case HEAD_DEC_WIDTH: case HEAD_DEC_UNSCALED: case HEAD_DEC_BYTES:
     case HEAD_DEC_ADD: case HEAD_DEC_SUB: case HEAD_DEC_MUL: case HEAD_DEC_DIV: case HEAD_DEC_CMP:
+    case HEAD_DD_SCOPE: case HEAD_DD_CLOSE: case HEAD_DD_INPUT: case HEAD_DD_INPUT_SUMMARY:
+    case HEAD_DD_PUSH: case HEAD_DD_ARRANGE: case HEAD_DD_PROJECT: case HEAD_DD_DISTINCT:
+    case HEAD_DD_CONCAT: case HEAD_DD_JOIN: case HEAD_DD_ANTIJOIN: case HEAD_DD_ITERATE:
+    case HEAD_DD_REDUCE: case HEAD_DD_SINK_MAP: case HEAD_DD_SINK_PINMAP:
+    case HEAD_DD_SINK_ANNOTATIONS: case HEAD_DD_SINK_FORBID: case HEAD_DD_STEP:
+    case HEAD_DD_POLL: case HEAD_DD_CURSOR: case HEAD_DD_PINMAP_ROW:
+    case HEAD_DD_ROW_VIEW: case HEAD_DD_SCHEMA_FIELDS:
+    case HEAD_COMPOSITION: case HEAD_LOGIC: case HEAD_QUERY_AT: case HEAD_WHY:
+    case HEAD_WHAT_IF: case HEAD_SOLVE: case HEAD_COMPILE_DD_NODE:
       return true;
     default:
       return false;

@@ -1940,6 +1940,7 @@ static void repr_val(JaclRepr *rb, JaclVal v, int quote_strings, int redact_secr
                       : kind == JACL_CAP_TRANSCRIPT ? "transcript"
                       : kind == JACL_CAP_MUX ? "mux"
                       : kind == JACL_CAP_STREAM_FS ? "stream-fs"
+                      : kind == JACL_CAP_DD_SCOPE ? "dd-scope"
                       : "cap";
     uint32_t klen = 0;
     while (kname[klen]) klen++;

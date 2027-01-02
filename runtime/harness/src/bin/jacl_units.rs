@@ -69,6 +69,9 @@ fn main() {
         let unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../unir/unir_cabi.temeno");
         let bytes = std::fs::read(unit).unwrap_or_else(|e| panic!("{unit}: {e}"));
         write(&out.join("unir_cabi.temeno"), &bytes);
+        let dd_unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../unir/libunir_dd.temeno");
+        let dd_bytes = std::fs::read(dd_unit).unwrap_or_else(|e| panic!("{dd_unit}: {e}"));
+        write(&out.join("libunir_dd.temeno"), &dd_bytes);
     }
 }
 
