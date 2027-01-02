@@ -746,8 +746,8 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
             String::from_utf8_lossy(&o3.stderr)
         );
         // `jacl_exec` routes through `unir_cabi`, so Auto promotes to the Unir profile
-        // (reusing cached `libtemen_gc` and compiling `unir_cabi` + `libjaclrt` once).
-        assert_eq!(cache.compile_count(), 4);
+        // (reusing cached `libtemen_gc` and compiling `unir_cabi` + `libunir_dd` + `libjaclrt` once).
+        assert_eq!(cache.compile_count(), 5);
 
         let o4 = cache
             .run_jacl_program_with_opts(
@@ -763,8 +763,8 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
         assert_eq!(String::from_utf8_lossy(&o4.stdout), "pic-exec-ok\n");
         assert_eq!(
             cache.compile_count(),
-            4,
-            "{engine:?}: second exec domain must reuse cached libtemen_gc + unir_cabi + libjaclrt"
+            5,
+            "{engine:?}: second exec domain must reuse cached libtemen_gc + unir_cabi + libunir_dd + libjaclrt"
         );
     }
 
@@ -772,7 +772,7 @@ fn pic_fs_and_exec_grants_share_code_across_domains() {
 }
 
 /// jacl_impl#353: Unir-profile Stage 4 PIC dynamically links `libtemen_gc` + `unir_cabi` +
-/// `libjaclrt` once and shares executable code pages across isolated domains.
+/// `libunir_dd` + `libjaclrt` once and shares executable code pages across isolated domains.
 #[test]
 fn pic_unir_profile_shares_code_across_domains() {
     use jacl_runtime_harness::pic::{PicRunOpts, PicRuntimeProfile};
@@ -818,8 +818,8 @@ fn pic_unir_profile_shares_code_across_domains() {
         );
         assert_eq!(
             cache.compile_count(),
-            3,
-            "{engine:?}: compiles libtemen_gc + unir_cabi + libjaclrt once"
+            4,
+            "{engine:?}: compiles libtemen_gc + unir_cabi + libunir_dd + libjaclrt once"
         );
 
         let o2 = cache
@@ -836,7 +836,7 @@ fn pic_unir_profile_shares_code_across_domains() {
         assert_eq!(String::from_utf8_lossy(&o2.stdout), "domain-2\n");
         assert_eq!(
             cache.compile_count(),
-            3,
+            4,
             "{engine:?}: second Unir domain reuses cached PIC libraries"
         );
         let l1 = cache.get_or_compile_jaclrt(engine).expect("jaclrt");
@@ -851,8 +851,8 @@ fn pic_unir_profile_shares_code_across_domains() {
 }
 
 /// jacl_impl#353 + temen#3471: REPL/shell vats run as Stage 4 PIC (`libtemen_gc` + `unir_cabi` +
-/// `libjaclrt_repl` + §22 `Jit`), executing `repl-eval` dynamically while sharing runtime code
-/// pages across isolated REPL domains.
+/// `libunir_dd` + `libjaclrt_repl` + §22 `Jit`), executing `repl-eval` dynamically while sharing
+/// runtime code pages across isolated REPL domains.
 #[test]
 fn pic_repl_vat_runs_repl_eval_and_shares_code() {
     use jacl_runtime_harness::pic::{PicRunOpts, PicRuntimeProfile};
@@ -896,7 +896,7 @@ fn pic_repl_vat_runs_repl_eval_and_shares_code() {
             o1.exit,
             String::from_utf8_lossy(&o1.stderr)
         );
-        assert_eq!(cache.compile_count(), 3);
+        assert_eq!(cache.compile_count(), 4);
 
         let o2 = cache
             .run_jacl_program_with_opts(
@@ -918,8 +918,8 @@ fn pic_repl_vat_runs_repl_eval_and_shares_code() {
         );
         assert_eq!(
             cache.compile_count(),
-            3,
-            "{engine:?}: second REPL vat reuses cached libtemen_gc + unir_cabi + libjaclrt_repl"
+            4,
+            "{engine:?}: second REPL vat reuses cached libtemen_gc + unir_cabi + libunir_dd + libjaclrt_repl"
         );
         let r1 = cache.get_or_compile_jaclrt_repl(engine).expect("repl");
         let r2 = cache.get_or_compile_jaclrt_repl(engine).expect("repl");

@@ -166,6 +166,9 @@ pub const LIB_TEMEN_GC: &str = "libtemen_gc";
 /// Canonical Stage 4 PIC library name for the Unir C ABI (`unir_cabi.temeno`).
 pub const LIB_UNIR_CABI: &str = "unir_cabi";
 
+/// Canonical Stage 4 PIC library name for the Unir Differential Dataflow runtime (`libunir_dd.temeno`).
+pub const LIB_UNIR_DD: &str = "libunir_dd";
+
 /// Canonical Stage 4 PIC library name for the JACL runtime (`jacl_impl#250`).
 pub const LIB_JACLRT: &str = "libjaclrt";
 
@@ -367,6 +370,15 @@ impl PicLibraryCache {
         self.get_or_compile_wire(engine, LIB_UNIR_CABI, crate::unir_cabi_wire())
     }
 
+    /// Compiles the vendored Unir Differential Dataflow runtime (`libunir_dd.temeno`) once per
+    /// engine via zero-AST wire replay (`#395`).
+    pub fn get_or_compile_unir_dd(
+        &mut self,
+        engine: PicEngine,
+    ) -> Result<CompiledLibrary, PicError> {
+        self.get_or_compile_wire(engine, LIB_UNIR_DD, crate::unir_dd_wire())
+    }
+
     /// Compiles the Unir-layered JACL runtime (`libjaclrt`) once per engine via zero-AST wire
     /// replay (`jacl_impl#250`, `#352`, `#353`).
     pub fn get_or_compile_jaclrt(&mut self, engine: PicEngine) -> Result<CompiledLibrary, PicError> {
@@ -406,9 +418,9 @@ impl PicLibraryCache {
     }
 
     /// Compiles only the user JACL `program` and dynamically links it against the cached Stage 4
-    /// PIC runtime libraries (`libtemen_gc` + optional `unir_cabi` + `libjaclrt*`), returning a
-    /// [`LinkedProgram`] ready to run directly (`run_linked`) or grant as a child vat via
-    /// `HostCap::linked_program` (`#353`, `temen#3471`).
+    /// PIC runtime libraries (`libtemen_gc` + optional `unir_cabi`/`libunir_dd` + `libjaclrt*`),
+    /// returning a [`LinkedProgram`] ready to run directly (`run_linked`) or grant as a child vat
+    /// via `HostCap::linked_program` (`#353`, `#395`, `temen#3471`).
     pub fn link_jacl_program(
         &mut self,
         engine: PicEngine,
@@ -417,14 +429,16 @@ impl PicLibraryCache {
     ) -> Result<LinkedProgram, PicError> {
         let profile = Self::resolve_profile(profile, &program);
         let gc_lib = self.get_or_compile_gc(engine)?;
-        let (unir_lib, jaclrt) = match profile {
-            PicRuntimeProfile::Core => (None, self.get_or_compile_jaclrt_core(engine)?),
+        let (unir_lib, dd_lib, jaclrt) = match profile {
+            PicRuntimeProfile::Core => (None, None, self.get_or_compile_jaclrt_core(engine)?),
             PicRuntimeProfile::Unir => (
                 Some(self.get_or_compile_unir_cabi(engine)?),
+                Some(self.get_or_compile_unir_dd(engine)?),
                 self.get_or_compile_jaclrt(engine)?,
             ),
             PicRuntimeProfile::Repl => (
                 Some(self.get_or_compile_unir_cabi(engine)?),
+                Some(self.get_or_compile_unir_dd(engine)?),
                 self.get_or_compile_jaclrt_repl(engine)?,
             ),
             PicRuntimeProfile::Auto => unreachable!("resolved above"),
@@ -442,7 +456,15 @@ impl PicLibraryCache {
             .as_ref()
             .and_then(|u| u.memory_size_log2())
             .unwrap_or(0);
-        let min_log2 = rt_log2.max(unir_log2).saturating_add(1).max(base_min);
+        let dd_log2 = dd_lib
+            .as_ref()
+            .and_then(|d| d.memory_size_log2())
+            .unwrap_or(0);
+        let min_log2 = rt_log2
+            .max(unir_log2)
+            .max(dd_log2)
+            .saturating_add(1)
+            .max(base_min);
         match &mut program.memory {
             Some(m) => m.size_log2 = m.size_log2.max(min_log2),
             None => {
@@ -464,12 +486,15 @@ impl PicLibraryCache {
             PicEngine::Bytecode => compile_library_bytecode(&prog_unit)?,
         };
 
-        // Put `gc_lib`, optional `unir_cabi`, and `jaclrt*` before `prog_lib` so `prog_lib`'s
-        // local offset-0 data segments are rebased clear of `[0, POWERBOX_NULL_GUARD)`.
-        let mut libs = Vec::with_capacity(4);
+        // Put `gc_lib`, optional `unir_cabi`/`libunir_dd`, and `jaclrt*` before `prog_lib` so
+        // `prog_lib`'s local offset-0 data segments are rebased clear of `[0, POWERBOX_NULL_GUARD)`.
+        let mut libs = Vec::with_capacity(5);
         libs.push(gc_lib);
         if let Some(u) = unir_lib {
             libs.push(u);
+        }
+        if let Some(d) = dd_lib {
+            libs.push(d);
         }
         libs.push(jaclrt);
         libs.push(prog_lib);

@@ -668,6 +668,17 @@ pub fn unir_cabi_wire() -> std::sync::Arc<[u8]> {
     }))
 }
 
+/// Raw `.temeno` wire bytes of the vendored `libunir_dd` unit (`runtime/unir/libunir_dd.temeno`)
+/// for zero-AST Stage 4 PIC replay (`#395`).
+pub fn unir_dd_wire() -> std::sync::Arc<[u8]> {
+    static WIRE: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(WIRE.get_or_init(|| {
+        let path = format!("{RUNTIME_DIR}/unir/libunir_dd.temeno");
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        std::sync::Arc::from(bytes)
+    }))
+}
+
 /// Raw `.temeno` wire bytes of the Unir-enabled JACL runtime (`jaclrt`), cached on disk by source
 /// fingerprint for zero-AST Stage 4 PIC replay (`#352`, `#353`).
 pub fn runtime_wire() -> std::sync::Arc<[u8]> {
